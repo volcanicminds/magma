@@ -4,6 +4,18 @@ An inference engine for Apple silicon Macs, written in C, Objective-C and Metal 
 
 You need a Mac with Apple silicon (tested: M1 Pro, 16 GB), macOS 15 or later (tested: 27.2), the Xcode Command Line Tools (`xcode-select --install`) and about 25 GB of free SSD space.
 
+## Performance
+
+Against [Splash](https://github.com/paperniuk/splash) at commit 4e1b206, on 21 December 2026: M1 Pro 16 GB, Qwen4-35B-A3B at IQ2_S with a DFlash 2 drafter, memory budgets of 10.4 to 10.5 GB, code prompts of 7,936 (8K) and 130,816 (128K) tokens, 256 tokens decoded greedily.
+
+| | magma, 8K | Splash, 8K | magma, 128K | Splash, 128K |
+| --- | --- | --- | --- | --- |
+| Prompt read, tokens a second | 507.8 to 509.8 | 479.0 to 479.5 | 489.8 to 490.2 | 449.9 |
+| Decode of Splash's text, ms a token | 14.8 to 14.9 | 16.44 to 16.45 | 16.3 to 16.7 | 23.47 to 23.58 |
+| Rise in wired memory, GB | 10.26 to 10.27 | 10.83 | 10.33 to 10.41 | 11.28 |
+
+Both engines write slightly different texts, so magma was made to decode Splash's; on its own text it took 18.4 to 18.5 ms a token at 8K and 15.5 to 15.6 ms at 128K. These runs used a GPU wired limit raised to 13,312 MiB, the realigned model and fitted read-ahead matrices (`.gguf.ahead`) whose fitting tools are not in this repository. Other prompts, Macs and macOS's default limit have not been measured.
+
 ## Quick start
 
 Run the commands in order. Those marked optional can be skipped.
@@ -105,18 +117,6 @@ engine/build/magma serve models/Qwen4-35B-A3B-IQ2_S.gguf --port 8080 -c 65536 --
 CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=local \
   ANTHROPIC_MODEL=magma ANTHROPIC_DEFAULT_HAIKU_MODEL=magma claude
 ```
-
-## Performance
-
-Against [Splash](https://github.com/paperniuk/splash) at commit 4e1b206, on 21 December 2026: M1 Pro 16 GB, Qwen4-35B-A3B at IQ2_S with a DFlash 2 drafter, memory budgets of 10.4 to 10.5 GB, code prompts of 7,936 (8K) and 130,816 (128K) tokens, 256 tokens decoded greedily.
-
-| | magma, 8K | Splash, 8K | magma, 128K | Splash, 128K |
-| --- | --- | --- | --- | --- |
-| Prompt read, tokens a second | 507.8 to 509.8 | 479.0 to 479.5 | 489.8 to 490.2 | 449.9 |
-| Decode of Splash's text, ms a token | 14.8 to 14.9 | 16.44 to 16.45 | 16.3 to 16.7 | 23.47 to 23.58 |
-| Rise in wired memory, GB | 10.26 to 10.27 | 10.83 | 10.33 to 10.41 | 11.28 |
-
-Both engines write slightly different texts, so magma was made to decode Splash's; on its own text it took 18.4 to 18.5 ms a token at 8K and 15.5 to 15.6 ms at 128K. These runs used a GPU wired limit raised to 13,312 MiB, the realigned model and fitted read-ahead matrices (`.gguf.ahead`) whose fitting tools are not in this repository. Other prompts, Macs and macOS's default limit have not been measured.
 
 ## License
 
