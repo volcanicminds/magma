@@ -10,12 +10,14 @@ Against [Splash](https://github.com/paperniuk/splash) at commit 4e1b206, on 21 D
 
 | | magma, 8K | Splash, 8K | magma, 128K | Splash, 128K |
 | --- | --- | --- | --- | --- |
-| Prompt read, tokens a second | 507.8 to 509.8 | 479.0 to 479.5 | 489.8 to 490.2 | 449.9 |
-| Decode of Splash's text, ms a token | 14.8 to 14.9 | 16.44 to 16.45 | 16.3 to 16.7 | 23.47 to 23.58 |
-| Decode of Splash's text, tokens a second | 67 to 68 | 61 | 60 to 61 | 42 to 43 |
-| Rise in wired memory, GB | 10.26 to 10.27 | 10.83 | 10.33 to 10.41 | 11.28 |
+| Prompt read, tokens a second | 509 | 479 | 490 | 450 |
+| Decode of Splash's text, ms a token | 14.9 | 16.4 | 16.5 | 23.5 |
+| Decode of Splash's text, tokens a second | 67 | 61 | 61 | 43 |
+| Rise in wired memory, GB | 10.27 | 10.83 | 10.37 | 11.28 |
 
-Both engines write slightly different texts, so magma was made to decode Splash's; on its own text it took 18.4 to 18.5 ms a token (54 tokens a second) at 8K and 15.5 to 15.6 ms (64 to 65) at 128K. These runs used a GPU wired limit raised to 13,312 MiB, the realigned model and fitted read-ahead matrices (`.gguf.ahead`) whose fitting tools are not in this repository. Other prompts, Macs and macOS's default limit have not been measured.
+Each figure is the middle of the range over repeated runs, which differ by less than 3%.
+
+Both engines write slightly different texts, so magma was made to decode Splash's; on its own text it took 18.5 ms a token (54 tokens a second) at 8K and 15.5 ms (64) at 128K. These runs used a GPU wired limit raised to 13,312 MiB, the realigned model and fitted read-ahead matrices (`.gguf.ahead`) whose fitting tools are not in this repository. Other prompts, Macs and macOS's default limit have not been measured.
 
 ## Quick start
 
