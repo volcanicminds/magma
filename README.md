@@ -41,8 +41,8 @@ engine/build/magma selftest
 # Measure this Mac, about 40 seconds (required, once)
 engine/build/magma profile models/Qwen4-35B-A3B-IQ2_S.gguf
 
-# Start the server on http://127.0.0.1:8080 (required)
-engine/build/magma serve models/Qwen4-35B-A3B-IQ2_S.gguf
+# Start the server on http://127.0.0.1:8080, change --port if you like (required)
+engine/build/magma serve models/Qwen4-35B-A3B-IQ2_S.gguf --port 8080
 ```
 
 Then, from another terminal:
@@ -90,7 +90,7 @@ Qwen4 thinks before it answers; `"chat_template_kwargs": {"enable_thinking": fal
 Claude Code needs a context of at least 65,536 tokens. Start the server in a terminal of its own, then Claude Code in another:
 
 ```sh
-engine/build/magma serve models/Qwen4-35B-A3B-IQ2_S.gguf -c 65536 --state-dir engine/states
+engine/build/magma serve models/Qwen4-35B-A3B-IQ2_S.gguf --port 8080 -c 65536 --state-dir engine/states
 ```
 
 ```sh
