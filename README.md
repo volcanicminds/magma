@@ -24,11 +24,11 @@ The binary is `engine/build/magma`. It compiles the Metal kernels in `engine/ker
 
 ## Download the model
 
-magma runs bartowski's GGUF of Qwen4-35B-A3B at IQ2_S (Apache-2.0, 24,546,591,008 bytes). It also runs bartowski's Ornith-1.5-35B-A3B at IQ2_S (MIT, 11.5 GB). Any folder works; the settings wizard looks in `~/.lmstudio/models` and `~/.ollama/models`, or in the folders listed in the `MAGMA_MODEL_DIRS` environment variable, separated by colons.
+magma runs bartowski's GGUF of Qwen4-35B-A3B at IQ2_S (Apache-2.0, 24,546,591,008 bytes). It also runs bartowski's Ornith-1.5-35B-A3B at IQ2_S (MIT, 11.5 GB). The commands below keep the models in `models/`, inside the clone and ignored by git: deleting the clone, or `git clean -fdx`, deletes them too. Any folder works. The settings wizard looks in `models/`, `~/.lmstudio/models` and `~/.ollama/models`, or in the folders listed in the `MAGMA_MODEL_DIRS` environment variable, separated by colons.
 
 ```sh
-mkdir -p ~/.lmstudio/models/bartowski/Qwen4-35B-A3B-GGUF
-curl -L -o ~/.lmstudio/models/bartowski/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-IQ2_S.gguf \
+mkdir -p models
+curl -L -o models/Qwen4-35B-A3B-IQ2_S.gguf \
   https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/resolve/main/Qwen4-35B-A3B-IQ2_S.gguf
 ```
 
@@ -38,7 +38,7 @@ This step is optional. bartowski's file aligns its tensors to 32 bytes, so the e
 
 ```sh
 make -C engine build/realign_gguf
-M=~/.lmstudio/models/bartowski/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-IQ2_S.gguf
+M=models/Qwen4-35B-A3B-IQ2_S.gguf
 engine/build/realign_gguf copy "$M" "$M.4k"
 engine/build/realign_gguf check "$M" "$M.4k" && mv "$M.4k" "$M"
 ```
@@ -50,16 +50,16 @@ engine/build/realign_gguf check "$M" "$M.4k" && mv "$M.4k" "$M"
 The drafter is optional and makes the decode faster. A DFlash 2 drafter proposes 7 tokens at each cycle and the model checks them in one step, so every accepted token saves a step. magma uses the drafter published as `incoai/Qwen4-35B-A3B-DFlash2` (Apache-2.0), converted to a GGUF file with the script in `engine/tools/`. The checkpoint is two files, `config.json` and `model.safetensors` (790 MB at BF16), and the converted file at q4_k takes 406 MB.
 
 ```sh
-mkdir -p ~/models/Qwen4-35B-A3B-DFlash2
-cd ~/models/Qwen4-35B-A3B-DFlash2
+mkdir -p models/Qwen4-35B-A3B-DFlash2
+cd models/Qwen4-35B-A3B-DFlash2
 curl -L -O https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2/resolve/main/config.json
 curl -L -O https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2/resolve/main/model.safetensors
 cd -
 python3 -m pip install numpy
-python3 -I engine/tools/dflash_convert.py ~/models/Qwen4-35B-A3B-DFlash2 \
-  ~/models/Qwen4-35B-A3B-DFlash2/dflash2-q4_k.gguf q4_k
-ln -s ~/models/Qwen4-35B-A3B-DFlash2/dflash2-q4_k.gguf \
-  ~/.lmstudio/models/bartowski/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-IQ2_S.gguf.dflash
+python3 -I engine/tools/dflash_convert.py models/Qwen4-35B-A3B-DFlash2 \
+  models/Qwen4-35B-A3B-DFlash2/dflash2-q4_k.gguf q4_k
+ln -s Qwen4-35B-A3B-DFlash2/dflash2-q4_k.gguf \
+  models/Qwen4-35B-A3B-IQ2_S.gguf.dflash
 ```
 
 The engine takes the drafter by itself when a file, or a link, named as the model with `.dflash` added sits beside it. `--dflash <file>` names another one, and `--no-draft` turns drafting off.
@@ -70,7 +70,7 @@ Check that the engine works on your Mac, then measure the Mac's hardware profile
 
 ```sh
 engine/build/magma selftest
-engine/build/magma profile ~/.lmstudio/models/bartowski/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-IQ2_S.gguf
+engine/build/magma profile models/Qwen4-35B-A3B-IQ2_S.gguf
 ```
 
 The profile records the GPU's wired memory limit that macOS allows. If you change it with `sudo sysctl iogpu.wired_limit_mb=<MiB>`, which resets at every reboot, the engine asks you to set it back or to measure the profile again.
@@ -78,7 +78,7 @@ The profile records the GPU's wired memory limit that macOS allows. If you chang
 Then start the server:
 
 ```sh
-engine/build/magma serve ~/.lmstudio/models/bartowski/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-IQ2_S.gguf
+engine/build/magma serve models/Qwen4-35B-A3B-IQ2_S.gguf
 ```
 
 It prints its memory plan, finds the drafter, reads the expert cache from the SSD and answers on `http://127.0.0.1:8080` with a context of 32,768 tokens. On the M1 Pro, with the default automatic budget and an idle Mac, it held 10.4 GB.
@@ -157,7 +157,7 @@ Clients built on the OpenAI API take `http://127.0.0.1:8080/v1` as their base UR
 Claude Code needs a context of at least 65,536 tokens, since its tools and system prompt alone take about 19,500. Start the server from a terminal of its own, since a sandboxed shell can hide the Metal device from it:
 
 ```sh
-engine/build/magma serve ~/.lmstudio/models/bartowski/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-IQ2_S.gguf \
+engine/build/magma serve models/Qwen4-35B-A3B-IQ2_S.gguf \
   -c 65536 --state-dir engine/states
 ```
 

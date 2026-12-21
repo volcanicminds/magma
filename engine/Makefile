@@ -3,7 +3,7 @@
 # The tool needs the Metal device, which a sandbox may hide.
 CC := xcrun clang
 # The folders magma wizard searches for models when the environment's MAGMA_MODEL_DIRS is unset.
-MODEL_DIRS ?= $(HOME)/.lmstudio/models:$(HOME)/.ollama/models
+MODEL_DIRS ?= $(abspath $(CURDIR)/../models):$(HOME)/.lmstudio/models:$(HOME)/.ollama/models
 # The hardware profile of this Mac (magma profile): machine data, git ignored.
 DEFS := -DMAGMA_KERNEL_DIR='"$(CURDIR)/kernels"' -DMAGMA_PROFILE_PATH='"$(CURDIR)/profile.txt"' \
         -DMAGMA_MODEL_DIRS='"$(MODEL_DIRS)"'

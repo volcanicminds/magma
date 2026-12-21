@@ -1,3 +1,5 @@
+# Models downloaded for magma: tens of GB.
+/models/
 # Build output.
 engine/build/
 __pycache__/
