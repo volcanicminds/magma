@@ -1,3 +1,6 @@
+// The DFlash 2 drafter beside the model. Its draft vocabulary ranges and its acceptance model with the
+// refit follow Splash 9673ab7 (github.com/paperniuk/splash, Apache-2.0, runtime/model/QwenHybridLayout.hpp
+// and VerifyBudget), written here in C and refitted at another interval.
 #include "dflash.h"
 
 #include <errno.h>

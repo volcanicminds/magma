@@ -1,3 +1,6 @@
+// The DFlash 2 drafter's interface. The draft vocabularies and the acceptance model it declares follow
+// Splash 9673ab7 (github.com/paperniuk/splash, Apache-2.0, runtime/model/QwenHybridLayout.hpp and
+// VerifyBudget), written here in C and refitted at another interval.
 #ifndef MAGMA_DFLASH_H
 #define MAGMA_DFLASH_H
 
