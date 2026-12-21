@@ -70,6 +70,7 @@ typedef struct {
     size_t n_docs;
     const magma_json *tools;  // a non-empty array, or NULL
     int add_generation_prompt, enable_thinking, preserve_thinking;
+    magma_plain_spans *plain;  // gets the stretches of the output taken from the request; may be NULL
     const char *effort;  // Qwen4: the effort the system line names, "off" when enable_thinking is 0
 } chat;
 
@@ -337,10 +338,31 @@ static str content_of(const chat *c, const msg *m) {
     do {                                    \
         if (magma_bytes_puts(o, lit)) goto oom; \
     } while (0)
-#define PUTS(x)                                   \
-    do {                                          \
-        const str x_ = (x);                       \
-        if (magma_bytes_put(o, x_.s, x_.n)) goto oom; \
+// The bytes of o from off on came from the request: no special token is read in them.
+static int mark_plain(const chat *c, const magma_bytes *o, size_t off) {
+    magma_plain_spans *p = c->plain;
+    if (!p || o->n == off) return 0;
+    if (p->n == p->cap) {
+        const size_t cap = p->cap ? 2 * p->cap : 64;
+        magma_plain_span *v = realloc(p->v, cap * sizeof *v);
+        if (!v) return -1;
+        p->v = v;
+        p->cap = cap;
+    }
+    p->v[p->n++] = (magma_plain_span){off, o->n - off};
+    return 0;
+}
+
+static int put_plain(const chat *c, magma_bytes *o, const char *s, size_t n) {
+    const size_t off = o->n;
+    return magma_bytes_put(o, s, n) || mark_plain(c, o, off) ? -1 : 0;
+}
+
+// PUT writes the template's own text, PUTS a string of the request.
+#define PUTS(x)                                        \
+    do {                                               \
+        const str x_ = (x);                            \
+        if (put_plain(c, o, x_.s, x_.n)) goto oom;     \
     } while (0)
 
 static const char TOOLS_HEAD[] = "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>";
@@ -356,25 +378,28 @@ static const char TOOLS_TAIL[] =
     "</IMPORTANT>";
 
 // A tool as common_chat_tools_to_json_oaicompat rebuilds it, through tojson.
-static int put_tool(magma_bytes *o, const magma_json *t) {
+static int put_tool(const chat *c, magma_bytes *o, const magma_json *t) {
+    const size_t off = o->n;
     const magma_json *fn = magma_json_get(t, "function"), *desc = magma_json_get(fn, "description");
     const magma_json *params = magma_json_get(fn, "parameters");
     return magma_bytes_puts(o, "{\"type\": \"function\", \"function\": {\"name\": ") ||
            magma_json_dump(magma_json_get(fn, "name"), o) || magma_bytes_puts(o, ", \"description\": ") ||
            (desc ? magma_json_dump(desc, o) : magma_bytes_puts(o, "\"\"")) || magma_bytes_puts(o, ", \"parameters\": ") ||
-           (params ? magma_json_dump(params, o) : magma_bytes_puts(o, "{}")) || magma_bytes_puts(o, "}}");
+           (params ? magma_json_dump(params, o) : magma_bytes_puts(o, "{}")) || magma_bytes_puts(o, "}}") ||
+           mark_plain(c, o, off);
 }
 
 // A tool call after its "<function=": the name, each argument as a parameter (a string as it is,
 // another value through tojson), the closing tags. Both templates write it so.
-static int put_call(magma_bytes *o, const call *tc) {
-    if (magma_bytes_put(o, tc->name.s, tc->name.n) || magma_bytes_puts(o, ">\n")) return -1;
+static int put_call(const chat *c, magma_bytes *o, const call *tc) {
+    if (put_plain(c, o, tc->name.s, tc->name.n) || magma_bytes_puts(o, ">\n")) return -1;
     for (size_t a = 0; tc->args && a < tc->args->obj.n; a++) {
         const magma_json *v = tc->args->obj.v[a];
         const str k = js(tc->args->obj.k[a]);
-        if (magma_bytes_puts(o, "<parameter=") || magma_bytes_put(o, k.s, k.n) || magma_bytes_puts(o, ">\n") ||
-            (v->type == MAGMA_J_STRING ? magma_bytes_put(o, v->str.s, v->str.len) : magma_json_dump(v, o)) ||
-            magma_bytes_puts(o, "\n</parameter>\n"))
+        if (magma_bytes_puts(o, "<parameter=") || put_plain(c, o, k.s, k.n) || magma_bytes_puts(o, ">\n")) return -1;
+        const size_t off = o->n;
+        if ((v->type == MAGMA_J_STRING ? magma_bytes_put(o, v->str.s, v->str.len) : magma_json_dump(v, o)) ||
+            mark_plain(c, o, off) || magma_bytes_puts(o, "\n</parameter>\n"))
             return -1;
     }
     return magma_bytes_puts(o, "</function>\n</tool_call>");
@@ -389,7 +414,7 @@ static int render(const chat *c, magma_bytes *o, size_t *gen_at, char *err, size
         PUT(TOOLS_HEAD);
         for (size_t i = 0; i < c->tools->arr.n; i++) {
             PUT("\n");
-            if (put_tool(o, c->tools->arr.v[i])) goto oom;
+            if (put_tool(c, o, c->tools->arr.v[i])) goto oom;
         }
         PUT(TOOLS_TAIL);
         if (m[0].role == R_SYSTEM) {
@@ -445,7 +470,7 @@ static int render(const chat *c, magma_bytes *o, size_t *gen_at, char *err, size
             for (size_t k = 0; k < m[i].n_calls; k++) {
                 const call *tc = &c->calls[m[i].first_call + k];
                 PUT(k ? "\n<tool_call>\n<function=" : trim(content).n ? "\n\n<tool_call>\n<function=" : "<tool_call>\n<function=");
-                if (put_call(o, tc)) goto oom;
+                if (put_call(c, o, tc)) goto oom;
             }
             PUT("<|im_end|>\n");
             break;
@@ -537,7 +562,7 @@ static int render_qwen4(const chat *c, magma_bytes *o, size_t *gen_at, char *err
     if (c->tools) {
         PUT(Q4_TOOLS_HEAD);
         for (size_t i = 0; i < c->tools->arr.n; i++) {
-            if (put_tool(o, c->tools->arr.v[i])) goto oom;
+            if (put_tool(c, o, c->tools->arr.v[i])) goto oom;
             PUT("\n");
         }
         PUT(Q4_TOOLS_TAIL);
@@ -566,7 +591,7 @@ static int render_qwen4(const chat *c, magma_bytes *o, size_t *gen_at, char *err
             PUTS(trim(content));
             for (size_t k = 0; k < m->n_calls; k++) {
                 PUT("<tool_call>\n<function=");
-                if (put_call(o, &c->calls[m->first_call + k])) goto oom;
+                if (put_call(c, o, &c->calls[m->first_call + k])) goto oom;
             }
             PUT("<|im_end|>\n");
             break;
@@ -592,9 +617,9 @@ done:
     return rc;
 }
 
-int magma_chat_render(magma_chat_kind kind, const magma_json *body, magma_bytes *out, size_t *gen_at, char *err,
-                    size_t err_len) {
-    chat c = {.kind = kind};
+int magma_chat_render(magma_chat_kind kind, const magma_json *body, magma_bytes *out, size_t *gen_at,
+                    magma_plain_spans *plain, char *err, size_t err_len) {
+    chat c = {.kind = kind, .plain = plain};
     size_t at = 0;
     int rc = -1;
     if (kind != MAGMA_CHAT_QWEN35 && kind != MAGMA_CHAT_QWEN4) {

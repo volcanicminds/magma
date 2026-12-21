@@ -1017,6 +1017,7 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
     char err[512];
     magma_json_doc *d = magma_json_parse(body_text, body_n, err, sizeof err);
     magma_bytes prompt = {0};
+    magma_plain_spans plain = {0};  // what the prompt takes from the request
     reply_text text = {0};
     uint32_t *ids = NULL, *gp = NULL, *forced = NULL;
     size_t n_ids = 0, cap_ids = 0, n_gp = 0, cap_gp = 0, gen_at = 0, n_forced = 0, cap_forced = 0;
@@ -1040,7 +1041,7 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
         goto done;
     }
     const magma_json *body = magma_json_root(d);
-    if (read_req(s->o, body, &q, err, sizeof err) || magma_chat_render(s->chat_kind, body, &prompt, &gen_at, err, sizeof err) ||
+    if (read_req(s->o, body, &q, err, sizeof err) || magma_chat_render(s->chat_kind, body, &prompt, &gen_at, &plain, err, sizeof err) ||
         magma_tools_read(s->chat_kind, magma_json_get(body, "tools"), &tools, err, sizeof err)) {
         api_error(r, fmt, 400, err);
         goto done;
@@ -1054,7 +1055,7 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
         api_error(r, fmt, 500, "the generation prompt does not start the assistant's turn");
         goto done;
     }
-    if (magma_tok_encode(s->tok, (const uint8_t *)prompt.p, prompt.n, 1, &ids, &n_ids, &cap_ids) ||
+    if (magma_tok_encode_plain(s->tok, (const uint8_t *)prompt.p, prompt.n, &plain, 1, &ids, &n_ids, &cap_ids) ||
         magma_tok_encode(s->tok, (const uint8_t *)gen, gen_n, 0, &gp, &n_gp, &cap_gp) ||
         forced_tokens(s, &q, &forced, &n_forced, &cap_forced) || reply_begin(s, gen, gen_n, gp, n_gp, &text)) {
         api_error(r, fmt, 500, "out of memory");
@@ -1367,6 +1368,7 @@ done:
     magma_bytes_free(&text.text);
     magma_bytes_free(&text.tag);
     magma_bytes_free(&prompt);
+    free(plain.v);
     magma_json_free(d);
 }
 
@@ -1562,14 +1564,15 @@ static void count_tokens(server *s, magma_http_req *r, const char *body_text, si
     char err[512];
     magma_json_doc *d = magma_json_parse(body_text, body_n, err, sizeof err);
     magma_bytes prompt = {0};
+    magma_plain_spans plain = {0};  // what the prompt takes from the request
     uint32_t *ids = NULL;
     size_t n_ids = 0, cap_ids = 0, gen_at = 0;
     req q;
     jw w = {0};
     if (!d || read_req(s->o, magma_json_root(d), &q, err, sizeof err) ||
-        magma_chat_render(s->chat_kind, magma_json_root(d), &prompt, &gen_at, err, sizeof err)) {
+        magma_chat_render(s->chat_kind, magma_json_root(d), &prompt, &gen_at, &plain, err, sizeof err)) {
         api_error(r, API_ANTHROPIC, 400, err);
-    } else if (magma_tok_encode(s->tok, (const uint8_t *)prompt.p, prompt.n, 1, &ids, &n_ids, &cap_ids)) {
+    } else if (magma_tok_encode_plain(s->tok, (const uint8_t *)prompt.p, prompt.n, &plain, 1, &ids, &n_ids, &cap_ids)) {
         api_error(r, API_ANTHROPIC, 500, "out of memory");
     } else {
         w_f(&w, "{\"input_tokens\":%zu}", n_ids);
@@ -1577,6 +1580,7 @@ static void count_tokens(server *s, magma_http_req *r, const char *body_text, si
     }
     free(ids);
     magma_bytes_free(&prompt);
+    free(plain.v);
     magma_json_free(d);
 }
 
@@ -1870,7 +1874,7 @@ static int replay_case(const server *s, const magma_json *c, jw *w) {
     uint32_t *gp = NULL;
     size_t gen_at = 0, n_gp = 0, cap_gp = 0;
     int rc = -1;
-    if (!d || magma_chat_render(s->chat_kind, magma_json_root(d), &prompt, &gen_at, err, sizeof err) ||
+    if (!d || magma_chat_render(s->chat_kind, magma_json_root(d), &prompt, &gen_at, NULL, err, sizeof err) ||
         magma_tools_read(s->chat_kind, magma_json_get(magma_json_root(d), "tools"), &tools, err, sizeof err)) {
         fprintf(stderr, "replyparse: %s: %s\n", name->str.s, req.oom ? "out of memory" : err);
         goto done;

@@ -647,8 +647,26 @@ typedef struct {
     int64_t id;       // a special token
 } fragment;
 
+// Whether [off, off + len) shares a byte with a span of plain.
+static int touches_plain(const magma_plain_spans *plain, size_t off, size_t len) {
+    size_t lo = 0, hi = plain ? plain->n : 0;  // the first span ending past off
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (plain->v[mid].off + plain->v[mid].len <= off)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return plain && lo < plain->n && plain->v[lo].off < off + len;
+}
+
 int magma_tok_encode(const magma_tokenizer *t, const uint8_t *text, size_t len, int add_special, uint32_t **ids,
                    size_t *n, size_t *cap) {
+    return magma_tok_encode_plain(t, text, len, NULL, add_special, ids, n, cap);
+}
+
+int magma_tok_encode_plain(const magma_tokenizer *t, const uint8_t *text, size_t len, const magma_plain_spans *plain,
+                         int add_special, uint32_t **ids, size_t *n, size_t *cap) {
     work w = {.ids = ids, .n_ids = n, .cap_ids = cap};
     fragment *frag = NULL, *next = NULL;
     size_t n_frag = 0, frag_cap = 0, next_cap = 0;
@@ -670,16 +688,20 @@ int magma_tok_encode(const magma_tokenizer *t, const uint8_t *text, size_t len, 
                 next[n_next++] = frag[i];
                 continue;
             }
-            size_t at = frag[i].off;
+            size_t at = frag[i].off, from = at;
             const size_t end = frag[i].off + frag[i].len;
             for (;;) {
-                const uint8_t *hit = memmem(text + at, end - at, sp.ptr, sp.len);
+                const uint8_t *hit = memmem(text + from, end - from, sp.ptr, sp.len);
                 if (!hit) break;
                 const size_t pos = (size_t)(hit - text);
+                if (touches_plain(plain, pos, sp.len)) {
+                    from = pos + 1;
+                    continue;
+                }
                 if (grow((void **)&next, &next_cap, n_next + 2, sizeof *next)) goto done;
                 if (pos > at) next[n_next++] = (fragment){at, pos - at, -1};
                 next[n_next++] = (fragment){0, 0, t->special[s]};
-                at = pos + sp.len;
+                at = from = pos + sp.len;
             }
             if (at < end) {
                 if (grow((void **)&next, &next_cap, n_next + 1, sizeof *next)) goto done;

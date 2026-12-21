@@ -35,6 +35,22 @@ int magma_tok_is_control(const magma_tokenizer *t, uint32_t id);
 // of memory.
 int magma_tok_encode(const magma_tokenizer *t, const uint8_t *text, size_t len, int add_special, uint32_t **ids,
                    size_t *n, size_t *cap);
+
+// Stretches of a text where no special token is recognized, in increasing order and apart: a
+// prompt's bytes that come from a request, so that a message cannot forge a turn or a tool tag.
+// Starts zeroed; free v.
+typedef struct {
+    size_t off, len;
+} magma_plain_span;
+typedef struct {
+    magma_plain_span *v;
+    size_t n, cap;
+} magma_plain_spans;
+
+// magma_tok_encode, but a special token whose text touches a span of plain is read as ordinary
+// text. A text with no special token's text in its spans gives the same ids. plain may be NULL.
+int magma_tok_encode_plain(const magma_tokenizer *t, const uint8_t *text, size_t len, const magma_plain_spans *plain,
+                         int add_special, uint32_t **ids, size_t *n, size_t *cap);
 // The bytes of a token, as llama.cpp's token_to_piece with special true: special and
 // user-defined tokens give their text, the others their byte-decoded text. NULL for an id out of
 // range.

@@ -96,6 +96,8 @@ engine/build/magma run magma-settings.json
 
 The server listens only on a loopback address and checks no API key; clients that require one can send any value.
 
+In a chat request, a control tag written inside a message, a tool result or a tool definition (`<|im_start|>`, `<tool_call>` and the like) is read as plain text: only the chat template opens turns and calls. `/tokenize` still reads tags as its `parse_special` field says.
+
 | Method and path | What it answers |
 | --- | --- |
 | `POST /v1/chat/completions` | OpenAI chat completions, as one JSON reply or as server-sent events with `"stream": true` |

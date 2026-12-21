@@ -24,6 +24,9 @@
 #include "anthropic.h"
 #include "budget.h"
 #include "cache.h"
+#include "bytes.h"
+#include "json.h"
+#include "chat.h"
 #include "gguf.h"
 #include "gpu.h"
 #include "http.h"
@@ -317,8 +320,8 @@ static int test_gguf(void) {
 
 // A vocabulary-only GGUF: normal tokens a, b, c and abc, no merges, the given pre-tokenizer and,
 // when clean is 0 or 1, a clean_spaces flag.
-static void make_vocab(blob *b, const char *pre, int clean) {
-    static const char *const toks[] = {"a", "b", "c", "abc"};
+static void make_vocab_of(blob *b, const char *pre, int clean, const char *const *toks, const uint32_t *types,
+                          uint32_t n) {
     memset(b, 0, sizeof *b);
     put(b, "GGUF", 4);
     put_u32(b, 3);
@@ -339,18 +342,84 @@ static void make_vocab(blob *b, const char *pre, int clean) {
     put_str(b, "tokenizer.ggml.tokens");
     put_u32(b, MAGMA_V_ARRAY);
     put_u32(b, MAGMA_V_STRING);
-    put_u64(b, 4);
-    for (int i = 0; i < 4; i++) put_str(b, toks[i]);
+    put_u64(b, n);
+    for (uint32_t i = 0; i < n; i++) put_str(b, toks[i]);
     put_str(b, "tokenizer.ggml.token_type");
     put_u32(b, MAGMA_V_ARRAY);
     put_u32(b, MAGMA_V_I32);
-    put_u64(b, 4);
-    for (int i = 0; i < 4; i++) put_u32(b, 1);  // normal
+    put_u64(b, n);
+    for (uint32_t i = 0; i < n; i++) put_u32(b, types[i]);
     put_str(b, "tokenizer.ggml.merges");
     put_u32(b, MAGMA_V_ARRAY);
     put_u32(b, MAGMA_V_STRING);
     put_u64(b, 0);
     b->len = (b->len + 31) / 32 * 32;  // empty data section at the default alignment
+}
+
+static void make_vocab(blob *b, const char *pre, int clean) {
+    static const char *const toks[] = {"a", "b", "c", "abc"};
+    static const uint32_t types[] = {1, 1, 1, 1};  // normal
+    make_vocab_of(b, pre, clean, toks, types, 4);
+}
+
+// A request's text cannot name a special token: both templates mark what they take from the
+// request, and the tokenizer reads no special token there. Without the marks it does (the defect).
+static int test_plain_text(void) {
+    static const char *const toks[] = {"a", "<", "x", ">", "<x>"};
+    static const uint32_t types[] = {1, 1, 1, 1, 3};  // the last one a control token
+    char err[256];
+    blob b;
+    magma_gguf g;
+    make_vocab_of(&b, "qwen35", -1, toks, types, 5);
+    int ok = magma_gguf_parse(&g, b.data, b.len, NULL, err, sizeof err) == 0;
+    magma_tokenizer *t = ok ? magma_tok_load(&g, err, sizeof err) : NULL;
+    magma_plain_span at = {4, 3};  // the second <x> of "<x>a<x>a"
+    const magma_plain_spans plain = {&at, 1, 1};
+    static const uint32_t want[] = {4, 0, 1, 2, 3, 0};
+    uint32_t *ids = NULL;
+    size_t n = 0, cap = 0;
+    ok = t && !magma_tok_encode_plain(t, (const uint8_t *)"<x>a<x>a", 8, &plain, 0, &ids, &n, &cap) && n == 6 &&
+         !memcmp(ids, want, sizeof want);
+    n = 0;
+    ok = ok && !magma_tok_encode_plain(t, (const uint8_t *)"<x>a<x>a", 8, NULL, 0, &ids, &n, &cap) && n == 4 && ids[2] == 4;
+    free(ids);
+    magma_tok_free(t);
+    magma_gguf_close(&g);
+    int failed = report(ok, "tokens: no special token inside a plain stretch; without it the same text names one");
+
+    // every string of the request, and nothing of the template, is marked
+    static const char body[] =
+        "{\"messages\":[{\"role\":\"system\",\"content\":\"S1\"},{\"role\":\"user\",\"content\":\"U1\"},"
+        "{\"role\":\"assistant\",\"content\":\"A1\",\"reasoning_content\":\"R1\",\"tool_calls\":[{\"id\":\"c\","
+        "\"type\":\"function\",\"function\":{\"name\":\"N1\",\"arguments\":\"{\\\"K1\\\":\\\"V1\\\"}\"}}]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"c\",\"content\":\"T1\"},{\"role\":\"user\",\"content\":\"U2\"}],"
+        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"N1\",\"description\":\"D1\"}}],"
+        "\"preserve_thinking\":true,\"chat_template_kwargs\":{\"preserve_thinking\":true}}";
+    static const char *const inside[] = {"S1", "U1", "A1", "R1", "N1", "K1", "V1", "T1", "U2", "D1"};
+    for (int kind = 0; kind < 2; kind++) {
+        magma_json_doc *d = magma_json_parse(body, sizeof body - 1, err, sizeof err);
+        magma_bytes out = {0};
+        magma_plain_spans marks = {0};
+        ok = d && !magma_chat_render(kind ? MAGMA_CHAT_QWEN4 : MAGMA_CHAT_QWEN35, magma_json_root(d), &out, NULL, &marks,
+                                   err, sizeof err);
+        for (size_t i = 0; ok && i < sizeof inside / sizeof inside[0]; i++) {
+            int marked = 0;
+            for (size_t k = 0; k < marks.n; k++)
+                marked |= memmem(out.p + marks.v[k].off, marks.v[k].len, inside[i], 2) != NULL;
+            ok = marked;
+            if (!marked) printf("  %s is not marked\n", inside[i]);
+        }
+        for (size_t k = 0; ok && k < marks.n; k++)
+            ok = !memmem(out.p + marks.v[k].off, marks.v[k].len, "<|im_", 5) &&
+                 (!k || marks.v[k - 1].off + marks.v[k - 1].len <= marks.v[k].off);
+        if (!d) printf("  %s\n", err);
+        free(marks.v);
+        magma_bytes_free(&out);
+        magma_json_free(d);
+        failed |= report(ok, kind ? "chat: Qwen4's prompt marks what comes from the request"
+                                  : "chat: Qwen3.5's prompt marks what comes from the request");
+    }
+    return failed;
 }
 
 // The pre-tokenizer choice: qwen4 takes a word that is a token in full as that
@@ -4908,6 +4977,7 @@ int magma_selftest(void) {
     failed |= test_sample_scan();
     failed |= test_gguf();
     failed |= test_tokenizer();
+    failed |= test_plain_text();
     failed |= test_ranges();
     failed |= test_cache();
     failed |= test_cache_admit();

@@ -6,6 +6,7 @@
 #include "bytes.h"
 #include "gguf.h"
 #include "json.h"
+#include "tokenizer.h"
 
 typedef enum { MAGMA_CHAT_QWEN35, MAGMA_CHAT_QWEN4 } magma_chat_kind;
 
@@ -22,5 +23,5 @@ int magma_chat_check(const magma_gguf *g, magma_chat_kind *kind, char *err, size
 // message (llama.cpp continues it), and what llama.cpp leaves unspecified. *gen_at, unless NULL, gets
 // the offset in out where the generation prompt starts (out's end without one): what follows is
 // llama.cpp's generation_prompt.
-int magma_chat_render(magma_chat_kind kind, const magma_json *body, magma_bytes *out, size_t *gen_at, char *err,
-                    size_t err_len);
+int magma_chat_render(magma_chat_kind kind, const magma_json *body, magma_bytes *out, size_t *gen_at,
+                    magma_plain_spans *plain, char *err, size_t err_len);

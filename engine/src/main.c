@@ -5512,7 +5512,7 @@ static int render_file(magma_chat_kind kind, const char *req_path, const char *o
     magma_bytes prompt = {0};
     magma_json_doc *d = magma_json_parse((const char *)text, len, err, sizeof err);
     int rc = 1;
-    if (!d || magma_chat_render(kind, magma_json_root(d), &prompt, NULL, err, sizeof err) != 0) {
+    if (!d || magma_chat_render(kind, magma_json_root(d), &prompt, NULL, NULL, err, sizeof err) != 0) {
         fprintf(stderr, "%s: %s\n", req_path, err);
         goto done;
     }
