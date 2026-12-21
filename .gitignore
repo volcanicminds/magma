@@ -1,0 +1,8 @@
+# Build output.
+engine/build/
+__pycache__/
+# The engine's hardware profile of the Mac it runs on (magma profile): rebuilt by measuring.
+engine/profile.txt
+# Prompt states saved by magma serve: conversations' token ids and states, private.
+engine/states/
+.DS_Store

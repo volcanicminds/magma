@@ -1,0 +1,235 @@
+#include "qsacheck.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "gguf.h"
+#include "ref.h"
+
+#define MASK_HIDDEN (-65504.0f)  // fwd.c's and qsa_mask's hidden cell
+#define FULL_EVERY 1024          // positions between sweeps of every pool
+// A pooled key is rounded to f16 on both sides from values that differ by float rounding, so an
+// element on a rounding boundary may land one f16 step apart: at most 2^-10 of the largest value.
+#define POOL_TOL 2e-3
+// A pool score sums f16 x f16 products, exact in f32, in f32 on the GPU and in double here: the
+// difference stays under 128 * 2^-24 of the sum of the products' magnitudes for 128 values a head.
+#define SCORE_TOL 1e-5
+
+struct magma_qsa_check {
+    const magma_model *m;
+    uint32_t n, nh, pool, n_top, first_sparse, n_ctx;
+    uint32_t next;  // the position after the last one checked
+    int dense;
+    const float *knorm[MAGMA_MAX_LAYERS];
+    float *raw, *out, *q, *pooled, *score, *sorted;
+    uint8_t *vis_gpu, *vis_cpu;
+    // Counts and worst errors; failed after a step returned -1.
+    int failed;
+    uint64_t pools, sparse, near_ties, boundary_ties;
+    double pool_err, score_err;
+    uint32_t pool_err_pos, score_err_pos;
+};
+
+void magma_qsa_check_free(magma_qsa_check *c) {
+    if (!c) return;
+    free(c->raw);
+    free(c->out);
+    free(c->q);
+    free(c->pooled);
+    free(c->score);
+    free(c->sorted);
+    free(c->vis_gpu);
+    free(c->vis_cpu);
+    free(c);
+}
+
+magma_qsa_check *magma_qsa_check_new(const magma_model *m, uint32_t n_ctx, int dense, char *err, size_t err_len) {
+    const magma_hparams *hp = &m->hp;
+    if (hp->arch != MAGMA_ARCH_QWEN4EXP) {
+        magma_errf(err, err_len, "the sparse attention check needs a qwen4exp model");
+        return NULL;
+    }
+    magma_qsa_check *c = calloc(1, sizeof *c);
+    if (!c) {
+        magma_errf(err, err_len, "out of memory");
+        return NULL;
+    }
+    c->m = m;
+    c->n = hp->idx_head_dim;
+    c->nh = hp->idx_n_head;
+    c->pool = hp->idx_pool;
+    c->n_top = hp->idx_top_k / hp->idx_pool;
+    c->first_sparse = (c->n_top + 1) * c->pool - 1;
+    c->n_ctx = n_ctx;
+    c->dense = dense;
+    for (uint32_t il = 0; il < hp->n_layer; il++) {
+        const magma_tensor *t = m->layers[il].idx_k_norm;
+        if (m->layers[il].kind != MAGMA_LAYER_ATTENTION) continue;
+        if (!t || t->type != MAGMA_T_F32 || t->ne[0] != c->n) {
+            magma_errf(err, err_len, "layer %u: the indexer's key norm is not %u f32 values", il, c->n);
+            magma_qsa_check_free(c);
+            return NULL;
+        }
+        c->knorm[il] = (const float *)magma_tensor_data(m, t);
+    }
+    const size_t n_pool = n_ctx / c->pool + 1;
+    if (!(c->raw = malloc((size_t)c->pool * c->n * sizeof(float))) || !(c->out = malloc(c->n * sizeof(float))) ||
+        !(c->q = malloc((size_t)c->nh * c->n * sizeof(float))) ||
+        !(c->pooled = malloc(n_pool * c->n * sizeof(float))) || !(c->score = malloc(n_pool * sizeof(float))) ||
+        !(c->sorted = malloc(n_pool * sizeof(float))) ||
+        !(c->vis_gpu = malloc(n_ctx)) || !(c->vis_cpu = malloc(n_ctx))) {
+        magma_errf(err, err_len, "out of memory");
+        magma_qsa_check_free(c);
+        return NULL;
+    }
+    return c;
+}
+
+// Pool p of layer il recomputed from the GPU's raw keys against the GPU's pooled key.
+static int check_pool(magma_qsa_check *c, uint32_t il, const magma_fwd_qsa *s, uint32_t p, uint32_t pos, char *err,
+                      size_t err_len) {
+    const magma_hparams *hp = &c->m->hp;
+    const uint32_t n = c->n, first = p * c->pool;
+    for (size_t i = 0; i < (size_t)c->pool * n; i++) c->raw[i] = (float)s->raw[(size_t)first * n + i];
+    magma_ref_qsa_pool(c->raw, c->pool, n, c->knorm[il], hp->rms_eps, hp->rope_dims, hp->rope_freq_base, first, 1,
+                     c->out);
+    double top = 0, worst = 0;
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const double d = fabs((double)c->out[i] - (double)s->pooled[(size_t)p * n + i]);
+        if (fabs(c->out[i]) > top) top = fabs(c->out[i]);
+        if (d > worst) {
+            worst = d;
+            at = i;
+        }
+    }
+    const double rel = top > 0 ? worst / top : worst;
+    if (rel > c->pool_err) {
+        c->pool_err = rel;
+        c->pool_err_pos = pos;
+    }
+    c->pools++;
+    if (rel > POOL_TOL) {
+        magma_errf(err, err_len, "layer %u, pool %u at position %u: value %u is %g on the GPU, %g here (%.3g of the largest)",
+                 il, p, pos, at, (double)s->pooled[(size_t)p * n + at], (double)c->out[at], rel);
+        return -1;
+    }
+    return 0;
+}
+
+// The sparse token's scores from the GPU's query and pooled keys, and its mask from the GPU's scores.
+static int check_sparse(magma_qsa_check *c, uint32_t il, const magma_fwd_qsa *s, uint32_t pos, char *err,
+                        size_t err_len) {
+    const uint32_t n = c->n, nh = c->nh, n_pool = (pos + 1) / c->pool;
+    for (size_t i = 0; i < (size_t)nh * n; i++) c->q[i] = (float)(_Float16)s->q[i];  // qsa_score stages f16
+    for (size_t i = 0; i < (size_t)n_pool * n; i++) c->pooled[i] = (float)s->pooled[i];
+    magma_ref_qsa_scores(c->q, nh, n, c->pooled, n_pool, c->score);
+    const double scale = 1.0 / sqrt((double)n);
+    double bound_max = 0;
+    for (uint32_t p = 0; p < n_pool; p++) {
+        double b = 0;
+        for (uint32_t h = 0; h < nh; h++)
+            for (uint32_t i = 0; i < n; i++) b += fabs((double)c->q[h * n + i] * c->pooled[(size_t)p * n + i]);
+        b *= scale;
+        if (b > bound_max) bound_max = b;
+        const double d = fabs((double)s->score[p] - (double)c->score[p]), rel = b > 0 ? d / b : d;
+        if (rel > c->score_err) {
+            c->score_err = rel;
+            c->score_err_pos = pos;
+        }
+        if (rel > SCORE_TOL) {
+            magma_errf(err, err_len, "layer %u, position %u: pool %u scores %.9g on the GPU, %.9g here", il, pos, p,
+                     (double)s->score[p], (double)c->score[p]);
+            return -1;
+        }
+    }
+    // The selection from the GPU's own scores must be the GPU's mask, cell for cell.
+    magma_ref_qsa_select(s->score, c->n_top, c->pool, pos, c->sorted, c->vis_gpu);
+    if (c->sorted[c->n_top - 1] == c->sorted[c->n_top]) c->boundary_ties++;
+    for (uint32_t i = 0; i < s->n_kv; i++) {
+        const float v = (float)s->mask[i];
+        const int want = i <= pos && c->vis_gpu[i];
+        if (want ? v != 0.0f : v != MASK_HIDDEN) {
+            magma_errf(err, err_len, "layer %u, position %u: cell %u is %g in the GPU's mask, the selection %s it", il,
+                     pos, i, (double)v, want ? "keeps" : "drops");
+            return -1;
+        }
+    }
+    // The selection from this side's scores may differ only at pools as close to the threshold as
+    // the scores' tolerance.
+    const float thr = magma_ref_qsa_select(c->score, c->n_top, c->pool, pos, c->sorted, c->vis_cpu);
+    const double near = 2 * SCORE_TOL * bound_max;
+    for (uint32_t p = 0; p < n_pool; p++) {
+        if (c->vis_cpu[(size_t)p * c->pool] == c->vis_gpu[(size_t)p * c->pool]) continue;
+        if (fabs((double)c->score[p] - thr) > near) {
+            magma_errf(err, err_len, "layer %u, position %u: pool %u (score %.9g, threshold %.9g) is %s only on the GPU",
+                     il, pos, p, (double)c->score[p], (double)thr, c->vis_gpu[(size_t)p * c->pool] ? "kept" : "dropped");
+            return -1;
+        }
+        c->near_ties++;
+    }
+    return 0;
+}
+
+static int check_step(magma_qsa_check *c, const magma_fwd *f, uint32_t pos, char *err, size_t err_len);
+
+int magma_qsa_check_step(magma_qsa_check *c, const magma_fwd *f, uint32_t pos, char *err, size_t err_len) {
+    if (c->failed) {
+        magma_errf(err, err_len, "the check failed earlier");
+        return -1;
+    }
+    if (check_step(c, f, pos, err, err_len) == 0) return 0;
+    c->failed = 1;
+    return -1;
+}
+
+static int check_step(magma_qsa_check *c, const magma_fwd *f, uint32_t pos, char *err, size_t err_len) {
+    const magma_hparams *hp = &c->m->hp;
+    const uint32_t n_pool = (pos + 1) / c->pool;
+    const int sparse = !c->dense && n_pool > c->n_top;
+    // A position after a gap (a batched prompt, unchecked) sweeps too: the gap's pools were built
+    // without a check.
+    const int sweep = pos != c->next || pos == c->first_sparse ||
+                      (pos > c->first_sparse && (pos - c->first_sparse) % FULL_EVERY == 0);
+    for (uint32_t il = 0; il < hp->n_layer; il++) {
+        if (c->m->layers[il].kind != MAGMA_LAYER_ATTENTION) continue;
+        magma_fwd_qsa s;
+        if (magma_fwd_qsa_state(f, il, &s) != 0 || s.n_raw != pos + 1) {
+            magma_errf(err, err_len, "layer %u: no indexer state at position %u", il, pos);
+            return -1;
+        }
+        if (sweep) {
+            for (uint32_t p = 0; p < n_pool; p++)
+                if (check_pool(c, il, &s, p, pos, err, err_len) != 0) return -1;
+        } else if ((pos + 1) % c->pool == 0 && check_pool(c, il, &s, n_pool - 1, pos, err, err_len) != 0) {
+            return -1;
+        }
+        if (sparse != (s.pos == pos)) {
+            magma_errf(err, err_len, "layer %u: position %u encoded %s, expected %s", il, pos,
+                     s.pos == pos ? "sparse" : "dense", sparse ? "sparse" : "dense");
+            return -1;
+        }
+        if (sparse && check_sparse(c, il, &s, pos, err, err_len) != 0) return -1;
+    }
+    c->sparse += sparse;
+    c->next = pos + 1;
+    return 0;
+}
+
+void magma_qsa_check_report(const magma_qsa_check *c, FILE *out) {
+    if (c->failed) {
+        fprintf(out, "sparse attention check: FAILED (the first failure above) after %llu pooled keys and %llu sparse "
+                     "positions\n",
+                (unsigned long long)c->pools, (unsigned long long)c->sparse);
+        return;
+    }
+    fprintf(out,
+            "sparse attention check: %llu pooled keys, worst %.3g of the largest value (position %u, tolerance %g); "
+            "%llu sparse positions, worst score error %.3g of the products' magnitude (position %u, tolerance %g), "
+            "masks equal to the selection; %llu pools kept differently from this side's scores, all near ties; "
+            "%llu layer positions with a tie across the threshold\n",
+            (unsigned long long)c->pools, c->pool_err, c->pool_err_pos, POOL_TOL, (unsigned long long)c->sparse,
+            c->score_err, c->score_err_pos, SCORE_TOL, (unsigned long long)c->near_ties,
+            (unsigned long long)c->boundary_ties);
+}

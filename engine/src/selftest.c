@@ -1,0 +1,4945 @@
+// magma selftest: checks that need no model file. Every comparison is also run against a planted
+// defect, which it must catch, or it proves nothing.
+#include "selftest.h"
+
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "anthropic.h"
+#include "budget.h"
+#include "cache.h"
+#include "gguf.h"
+#include "gpu.h"
+#include "http.h"
+#include "hwprobe.h"
+#include "kargs.h"
+#include "kernels.h"
+#include "kld.h"
+#include "model.h"
+#include "profile.h"
+#include "quant.h"
+#include "ref.h"
+#include "reply.h"
+#include "dflash.h"
+#include "draft.h"
+#include "experts.h"
+#include "fwd.h"
+#include "sampler.h"
+#include "states.h"
+#include "syscheck.h"
+#include "tokenizer.h"
+
+#ifndef MAGMA_KERNEL_DIR
+#error "MAGMA_KERNEL_DIR must be defined by the Makefile"
+#endif
+
+static int report(int ok, const char *what) {
+    printf("%s %s\n", ok ? "ok" : "FAIL", what);
+    return !ok;
+}
+
+// The wired memory reader (magma_wired_bytes) against the rate limit of host_statistics64 (hwprobe.c):
+// 16 locks and unlocks of 64 MiB, 25 ms apart, each read right after must have moved by
+// at least half of it the right way. A reader through host_statistics64 sees about the first 4.
+static int test_wired(void) {
+    const size_t len = (size_t)64 << 20;
+    const int changes = 16;
+    char err[512] = "";
+    uint64_t last = 0;
+    int seen = 0, locked = 0;
+    char missed[128] = "";  // the changes not seen, with what the reader moved by
+    void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    int ok = p != MAP_FAILED && magma_wired_bytes(&last, err, sizeof err) == 0;
+    for (int i = 0; ok && i < changes; i++) {
+        ok = (locked ? munlock(p, len) : mlock(p, len)) == 0;
+        if (!ok) break;
+        locked = !locked;
+        uint64_t now_b = 0;
+        ok = magma_wired_bytes(&now_b, err, sizeof err) == 0;
+        const double moved = (double)now_b - (double)last;
+        const int saw = locked ? moved >= len / 2.0 : moved <= -(len / 2.0);
+        seen += saw;
+        if (!saw && strlen(missed) < sizeof missed - 32)
+            snprintf(missed + strlen(missed), sizeof missed - strlen(missed), "%s%d %s by %.0f MB",
+                     *missed ? ", " : "; missed ", i, locked ? "lock" : "unlock", moved / 1e6);
+        last = now_b;
+        usleep(25000);
+    }
+    if (locked) munlock(p, len);
+    if (p != MAP_FAILED) munmap(p, len);
+    char what[256];
+    snprintf(what, sizeof what, "wired memory: %d of %d locks and unlocks of %.3f GB seen, 25 ms apart%s%s%s", seen,
+             changes, len / 1e9, missed, *err ? ": " : "", err);
+    return report(ok && seen == changes, what);
+}
+
+// The fewest and most locks (mlock calls) on a page of [p, p + len), the user wire counts of the
+// map entries over it. 0, or -1 when the map could not be read.
+static int lock_counts(const void *p, size_t len, unsigned *lo, unsigned *hi) {
+    mach_vm_address_t at = (mach_vm_address_t)(uintptr_t)p;
+    const mach_vm_address_t end = at + len;
+    *lo = UINT32_MAX;
+    *hi = 0;
+    while (at < end) {
+        mach_vm_size_t size = 0;
+        natural_t depth = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t n = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (mach_vm_region_recurse(mach_task_self(), &at, &size, &depth, (vm_region_recurse_info_t)&info, &n) !=
+            KERN_SUCCESS)
+            return -1;
+        if (at >= end) break;
+        if (info.user_wired_count < *lo) *lo = info.user_wired_count;
+        if (info.user_wired_count > *hi) *hi = info.user_wired_count;
+        at += size;
+    }
+    return 0;
+}
+
+// magma_mem_lock over 2.5 slices off the page grid: every page locked once, none
+// after the unlock. The planted lock in slices of the unrounded range locks the pages where two
+// slices meet twice, which one unlock of the range would leave locked.
+static int test_mem_lock(void) {
+    const size_t page = (size_t)getpagesize(), len = MAGMA_LOCK_SLICE * 5 / 2 + 3 * page;
+    uint8_t *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (m == MAP_FAILED) return report(0, "memory lock: no memory to lock");
+    const uint8_t *p = m + 100;
+    const size_t n = MAGMA_LOCK_SLICE * 5 / 2 + page;
+    unsigned lo1 = 0, hi1 = 0, lo0 = 0, hi0 = 0, lo_p = 0, hi_p = 0;
+    int ok = magma_mem_lock(p, n, 1) == 0 && lock_counts(p, n, &lo1, &hi1) == 0 && lo1 == 1 && hi1 == 1;
+    ok = magma_mem_lock(p, n, 0) == 0 && lock_counts(p, n, &lo0, &hi0) == 0 && hi0 == 0 && ok;
+    for (size_t done = 0; done < n; done += MAGMA_LOCK_SLICE)
+        (void)mlock(p + done, n - done < MAGMA_LOCK_SLICE ? n - done : MAGMA_LOCK_SLICE);
+    const int planted = lock_counts(p, n, &lo_p, &hi_p) == 0 && hi_p == 2;
+    munmap(m, len);
+    char what[256];
+    snprintf(what, sizeof what, "memory lock: %.3f GB off the page grid in slices of %.3f GB, each page locked %u to "
+             "%u times, then %u; planted unrounded slices lock a page %u times", n / 1e9, MAGMA_LOCK_SLICE / 1e9,
+             lo1, hi1, hi0, hi_p);
+    return report(ok && planted, what);
+}
+
+// The load gate on planted values: it reads Metal's working set, not the setting.
+// Working sets of 10,923 and 16,384 MB stand for 16 and 24 GiB Macs at macOS's default (two thirds
+// of the memory, estimate: no such default measured here), with the setting at 0 or unread; one MB
+// below the floor and at it; no Metal device; then the reader on the live sysctl, where only the read must work.
+static int test_limit(void) {
+    const uint64_t mb = 1 << 20;
+    struct { long limit; uint64_t ws; int want; } cases[] = {
+        { 0, 10923 * mb, 0 }, { MAGMA_WIRED_LIMIT_MIN_MB - 1, (MAGMA_WIRED_LIMIT_MIN_MB - 1) * mb, 0 },
+        { MAGMA_WIRED_LIMIT_MIN_MB, MAGMA_WIRED_LIMIT_MIN_MB * mb, 1 }, { 0, 16384 * mb, 1 }, { -1, 16384 * mb, 1 },
+        { MAGMA_WIRED_LIMIT_MIN_MB, 0, 0 }, { -1, 0, 0 },
+    };
+    int ok = 1;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char why[384] = "";
+        int got = magma_wired_limit_ok(cases[i].limit, cases[i].ws, why, sizeof why);
+        // A refusal that would set the limit must raise it.
+        const char *set = strstr(why, "wired_limit_mb=");
+        if (got != cases[i].want || (!got && why[0] == '\0') ||
+            (set && strtol(set + strlen("wired_limit_mb="), NULL, 10) * (long)mb <= (long)cases[i].ws)) {
+            printf("  limit %ld, working set %llu gave %d (%s), want %d\n", cases[i].limit,
+                   (unsigned long long)cases[i].ws, got, why, cases[i].want);
+            ok = 0;
+        }
+    }
+    int failed = report(ok, "load gate on Metal's working set at 16 and 24 GiB defaults, the floor and no device");
+    errno = 0;
+    long live = magma_wired_limit_mb();
+    if (live < 0) {
+        printf("FAIL live wired limit read: %s\n", strerror(errno));
+        return 1;
+    }
+    printf("ok live wired limit read: %ld MB\n", live);
+    return failed;
+}
+
+// A synthetic GGUF in memory: general.alignment 32 and one tensor "t" of shape [256, rows].
+typedef struct {
+    uint8_t data[8192];
+    size_t len;
+} blob;
+
+static void put(blob *b, const void *p, size_t n) {
+    memcpy(b->data + b->len, p, n);
+    b->len += n;
+}
+static void put_u32(blob *b, uint32_t v) { put(b, &v, 4); }
+static void put_u64(blob *b, uint64_t v) { put(b, &v, 8); }
+static void put_str(blob *b, const char *s) {
+    put_u64(b, strlen(s));
+    put(b, s, strlen(s));
+}
+
+// One tensor t; with arch, a general.architecture key after the alignment.
+static void make_gguf(blob *b, uint32_t type, uint64_t ne0, uint64_t rows, uint64_t data_bytes, const char *arch) {
+    memset(b, 0, sizeof *b);
+    put(b, "GGUF", 4);
+    put_u32(b, 3);
+    put_u64(b, 1);              // tensors
+    put_u64(b, arch ? 2 : 1);   // keys
+    put_str(b, "general.alignment");
+    put_u32(b, MAGMA_V_U32);
+    put_u32(b, 32);
+    if (arch) {
+        put_str(b, "general.architecture");
+        put_u32(b, MAGMA_V_STRING);
+        put_str(b, arch);
+    }
+    put_str(b, "t");
+    put_u32(b, 2);
+    put_u64(b, ne0);
+    put_u64(b, rows);
+    put_u32(b, type);
+    put_u64(b, 0);
+    b->len = (b->len + 31) / 32 * 32 + data_bytes;  // data section, zeros
+}
+
+static int test_gguf(void) {
+    int failed = 0;
+    char err[256];
+    magma_gguf g;
+    blob b;
+
+    // Each readable type sizes a 256 x 2 tensor from its block layout.
+    const struct { uint32_t type; uint64_t bytes; } sizes[] = {
+        { MAGMA_T_F32, 2048 }, { MAGMA_T_Q4_0, 288 }, { MAGMA_T_Q8_0, 544 }, { MAGMA_T_Q4_K, 288 }, { MAGMA_T_Q5_K, 352 },
+        { MAGMA_T_Q6_K, 420 }, { MAGMA_T_IQ2_XS, 148 }, { MAGMA_T_IQ3_XXS, 196 }, { MAGMA_T_IQ3_S, 220 },
+        { MAGMA_T_BF16, 1024 }, { MAGMA_T_F16, 1024 }, { MAGMA_T_IQ4_NL, 288 }, { MAGMA_T_IQ4_XS, 272 },
+        { MAGMA_T_IQ2_XXS, 132 }, { MAGMA_T_IQ2_S, 164 }, { MAGMA_T_IQ1_S, 100 }, { MAGMA_T_IQ1_M, 112 },
+    };
+    int ok = 1;
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        make_gguf(&b, sizes[i].type, 256, 2, sizes[i].bytes, NULL);
+        if (magma_gguf_parse(&g, b.data, b.len, NULL, err, sizeof err) != 0 || g.tensors[0].size != sizes[i].bytes) {
+            printf("  type %u: %s\n", sizes[i].type, err);
+            ok = 0;
+        } else {
+            magma_gguf_close(&g);
+        }
+    }
+    failed |= report(ok, "synthetic GGUF parses with the seventeen readable types and their sizes");
+
+    // Refusals: an unknown type id, a known type with no reader, a tensor past the end, a cut header.
+    // The header is 57 bytes of preamble and metadata, then 41 of tensor info: keeping 90 cuts the info.
+    // A row of 2^62 F32 values is 2^64 bytes: the size must not wrap to 0 and pass the bounds check.
+    const struct { uint32_t type; uint64_t ne0, bytes; size_t keep; const char *what; } bad[] = {
+        { 99, 256, 2048, 0, "unknown type id 99" },
+        { 10, 256, 2048, 0, "Q2_K, a type the engine cannot read" },
+        { MAGMA_T_F32, 256, 2047, 0, "tensor one byte past the end" },
+        { MAGMA_T_F32, 256, 2048, 90, "file cut inside the tensor info" },
+        { MAGMA_T_F32, 1ull << 62, 2048, 0, "a row whose byte size overflows 64 bits" },
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        make_gguf(&b, bad[i].type, bad[i].ne0, 2, bad[i].bytes, NULL);
+        if (bad[i].keep) b.len = bad[i].keep;
+        err[0] = '\0';
+        int rc = magma_gguf_parse(&g, b.data, b.len, NULL, err, sizeof err);
+        char what[256];
+        snprintf(what, sizeof what, "refused %s: %s", bad[i].what, rc ? err : "accepted");
+        failed |= report(rc != 0 && err[0] != '\0', what);
+        if (rc == 0) magma_gguf_close(&g);
+    }
+
+    // Another model's file is refused by its architecture before its tensors are sized: with no
+    // architecture asked for, the same file is refused by its type id 99 instead (the control).
+    int arch_ok = 1;
+    make_gguf(&b, 99, 256, 2, 2048, "llama");
+    arch_ok &= magma_gguf_parse(&g, b.data, b.len, magma_arch_names, err, sizeof err) != 0 && strstr(err, "llama") &&
+               strstr(err, "qwen35moe, qwen4exp") && !strstr(err, "id 99");
+    arch_ok &= magma_gguf_parse(&g, b.data, b.len, NULL, err, sizeof err) != 0 && strstr(err, "id 99");
+    make_gguf(&b, MAGMA_T_F32, 256, 2, 2048, NULL);
+    arch_ok &= magma_gguf_parse(&g, b.data, b.len, magma_arch_names, err, sizeof err) != 0;
+    for (int a = 0; magma_arch_names[a]; a++) {
+        make_gguf(&b, MAGMA_T_F32, 256, 2, 2048, magma_arch_names[a]);
+        if (magma_gguf_parse(&g, b.data, b.len, magma_arch_names, err, sizeof err) == 0) magma_gguf_close(&g);
+        else arch_ok = 0;
+    }
+    failed |= report(arch_ok, "architecture: llama refused by name, listing the supported ones, before its unknown "
+                              "type, by the type when none is asked for; a file without one refused, qwen35moe and "
+                              "qwen4exp files taken");
+
+    // The model's type switch accepts exactly the fifteen weight types among all ids.
+    int accepted = 0, iq4_nl = magma_weight_type_ok(MAGMA_T_IQ4_NL);
+    for (uint32_t t = 0; t < 256; t++) accepted += magma_weight_type_ok(t);
+    failed |= report(accepted == 15 && !iq4_nl && magma_weight_type_ok(MAGMA_T_BF16) && magma_weight_type_ok(MAGMA_T_IQ4_XS) &&
+                         magma_weight_type_ok(MAGMA_T_Q4_0) && magma_weight_type_ok(MAGMA_T_IQ1_S) &&
+                         magma_weight_type_ok(MAGMA_T_IQ1_M) && magma_weight_type_ok(MAGMA_T_IQ2_XXS) &&
+                         magma_weight_type_ok(MAGMA_T_IQ2_S),
+                     "weight type switch accepts exactly fifteen types, BF16, IQ4_XS, Q4_0 and GSQ-RCO's IQ1_S, IQ1_M, "
+                     "IQ2_XXS, IQ2_S among them, IQ4_NL (CPU only) not");
+
+    // Ornith's shapes pass; each planted one would index out of bounds or divide by zero later.
+    const magma_hparams ornith = {
+        .n_head = 16, .n_head_kv = 2, .head_dim = 256, .n_expert = 256, .n_expert_used = 8, .ssm_d_conv = 4,
+        .ssm_d_state = 128, .ssm_n_group = 16, .ssm_dt_rank = 32, .ssm_d_inner = 4096, .full_attn_interval = 4,
+        .rope_dims = 64,
+    };
+    magma_hparams bad_hp[6];
+    for (int i = 0; i < 6; i++) bad_hp[i] = ornith;
+    bad_hp[0].n_head_kv = 0;
+    bad_hp[1].n_head_kv = 3;
+    bad_hp[2].rope_dims = 512;
+    bad_hp[3].rope_dims = 63;
+    bad_hp[4].ssm_d_conv = 1;
+    bad_hp[5].ssm_n_group = 0;
+    int refused = 0;
+    for (int i = 0; i < 6; i++) refused += magma_hparams_check(&bad_hp[i], err, sizeof err) != 0;
+    failed |= report(magma_hparams_check(&ornith, err, sizeof err) == 0 && refused == 6,
+                     "Ornith's shapes pass; 0 or uneven KV heads, rotary wider than the head or odd, "
+                     "a convolution of 1 and 0 key heads are refused");
+    // qwen4exp's indexer ropes rope_dims values of its 128-wide heads (ref.c's qsa, fwd.c's).
+    magma_hparams q4 = ornith;
+    q4.arch = MAGMA_ARCH_QWEN4EXP;
+    q4.idx_head_dim = 128;
+    magma_hparams q4_narrow = q4;
+    q4_narrow.idx_head_dim = 32;
+    failed |= report(magma_hparams_check(&q4, err, sizeof err) == 0 && magma_hparams_check(&q4_narrow, err, sizeof err) != 0,
+                     "qwen4exp: rotary on 64 of a 128-wide indexer head passes, of a 32-wide one is refused");
+    return failed;
+}
+
+// A vocabulary-only GGUF: normal tokens a, b, c and abc, no merges, the given pre-tokenizer and,
+// when clean is 0 or 1, a clean_spaces flag.
+static void make_vocab(blob *b, const char *pre, int clean) {
+    static const char *const toks[] = {"a", "b", "c", "abc"};
+    memset(b, 0, sizeof *b);
+    put(b, "GGUF", 4);
+    put_u32(b, 3);
+    put_u64(b, 0);                    // tensors
+    put_u64(b, clean >= 0 ? 6 : 5);   // keys
+    put_str(b, "tokenizer.ggml.model");
+    put_u32(b, MAGMA_V_STRING);
+    put_str(b, "gpt2");
+    put_str(b, "tokenizer.ggml.pre");
+    put_u32(b, MAGMA_V_STRING);
+    put_str(b, pre);
+    if (clean >= 0) {
+        const uint8_t v = (uint8_t)clean;
+        put_str(b, "tokenizer.ggml.clean_spaces");
+        put_u32(b, MAGMA_V_BOOL);
+        put(b, &v, 1);
+    }
+    put_str(b, "tokenizer.ggml.tokens");
+    put_u32(b, MAGMA_V_ARRAY);
+    put_u32(b, MAGMA_V_STRING);
+    put_u64(b, 4);
+    for (int i = 0; i < 4; i++) put_str(b, toks[i]);
+    put_str(b, "tokenizer.ggml.token_type");
+    put_u32(b, MAGMA_V_ARRAY);
+    put_u32(b, MAGMA_V_I32);
+    put_u64(b, 4);
+    for (int i = 0; i < 4; i++) put_u32(b, 1);  // normal
+    put_str(b, "tokenizer.ggml.merges");
+    put_u32(b, MAGMA_V_ARRAY);
+    put_u32(b, MAGMA_V_STRING);
+    put_u64(b, 0);
+    b->len = (b->len + 31) / 32 * 32;  // empty data section at the default alignment
+}
+
+// The pre-tokenizer choice: qwen4 takes a word that is a token in full as that
+// token (llama.cpp's ignore_merges), qwen35 spells it with the merges, here none, so byte by byte;
+// another pre-tokenizer and a file asking to clean spaces when decoding are refused.
+static int test_tokenizer(void) {
+    int failed = 0;
+    char err[256];
+    const struct { const char *pre; int clean; size_t n; uint32_t first; const char *refusal, *what; } cases[] = {
+        { "qwen4", -1, 1, 3, NULL, "qwen4: abc, a token in full, is that one token" },
+        { "qwen4", 0, 1, 3, NULL, "qwen4 with clean_spaces false: abc is one token" },
+        { "qwen35", -1, 3, 0, NULL, "qwen35: abc without merges is a, b, c" },
+        { "qwen4", 1, 0, 0, "clean_spaces", "a file with clean_spaces true is refused" },
+        { "llama3", -1, 0, 0, "llama3", "a llama3 pre-tokenizer is refused by name" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        blob b;
+        magma_gguf g;
+        make_vocab(&b, cases[i].pre, cases[i].clean);
+        err[0] = '\0';
+        if (magma_gguf_parse(&g, b.data, b.len, NULL, err, sizeof err) != 0) {
+            printf("  %s: %s\n", cases[i].pre, err);
+            failed |= report(0, cases[i].what);
+            continue;
+        }
+        magma_tokenizer *t = magma_tok_load(&g, err, sizeof err);
+        int ok;
+        if (cases[i].refusal) {
+            ok = !t && strstr(err, cases[i].refusal) != NULL;
+        } else {
+            uint32_t *ids = NULL;
+            size_t n = 0, cap = 0;
+            ok = t && magma_tok_encode(t, (const uint8_t *)"abc", 3, 0, &ids, &n, &cap) == 0 && n == cases[i].n &&
+                 ids[0] == cases[i].first;
+            if (!t) printf("  %s: %s\n", cases[i].pre, err);
+            free(ids);
+        }
+        magma_tok_free(t);
+        magma_gguf_close(&g);
+        failed |= report(ok, cases[i].what);
+    }
+    return failed;
+}
+
+static int test_ranges(void) {
+    // Page 16, buffers up to 64: the third extent overflows the first buffer, the fourth sits past a hole.
+    const uint64_t start[] = { 0, 10, 30, 200 }, len[] = { 10, 20, 40, 8 };
+    magma_range r[4];
+    int of[4];
+    char err[128];
+    int n = magma_split_ranges(start, len, 4, 16, 64, r, 4, of, err, sizeof err);
+    int ok = n == 3 && r[0].start == 0 && r[0].len == 32 && r[1].start == 16 && r[1].len == 64 && r[2].start == 192 &&
+             r[2].len == 16 && of[0] == 0 && of[1] == 0 && of[2] == 1 && of[3] == 2;
+    int failed = report(ok, "buffer ranges split on size and on holes");
+    const uint64_t big_len[] = { 100 };
+    n = magma_split_ranges(start, big_len, 1, 16, 64, r, 4, of, err, sizeof err);
+    failed |= report(n < 0, "a tensor larger than a buffer is refused");
+    return failed;
+}
+
+// The expert cache's bookkeeping on 4 layers of 8 experts, 2 per step: layers 0, 1 and 3 have
+// experts of 10 + 10 + 10 bytes, layer 2 of 10 + 10 + 20, so two classes; 1040 bytes in all.
+static int test_cache(void) {
+    enum { NL = 4, NE = 8, NU = 2 };
+    const uint64_t bytes[NL][MAGMA_N_PROJ] = {{10, 10, 10}, {10, 10, 10}, {10, 10, 20}, {10, 10, 10}};
+    int32_t table[NL * NE], before[NL * NE];
+    char err[256];
+    magma_cache c;
+    // Half the bytes: 520 * 24 / 1040 = 12 slots for the first class, 520 * 8 / 1040 = 4 for the second.
+    int failed = 0, ok = magma_cache_init(&c, NL, NE, NU, bytes, 520, table, err, sizeof err) == 0;
+    if (ok) {
+        ok = c.n_class == 2 && c.class_of[0] == 0 && c.class_of[1] == 0 && c.class_of[2] == 1 && c.class_of[3] == 0 &&
+             c.rank[1] == 1 && c.rank[2] == 0 && c.rank[3] == 2 && c.cls[0].n_slot == 12 && c.cls[1].n_slot == 4 &&
+             magma_cache_slot_bytes(&c) == 12 * 30 + 4 * 40 && magma_cache_expert_bytes(&c) == 1040 &&
+             !magma_cache_holds_all(&c) && magma_cache_fill_all(&c) != 0;
+        for (int i = 0; i < NL * NE; i++) ok = ok && table[i] == -1;
+    }
+    failed |= report(ok, "expert cache: two classes by expert size, half the bytes split 12 and 4 slots");
+    // Layer 2's four slots, worked by hand. A FIFO, not touching hits, would evict expert 1 at step 4.
+    if (ok) {
+        const int32_t steps[5][NU] = {{0, 1}, {2, 3}, {1, 4}, {5, 2}, {6, 7}};
+        const uint32_t want_n[5] = {2, 2, 1, 1, 2};
+        // Per miss: expert, slot, evicted key (layer 2 * 8 + expert, or -1).
+        const int32_t want[8][3] = {{0, 0, -1}, {1, 1, -1}, {2, 2, -1}, {3, 3, -1},
+                                    {4, 0, 16}, {5, 3, 19}, {6, 1, 17}, {7, 0, 20}};
+        magma_cache_miss out[NU];
+        int k = 0;
+        for (int s = 0; s < 5 && ok; s++) {
+            const uint32_t n = magma_cache_step(&c, 2, steps[s], NU, out);
+            ok = n == want_n[s];
+            for (uint32_t j = 0; j < n && ok; j++, k++)
+                ok = out[j].expert == want[k][0] && out[j].slot == want[k][1] && out[j].evicted == want[k][2];
+        }
+        const int32_t want_slot[NE] = {-1, -1, 2, -1, -1, 3, 1, 0};
+        for (int e = 0; e < NE && ok; e++) ok = table[2 * NE + e] == want_slot[e];
+        // Layer 0's class is apart: its first step misses both into its own slots 0 and 1.
+        ok = ok && magma_cache_step(&c, 0, steps[0], NU, out) == 2 && table[0] == 0 && table[1] == 1 &&
+             table[2 * NE + 7] == 0;
+    }
+    failed |= report(ok, "expert cache: LRU misses, slots and evictions as worked by hand, classes apart");
+    if (ok) {
+        memcpy(before, table, sizeof table);
+        const int32_t high[NU] = {0, NE}, twice[NU] = {3, 3}, three[3] = {0, 1, 2}, minus[NU] = {-1, 0};
+        magma_cache_miss out[3];
+        int refused = (magma_cache_step(&c, 1, high, NU, out) == MAGMA_CACHE_BAD) +
+                      (magma_cache_step(&c, 1, twice, NU, out) == MAGMA_CACHE_BAD) +
+                      (magma_cache_step(&c, 1, three, 3, out) == MAGMA_CACHE_BAD) +
+                      (magma_cache_step(&c, 1, minus, NU, out) == MAGMA_CACHE_BAD) +
+                      (magma_cache_step(&c, NL, twice, 1, out) == MAGMA_CACHE_BAD);
+        ok = refused == 5 && memcmp(before, table, sizeof table) == 0;
+    }
+    failed |= report(ok, "expert cache: an id of 8 or -1, a repeated id, 3 ids and layer 4 refused, nothing changed");
+    magma_cache_free(&c);  // init zeroes c first, so safe after a failure too
+    // 200 bytes leave the second class 200 * 8 / 1040 = 1 slot, fewer than one step's 2.
+    ok = magma_cache_init(&c, NL, NE, NU, bytes, 200, table, err, sizeof err) != 0 && err[0] != '\0';
+    failed |= report(ok, "expert cache: a budget leaving a class fewer slots than one step is refused");
+    // The floor: the class of one layer, 8 experts, needs 2 * 1040 / 8 = 260 bytes for
+    // its 2 slots, the other 2 * 1040 / 24, 87.
+    ok = magma_cache_init(&c, NL, NE, NU, bytes, 1040, table, err, sizeof err) == 0 && magma_cache_floor(&c) == 260;
+    magma_cache_free(&c);
+    ok = ok && magma_cache_init(&c, NL, NE, NU, bytes, 260, table, err, sizeof err) == 0;
+    magma_cache_free(&c);
+    ok = ok && magma_cache_init(&c, NL, NE, NU, bytes, 259, table, err, sizeof err) != 0;
+    magma_cache_free(&c);
+    // A floor that rounds up: 4 layers of experts of 31 bytes and 3 of 40, 244 bytes a layer's expert
+    // set, so the class of 3 layers needs 2 * 8 * 244 / 24 = 162.67 bytes, 163; 162 leaves it 1 slot.
+    {
+        const uint64_t odd[7][MAGMA_N_PROJ] = {{10, 10, 11}, {10, 10, 11}, {10, 10, 11}, {10, 10, 11},
+                                               {10, 10, 20}, {10, 10, 20}, {10, 10, 20}};
+        int32_t odd_table[7 * NE];
+        ok = ok && magma_cache_init(&c, 7, NE, NU, odd, UINT64_MAX, odd_table, err, sizeof err) == 0 &&
+             magma_cache_floor(&c) == 163;
+        magma_cache_free(&c);
+        ok = ok && magma_cache_init(&c, 7, NE, NU, odd, 163, odd_table, err, sizeof err) == 0;
+        magma_cache_free(&c);
+        ok = ok && magma_cache_init(&c, 7, NE, NU, odd, 162, odd_table, err, sizeof err) != 0;
+        magma_cache_free(&c);
+    }
+    // The store's floor on a model of the same shapes, 2 experts a token and so 16 a step, each class
+    // keeping the two staging sets' 32 slots it lends a prompt, more than a step's 16 and never
+    // needed with them: with 256 experts a layer, 64 * 33280 / 256 = 8320 of the
+    // total 33280; with 8, a step's 16 cut to the 8 a layer has, sets of 8 and 16 slots a class,
+    // past those 8, so the total, 1040.
+    magma_model *fm = calloc(1, sizeof *fm);
+    uint64_t floor256 = 0, floor8 = 0, floor_area = 0;
+    if (fm) {
+        fm->hp.n_layer = NL;
+        fm->hp.n_expert_used = NU;
+        for (int il = 0; il < NL; il++) memcpy(fm->layers[il].expert_bytes, bytes[il], sizeof bytes[il]);
+        fm->hp.n_expert = 256;
+        ok = ok && magma_experts_floor(fm, 0, &floor256, err, sizeof err) == 0;
+        // An area of one byte adds the lend's slack twice, a page a pool of every class, over the total.
+        ok = ok && magma_experts_floor(fm, 1, &floor_area, err, sizeof err) == 0;
+        fm->hp.n_expert = 8;
+        ok = ok && magma_experts_floor(fm, 0, &floor8, err, sizeof err) == 0;
+        free(fm);
+    }
+    ok = ok && fm && floor256 == 8320 && floor8 == 1040 && floor_area == 33280;
+    failed |= report(ok, "expert cache: the floor, 260 bytes, set by the class of one layer (260 accepted, 259 "
+                         "refused), 163 rounded up for a class of 3; the store's keeps the staging sets' slots "
+                         "in every class, 8320 of 33280, and stops at the total, where room for a prompt's "
+                         "area takes it");
+    ok = magma_cache_init(&c, NL, NE, NU, bytes, 1040, table, err, sizeof err) == 0;
+    if (ok) {
+        magma_cache_miss out[NU];
+        const int32_t ids[NU] = {5, 7};
+        ok = magma_cache_holds_all(&c) && magma_cache_fill_all(&c) == 0 && table[3 * NE + 5] == 2 * NE + 5 &&
+             table[2 * NE + 5] == 5 && table[1 * NE + 7] == NE + 7 && magma_cache_step(&c, 3, ids, NU, out) == 0;
+        magma_cache_free(&c);
+    }
+    failed |= report(ok, "expert cache: the whole budget holds all, filled at rank * 8 + expert, no misses");
+    return failed;
+}
+
+// A batched prompt's steps (magma_cache_admit) on test_cache's shapes and budget, layer 2's four
+// slots worked by hand: misses take the free slots, then go to rest without evicting; the touched
+// experts become the most recent, which the order of a later step's evictions shows (without the
+// touch, expert 0 would go first).
+static int test_cache_admit(void) {
+    enum { NL = 4, NE = 8, NU = 2 };
+    const uint64_t bytes[NL][MAGMA_N_PROJ] = {{10, 10, 10}, {10, 10, 10}, {10, 10, 20}, {10, 10, 10}};
+    int32_t table[NL * NE], before[NL * NE], rest[NE];
+    char err[256];
+    magma_cache c;
+    magma_cache_miss out[NE];
+    uint32_t n_rest = NE + 1;
+    int failed = 0, ok = magma_cache_init(&c, NL, NE, NU, bytes, 520, table, err, sizeof err) == 0;
+    if (ok) {
+        // Step {0, 1} takes slots 0 and 1, 1 the most recent; the batch touches 0, leaving 1 the least.
+        const int32_t first[NU] = {0, 1}, batch[5] = {0, 3, 5, 6, 7};
+        const int32_t *row = table + 2 * NE;
+        ok = magma_cache_step(&c, 2, first, NU, out) == 2 && magma_cache_admit(&c, 2, batch, 5, out, rest, &n_rest) == 2 &&
+             out[0].expert == 3 && out[0].slot == 2 && out[0].evicted == -1 && out[1].expert == 5 &&
+             out[1].slot == 3 && out[1].evicted == -1 && n_rest == 2 && rest[0] == 6 && rest[1] == 7 && row[0] == 0 &&
+             row[1] == 1 && row[3] == 2 && row[5] == 3 && row[6] == -1 && row[7] == -1;
+    }
+    failed |= report(ok, "expert cache: a batch's misses take the free slots, the rest left over, none evicted");
+    if (ok) {
+        memcpy(before, table, sizeof table);
+        const int32_t full[3] = {2, 4, 5}, next[NU] = {6, 7};
+        ok = magma_cache_admit(&c, 2, full, 3, out, rest, &n_rest) == 0 && n_rest == 2 && rest[0] == 2 &&
+             rest[1] == 4 && memcmp(before, table, sizeof table) == 0 && magma_cache_step(&c, 2, next, NU, out) == 2 &&
+             out[0].expert == 6 && out[0].slot == 1 && out[0].evicted == 2 * NE + 1 && out[1].expert == 7 &&
+             out[1].slot == 0 && out[1].evicted == 2 * NE + 0;
+    }
+    failed |= report(ok, "expert cache: a full class's batch evicts nothing; its touches set the next evictions");
+    if (ok) {
+        memcpy(before, table, sizeof table);
+        const magma_cache_class keep = c.cls[1];
+        const int32_t down[NU] = {3, 2}, twice[NU] = {2, 2}, high[NU] = {0, NE}, minus[NU] = {-1, 0};
+        const int refused = (magma_cache_admit(&c, 2, down, NU, out, rest, &n_rest) == MAGMA_CACHE_BAD) +
+                            (magma_cache_admit(&c, 2, twice, NU, out, rest, &n_rest) == MAGMA_CACHE_BAD) +
+                            (magma_cache_admit(&c, 2, high, NU, out, rest, &n_rest) == MAGMA_CACHE_BAD) +
+                            (magma_cache_admit(&c, 2, minus, NU, out, rest, &n_rest) == MAGMA_CACHE_BAD) +
+                            (magma_cache_admit(&c, NL, high, 1, out, rest, &n_rest) == MAGMA_CACHE_BAD);
+        ok = refused == 5 && memcmp(before, table, sizeof table) == 0 && c.cls[1].head == keep.head &&
+             c.cls[1].tail == keep.tail && c.cls[1].n_used == keep.n_used;
+    }
+    failed |= report(ok, "expert cache: a batch decreasing, repeating, of an id of 8 or -1, or of layer 4 refused");
+    magma_cache_free(&c);
+    return failed;
+}
+
+// A last group's takes (magma_cache_take) on test_cache's shapes with 260
+// bytes, 6 slots for the first class (layers 0, 1 and 3), worked by hand. Layer 3's expert 0 is
+// cached and scored first, at slot 0 with 1 route, as a later layer of the group must not be; layer
+// 0's experts 0 to 4 fill slots 1 to 5, with 5, 1, 1, 1 and 0 routes.
+static int test_cache_take(void) {
+    enum { NL = 4, NE = 8, NU = 2 };
+    const uint64_t bytes[NL][MAGMA_N_PROJ] = {{10, 10, 10}, {10, 10, 10}, {10, 10, 20}, {10, 10, 10}};
+    int32_t table[NL * NE], before[NL * NE], rest[NE];
+    char err[256];
+    magma_cache c;
+    magma_cache_miss out[NE];
+    uint32_t n_rest = 0;
+    const uint32_t r3[NE] = {1}, r0[NE] = {5, 1, 1, 1, 0}, r1[NE] = {3, 3, 1};
+    const int32_t a3[1] = {0}, a0[5] = {0, 1, 2, 3, 4}, a1[3] = {0, 1, 2};
+    int failed = 0, ok = magma_cache_init(&c, NL, NE, NU, bytes, 260, table, err, sizeof err) == 0 &&
+                         c.cls[0].n_slot == 6;
+    if (ok) {
+        // Layer 1's misses 0, 1 (3 routes each) and 2 (1) find no free slot. Of the four earlier
+        // experts with fewer than 3 routes the three fewest are layer 0's 4 (0 routes, slot 5), then
+        // its 1 and 2 (slots 2 and 3), a tie to the lower slot; layer 3's 0 at slot 0 would come
+        // second, but its layer is later. 0 takes slot 5, 1 slot 2, and 2 none, a tie with its 1.
+        ok = magma_cache_admit(&c, 3, a3, 1, out, rest, &n_rest) == 1 && magma_cache_take(&c, 3, r3, rest, 0, out) == 0 &&
+             magma_cache_admit(&c, 0, a0, 5, out, rest, &n_rest) == 5 && magma_cache_take(&c, 0, r0, rest, 0, out) == 0 &&
+             magma_cache_admit(&c, 1, a1, 3, out, rest, &n_rest) == 0 && n_rest == 3 &&
+             magma_cache_take(&c, 1, r1, rest, n_rest, out) == 2 && out[0].expert == 0 && out[0].slot == 5 &&
+             out[0].evicted == 4 && out[1].expert == 1 && out[1].slot == 2 && out[1].evicted == 1 && table[4] == -1 &&
+             table[1] == -1 && table[3 * NE] == 0 && c.cls[0].key[5] == NE && c.cls[0].key[2] == NE + 1;
+    }
+    failed |= report(ok, "expert cache: a last group's misses take the fewest routed earlier layer's slots, ties lower");
+    // The taken entries wait for the settle, which writes them; a take before it is refused.
+    ok = ok && table[NE] == -1 && table[NE + 1] == -1 && magma_cache_take(&c, 1, r1, rest + 2, 1, out) == MAGMA_CACHE_BAD;
+    if (ok) {
+        magma_cache_settle(&c);
+        ok = table[NE] == 5 && table[NE + 1] == 2;
+    }
+    failed |= report(ok, "expert cache: a take's slot table entries wait for its settle, a take before it refused");
+    if (ok) {
+        memcpy(before, table, sizeof table);
+        const int32_t cached[1] = {0}, twice[2] = {2, 2}, high[1] = {NE}, minus[1] = {-1};
+        const int refused = (magma_cache_take(&c, 1, r1, cached, 1, out) == MAGMA_CACHE_BAD) +
+                            (magma_cache_take(&c, 1, r1, twice, 2, out) == MAGMA_CACHE_BAD) +
+                            (magma_cache_take(&c, 1, r1, high, 1, out) == MAGMA_CACHE_BAD) +
+                            (magma_cache_take(&c, 1, r1, minus, 1, out) == MAGMA_CACHE_BAD) +
+                            (magma_cache_take(&c, NL, r1, minus, 0, out) == MAGMA_CACHE_BAD);
+        ok = refused == 5 && memcmp(before, table, sizeof table) == 0 && c.n_pend == 0;
+    }
+    failed |= report(ok, "expert cache: a take of a cached, repeated, 8 or -1 id, or of layer 4, refused");
+    if (ok) {
+        // A return forgets the scores: layer 0's experts, which 2's 9 routes would beat, are no one's to take.
+        const uint32_t r1b[NE] = {0, 0, 9};
+        const int32_t two[1] = {2};
+        magma_cache_return(&c);
+        ok = magma_cache_take(&c, 1, r1b, two, 1, out) == 0 && table[NE + 2] == -1;
+    }
+    failed |= report(ok, "expert cache: a return forgets the scored layers, so a later take finds none to take");
+    magma_cache_free(&c);
+    return failed;
+}
+
+// A guess's read-ahead (magma_cache_prefetch) on test_cache's shapes with 260 bytes, 6 slots for the
+// first class (layers 0, 1 and 3) and 2 for the second (layer 2), worked by hand. Recency lists
+// are written most recent first, slot:layer:expert.
+static int test_cache_prefetch(void) {
+    enum { NL = 4, NE = 8, NU = 2 };
+    const uint64_t bytes[NL][MAGMA_N_PROJ] = {{10, 10, 10}, {10, 10, 10}, {10, 10, 20}, {10, 10, 10}};
+    int32_t table[NL * NE], before[NL * NE];
+    char err[256];
+    magma_cache c;
+    magma_cache_miss out[NE];
+    int failed = 0, ok = magma_cache_init(&c, NL, NE, NU, bytes, 260, table, err, sizeof err) == 0 &&
+                         c.cls[0].n_slot == 6 && c.cls[1].n_slot == 2;
+    if (ok) {
+        // Steps leave s3:1:1 s2:1:0 s1:0:1 s0:0:0; the guess takes the free s4 and s5 at the least
+        // recent end. Layer 3's step then hits 5 and its miss evicts the unused guess 4 (key 28),
+        // where a guess placed as most recent would have left 0:0 to go.
+        const int32_t a[NU] = {0, 1}, guess[NU] = {4, 5}, step[NU] = {5, 6};
+        ok = magma_cache_step(&c, 0, a, NU, out) == 2 && magma_cache_step(&c, 1, a, NU, out) == 2 &&
+             magma_cache_prefetch(&c, 3, guess, NU, NU, 1, a, NU, out) == 2 && out[0].expert == 4 && out[0].slot == 4 &&
+             out[0].evicted == -1 && out[1].expert == 5 && out[1].slot == 5 && out[1].evicted == -1 &&
+             table[3 * NE + 4] == 4 && table[3 * NE + 5] == 5 && magma_cache_step(&c, 3, step, NU, out) == 1 &&
+             out[0].expert == 6 && out[0].slot == 4 && out[0].evicted == 3 * NE + 4 && table[3 * NE + 4] == -1;
+    }
+    failed |= report(ok, "expert cache: a guess takes free slots at the least recent end, a wrong one goes first");
+    if (ok) {
+        // s4:3:6 s5:3:5 s3:1:1 s2:1:0 s1:0:1 s0:0:0. Guess {0, 2} keeping layer 3's {5, 6}: 0 is
+        // cached and stays where it is, guarded, so 2 evicts 0:1 into s1 at the end. Layer 1's next
+        // step {2, 3} then evicts s1 (0:2) and s0 (0:0); had the guess touched 0, s2 (1:0) would go.
+        const int32_t guess[NU] = {0, 2}, keep[NU] = {5, 6}, step[NU] = {2, 3};
+        ok = magma_cache_prefetch(&c, 0, guess, NU, NU, 3, keep, NU, out) == 1 && out[0].expert == 2 &&
+             out[0].slot == 1 && out[0].evicted == 1 && table[0] == 0 && table[1] == -1 && table[2] == 1 &&
+             magma_cache_step(&c, 1, step, NU, out) == 2 && out[0].expert == 2 && out[0].slot == 1 &&
+             out[0].evicted == 2 && out[1].expert == 3 && out[1].slot == 0 && out[1].evicted == 0 &&
+             table[1 * NE + 0] == 2;
+    }
+    failed |= report(ok, "expert cache: a guess leaves its cached experts untouched and evicts none of its own");
+    if (ok) {
+        // s0:1:3 s1:1:2 s4:3:6 s5:3:5 s3:1:1 s2:1:0. Guess {6, 7} keeping layer 1's {1, 0}, the two
+        // least recent: 6 passes them and evicts 3:5 (key 29) from s5, 7 passes its own 6 and the
+        // kept ones and evicts 3:6 (key 30) from s4.
+        const int32_t guess[NU] = {6, 7}, keep[NU] = {1, 0};
+        ok = magma_cache_prefetch(&c, 0, guess, NU, NU, 1, keep, NU, out) == 2 && out[0].expert == 6 &&
+             out[0].slot == 5 && out[0].evicted == 3 * NE + 5 && out[1].expert == 7 && out[1].slot == 4 &&
+             out[1].evicted == 3 * NE + 6 && table[1 * NE + 0] == 2 && table[1 * NE + 1] == 3;
+    }
+    failed |= report(ok, "expert cache: a guess never evicts the experts it is told to keep");
+    if (ok) {
+        // Layer 2's two slots, s1:2:1 s0:2:0. Keeping 0, guess {2, 3}: 2 evicts 2:1 (key 17) from s1;
+        // 3 finds only kept and guessed experts and stops there. Keeping both, nothing moves.
+        const int32_t a[NU] = {0, 1}, guess[NU] = {2, 3}, keep_one[1] = {0};
+        ok = magma_cache_step(&c, 2, a, NU, out) == 2 &&
+             magma_cache_prefetch(&c, 2, guess, NU, NU, 2, keep_one, 1, out) == 1 && out[0].expert == 2 &&
+             out[0].slot == 1 && out[0].evicted == 2 * NE + 1 && table[2 * NE + 3] == -1;
+        const int32_t keep_both[NU] = {0, 2}, other[NU] = {3, 4};
+        memcpy(before, table, sizeof table);
+        ok = ok && magma_cache_prefetch(&c, 2, other, NU, NU, 2, keep_both, NU, out) == 0 &&
+             memcmp(before, table, sizeof table) == 0;
+    }
+    failed |= report(ok, "expert cache: a guess stops at the first miss with only kept or guessed slots left");
+    if (ok) {
+        memcpy(before, table, sizeof table);
+        const magma_cache_class keep0 = c.cls[0];
+        const int32_t good[NU] = {3, 4}, high[NU] = {0, NE}, twice[NU] = {3, 3}, three[3] = {0, 1, 2},
+                      minus[NU] = {-1, 0};
+        const int refused = (magma_cache_prefetch(&c, 0, high, NU, NU, 1, good, NU, out) == MAGMA_CACHE_BAD) +
+                            (magma_cache_prefetch(&c, 0, twice, NU, NU, 1, good, NU, out) == MAGMA_CACHE_BAD) +
+                            (magma_cache_prefetch(&c, 0, three, 3, 3, 1, good, NU, out) == MAGMA_CACHE_BAD) +
+                            (magma_cache_prefetch(&c, 0, good, NU, NU, 1, minus, NU, out) == MAGMA_CACHE_BAD) +
+                            (magma_cache_prefetch(&c, 0, good, NU, NU, 1, twice, NU, out) == MAGMA_CACHE_BAD) +
+                            (magma_cache_prefetch(&c, NL, good, NU, NU, 1, good, NU, out) == MAGMA_CACHE_BAD) +
+                            (magma_cache_prefetch(&c, 0, good, NU, NU, NL, good, NU, out) == MAGMA_CACHE_BAD);
+        ok = refused == 7 && memcmp(before, table, sizeof table) == 0 && c.cls[0].head == keep0.head &&
+             c.cls[0].tail == keep0.tail && c.cls[0].n_used == keep0.n_used;
+    }
+    failed |= report(ok, "expert cache: a guess or kept step out of range or repeating, or a layer of 4, refused");
+    magma_cache_free(&c);
+    {
+        // A fresh cache: layer 0's step takes s0 and s1. Guess {4, 5} of layer 3 with no read
+        // allowed takes nothing; with one, 4 into s2 and not 5; again with one, it passes the
+        // cached 4 and takes 5 into s3.
+        int32_t fresh[NL * NE];
+        const int32_t a[NU] = {0, 1}, guess[NU] = {4, 5};
+        ok = magma_cache_init(&c, NL, NE, NU, bytes, 260, fresh, err, sizeof err) == 0;
+        if (ok) {
+            ok = magma_cache_step(&c, 0, a, NU, out) == 2 &&
+                 magma_cache_prefetch(&c, 3, guess, NU, 0, 0, a, NU, out) == 0 && fresh[3 * NE + 4] == -1 &&
+                 magma_cache_prefetch(&c, 3, guess, NU, 1, 0, a, NU, out) == 1 && out[0].expert == 4 &&
+                 fresh[3 * NE + 4] == 2 && fresh[3 * NE + 5] == -1 &&
+                 magma_cache_prefetch(&c, 3, guess, NU, 1, 0, a, NU, out) == 1 && out[0].expert == 5 &&
+                 fresh[3 * NE + 5] == 3;
+            magma_cache_free(&c);
+        }
+    }
+    failed |= report(ok, "expert cache: a guess allowed n reads takes the n most likely experts the cache lacks");
+    return failed;
+}
+
+// The use profile on test_cache_prefetch's shapes and budget: 6 slots for layers 0, 1
+// and 3, 2 for layer 2. Counts by hand.
+static int test_cache_uses(void) {
+    enum { NL = 4, NE = 8, NU = 2 };
+    const uint64_t bytes[NL][MAGMA_N_PROJ] = {{10, 10, 10}, {10, 10, 10}, {10, 10, 20}, {10, 10, 10}};
+    int32_t table[NL * NE], keys[NL * NE];
+    char err[256];
+    magma_cache c;
+    magma_cache_miss out[NE];
+    int32_t rest[NE];
+    uint32_t n_rest;
+    int failed = 0, ok = magma_cache_init(&c, NL, NE, NU, bytes, 260, table, err, sizeof err) == 0;
+    if (ok) {
+        // Two steps of layer 0 count 0, 1 twice and 2; a guess counts nothing; a batch's union counts
+        // each of its experts once, the cached (2, 7), the read (0, 1) and those left out (3) alike.
+        const int32_t a[NU] = {0, 1}, b[NU] = {1, 2}, guess[NU] = {4, 5}, batch[3] = {0, 1, 2};
+        const int32_t first[NU] = {2, 7}, again[4] = {0, 2, 3, 7};
+        ok = magma_cache_step(&c, 0, a, NU, out) == 2 && magma_cache_step(&c, 0, b, NU, out) == 1 &&
+             magma_cache_prefetch(&c, 3, guess, NU, NU, 0, b, NU, out) == 2 &&
+             magma_cache_admit(&c, 2, first, NU, out, rest, &n_rest) == 2 &&
+             magma_cache_admit(&c, 2, again, 4, out, rest, &n_rest) == 0 && n_rest == 2 &&
+             magma_cache_admit(&c, 1, batch, 3, out, rest, &n_rest) == 1 && n_rest == 2;  // class 0's last slot
+        uint32_t want[NL * NE] = {0};
+        want[0] = 1, want[1] = 2, want[2] = 1, want[NE + 0] = want[NE + 1] = want[NE + 2] = 1;
+        want[2 * NE + 0] = want[2 * NE + 3] = 1, want[2 * NE + 2] = want[2 * NE + 7] = 2;
+        ok = ok && memcmp(c.uses, want, sizeof want) == 0;
+        magma_cache_free(&c);
+    }
+    failed |= report(ok, "expert cache: a step and a batch's union count a use of each expert they name, a guess "
+                         "none");
+    // Class 0 has 7 experts used for 6 slots: 30 (1 use) loses the tie to 25; layer 2 has 3 for
+    // 2, and 16 goes. The rest most used first: 20 (9), 10 (7), 0 (5), 23 (4), 1 and 13 (3), 31, 25.
+    uint32_t uses[NL * NE] = {0};
+    uses[0] = 5, uses[1] = 3, uses[1 * NE + 2] = 7, uses[1 * NE + 5] = 3, uses[3 * NE + 6] = 1, uses[3 * NE + 7] = 2,
+    uses[3 * NE + 1] = 1, uses[2 * NE + 4] = 9, uses[2 * NE + 0] = 1, uses[2 * NE + 7] = 4;
+    const int32_t want_fresh[] = {20, 10, 0, 23, 1, 13, 31, 25}, want_after[] = {20, 10, 23, 13, 31, 25};
+    ok = magma_cache_init(&c, NL, NE, NU, bytes, 260, table, err, sizeof err) == 0;
+    if (ok) {
+        ok = magma_cache_pick(&c, uses, keys) == 8 && memcmp(keys, want_fresh, sizeof want_fresh) == 0;
+        // Placed in that order at the least recent end (as magma_experts_warm does), the most used
+        // are the most recent: class 0's list from its head is 10, 0, 1, 13, 31, 25.
+        for (int i = 0; ok && i < 8; i++) {
+            const int32_t id = keys[i] % NE;
+            ok = magma_cache_prefetch(&c, (uint32_t)keys[i] / NE, &id, 1, 1, 0, NULL, 0, out) == 1 &&
+                 out[0].evicted == -1;
+        }
+        const int32_t order[] = {10, 0, 1, 13, 31, 25};
+        int32_t s = c.cls[0].head;
+        for (int i = 0; ok && i < 6; s = c.cls[0].next[s], i++) ok = s >= 0 && c.cls[0].key[s] == order[i];
+        ok = ok && s == -1 && magma_cache_pick(&c, uses, keys) == 0;
+        magma_cache_free(&c);
+    }
+    failed |= report(ok, "expert cache: a profile's picks, most used first within each class's free slots, the "
+                         "most used placed the most recent");
+    ok = magma_cache_init(&c, NL, NE, NU, bytes, 260, table, err, sizeof err) == 0;
+    if (ok) {
+        // Layer 0's step caches 0 and 1: class 0 has 4 slots left, and they are not picked again.
+        const int32_t a[NU] = {0, 1};
+        ok = magma_cache_step(&c, 0, a, NU, out) == 2 && magma_cache_pick(&c, uses, keys) == 6 &&
+             memcmp(keys, want_after, sizeof want_after) == 0;
+        magma_cache_free(&c);
+    }
+    failed |= report(ok, "expert cache: a profile's picks leave out the cached experts and the slots they hold");
+    ok = magma_cache_init(&c, NL, NE, NU, bytes, 260, table, err, sizeof err) == 0;
+    if (ok) {
+        // Keeping 1 slot a class: class 0's 5 others take layer 0's first experts, class 1's 1 layer
+        // 2's first; after layer 0's step caches 0 and 1, class 0 has 3 left, its next 3. Keeping 6,
+        // no class has room.
+        uint32_t marks[NL * NE];
+        const int32_t a[NU] = {0, 1}, want_fresh_fill[] = {0, 1, 2, 3, 4, 16}, want_after_fill[] = {2, 3, 4, 16};
+        uint32_t marked = 0;
+        ok = magma_cache_fill_marks(&c, 1, marks) == 6 && magma_cache_pick(&c, marks, keys) == 6 &&
+             memcmp(keys, want_fresh_fill, sizeof want_fresh_fill) == 0 && magma_cache_step(&c, 0, a, NU, out) == 2 &&
+             magma_cache_fill_marks(&c, 1, marks) == 4 && magma_cache_pick(&c, marks, keys) == 4 &&
+             memcmp(keys, want_after_fill, sizeof want_after_fill) == 0 && magma_cache_fill_marks(&c, 6, marks) == 0;
+        for (uint32_t i = 0; i < NL * NE; i++) marked += marks[i];
+        ok = ok && marked == 0;
+        magma_cache_free(&c);
+    }
+    failed |= report(ok, "expert cache: a fill with no profile takes whole layers in order, keeping a prompt's slots "
+                         "free");
+    ok = magma_cache_init(&c, NL, NE, NU, bytes, 260, table, err, sizeof err) == 0;
+    if (ok) {
+        // Class 0 filled with no use: layer 0's 0 to 3 in slots 0 to 3, layer 3's 0 and 1 in 4 and 5.
+        // Layer 0's batch names 1; layer 1's misses 2, 5 and 6 then take the slots of layer 0's 0, 2
+        // and 3, and 7 finds none: 1 was named, and layer 3 comes later.
+        const int32_t fill[6] = {0, 1, 2, 3, 3 * NE + 0, 3 * NE + 1}, first[1] = {1}, batch[4] = {2, 5, 6, 7};
+        int32_t rest[NE];
+        uint32_t n_rest = NE + 1;
+        for (int i = 0; ok && i < 6; i++) {
+            const int32_t id = fill[i] % NE;
+            ok = magma_cache_prefetch(&c, (uint32_t)fill[i] / NE, &id, 1, 1, 0, NULL, 0, out) == 1 &&
+                 out[0].slot == i;
+        }
+        const int32_t *row0 = table, *row1 = table + NE, *row3 = table + 3 * NE;
+        ok = ok && magma_cache_admit(&c, 0, first, 1, out, rest, &n_rest) == 0 && n_rest == 0 &&
+             magma_cache_admit(&c, 1, batch, 4, out, rest, &n_rest) == 3 && out[0].expert == 2 && out[0].slot == 0 &&
+             out[0].evicted == 0 && out[1].expert == 5 && out[1].slot == 2 && out[1].evicted == 2 &&
+             out[2].expert == 6 && out[2].slot == 3 && out[2].evicted == 3 && n_rest == 1 && rest[0] == 7 &&
+             row0[0] == -1 && row0[1] == 1 && row0[2] == -1 && row0[3] == -1 && row1[2] == 0 && row1[5] == 2 &&
+             row1[6] == 3 && row1[7] == -1 && row3[0] == 4 && row3[1] == 5;
+        magma_cache_free(&c);
+    }
+    failed |= report(ok, "expert cache: a batch's misses take the slots of an earlier layer's experts no route named, "
+                         "lowest first");
+    return failed;
+}
+
+// Slots lent to a batched prompt's staging sets (magma_cache_lend) on test_cache's shapes and
+// budget, 12 slots for the first class and 4 for layer 2's, worked by hand. Recency lists are
+// written most recent first, slot:expert, all of layer 2.
+static int test_cache_lend(void) {
+    enum { NL = 4, NE = 8, NU = 2 };
+    const uint64_t bytes[NL][MAGMA_N_PROJ] = {{10, 10, 10}, {10, 10, 10}, {10, 10, 20}, {10, 10, 10}};
+    int32_t table[NL * NE], before[NL * NE], rest[NE];
+    char err[256];
+    magma_cache c;
+    magma_cache_miss out[NE];
+    magma_cache_move moves[2 * 2];
+    uint32_t n_rest = NE + 1;
+    int failed = 0, ok = magma_cache_init(&c, NL, NE, NU, bytes, 520, table, err, sizeof err) == 0;
+    // Layer 2's class lends all of its 4 slots, no step running meanwhile, and not a fifth.
+    ok = ok && magma_cache_can_lend(&c, 4) == 1 && magma_cache_can_lend(&c, 5) == 0 && magma_cache_can_lend(&c, 0) == 0 &&
+         magma_cache_lend(&c, 5, moves) == MAGMA_CACHE_BAD && c.lent == 0 && c.cls[1].n_slot == 4;
+    failed |= report(ok, "expert cache: slots are lent up to the fewest a class has, none past them");
+    const int32_t *row = table + 2 * NE;
+    if (ok) {
+        // s3:3 s0:0 s2:2 s1:1 after the three steps: 1 and 2 go, and 3 moves from the lent s3 to
+        // the freed s1. Layer 0's class holds 2 experts in 12 slots and only loses the 2 slots.
+        const int32_t a[NU] = {0, 1}, b[NU] = {2, 3}, touch[NU] = {0, 3};
+        ok = magma_cache_step(&c, 0, a, NU, out) == 2 && magma_cache_step(&c, 2, a, NU, out) == 2 &&
+             magma_cache_step(&c, 2, b, NU, out) == 2 && magma_cache_step(&c, 2, touch, NU, out) == 0 &&
+             magma_cache_lend(&c, 2, moves) == 1 && moves[0].cls == 1 && moves[0].from == 3 && moves[0].to == 1 &&
+             c.lent == 2 && c.cls[0].n_slot == 10 && c.cls[0].n_used == 2 && c.cls[1].n_slot == 2 &&
+             c.cls[1].n_used == 2 && row[0] == 0 && row[1] == -1 && row[2] == -1 && row[3] == 1 && table[0] == 0 &&
+             table[1] == 1;
+    }
+    failed |= report(ok, "expert cache: a full class lends its last slots, the least recent gone, one expert moved");
+    if (ok) {
+        // Lent twice is refused. A batch finds no slot for 5 in the 2 left; back, the 2 slots are
+        // free for {4, 5}; then s3:5 s2:4 s1:3 s0:0, so {6, 7} evicts 0 from s0 and 3 from s1.
+        const int32_t batch[3] = {0, 3, 5}, next[NU] = {4, 5}, last[NU] = {6, 7};
+        memcpy(before, table, sizeof table);
+        ok = magma_cache_lend(&c, 2, moves) == MAGMA_CACHE_BAD && memcmp(before, table, sizeof table) == 0 &&
+             magma_cache_admit(&c, 2, batch, 3, out, rest, &n_rest) == 0 && n_rest == 1 && rest[0] == 5;
+        magma_cache_return(&c);
+        ok = ok && c.lent == 0 && c.cls[0].n_slot == 12 && c.cls[1].n_slot == 4 && c.cls[1].n_used == 2 &&
+             magma_cache_step(&c, 2, next, NU, out) == 2 && out[0].slot == 2 && out[0].evicted == -1 &&
+             out[1].slot == 3 && out[1].evicted == -1 && magma_cache_step(&c, 2, last, NU, out) == 2 &&
+             out[0].slot == 0 && out[0].evicted == 2 * NE + 0 && out[1].slot == 1 && out[1].evicted == 2 * NE + 3;
+    }
+    failed |= report(ok, "expert cache: lent slots come back free, the recency order kept across the move");
+    magma_cache_free(&c);
+    ok = magma_cache_init(&c, NL, NE, NU, bytes, 520, table, err, sizeof err) == 0;
+    if (ok) {
+        // s2:2 s0:0 s1:1, one expert over the 2 slots left: 1 goes and 2 moves from s2 to s1. Back,
+        // {5, 6} take s2 and s3, and {7, 3} evicts 0 from s0 and 2 from s1.
+        const int32_t a[NU] = {0, 1}, b[NU] = {2, 0}, next[NU] = {5, 6}, last[NU] = {7, 3};
+        ok = magma_cache_step(&c, 2, a, NU, out) == 2 && magma_cache_step(&c, 2, b, NU, out) == 1 &&
+             magma_cache_lend(&c, 2, moves) == 1 && moves[0].cls == 1 && moves[0].from == 2 && moves[0].to == 1 &&
+             c.cls[1].n_used == 2 && row[0] == 0 && row[1] == -1 && row[2] == 1;
+        magma_cache_return(&c);
+        ok = ok && magma_cache_step(&c, 2, next, NU, out) == 2 && out[0].slot == 2 && out[1].slot == 3 &&
+             magma_cache_step(&c, 2, last, NU, out) == 2 && out[0].slot == 0 && out[0].evicted == 2 * NE + 0 &&
+             out[1].slot == 1 && out[1].evicted == 2 * NE + 2;
+        magma_cache_free(&c);
+    }
+    failed |= report(ok, "expert cache: a class one expert over the slots left drops one and moves one");
+    ok = magma_cache_init(&c, NL, NE, NU, bytes, 520, table, err, sizeof err) == 0;
+    if (ok) {
+        // Layer 2's class lends all 4 slots: its 2 experts go, none moves, a batch finds no slot.
+        // Back, the 4 slots are free and a step takes the first 2.
+        const int32_t a[NU] = {0, 1}, batch[3] = {0, 3, 5};
+        magma_cache_move all[2 * 4];
+        ok = magma_cache_step(&c, 2, a, NU, out) == 2 && magma_cache_lend(&c, 4, all) == 0 && c.lent == 4 &&
+             c.cls[1].n_slot == 0 && c.cls[1].n_used == 0 && row[0] == -1 && row[1] == -1 &&
+             magma_cache_admit(&c, 2, batch, 3, out, rest, &n_rest) == 0 && n_rest == 3;
+        magma_cache_return(&c);
+        ok = ok && c.cls[1].n_slot == 4 && c.cls[1].n_used == 0 && magma_cache_step(&c, 2, a, NU, out) == 2 &&
+             out[0].slot == 0 && out[1].slot == 1;
+        magma_cache_free(&c);
+    }
+    failed |= report(ok, "expert cache: a class lends all its slots, its experts gone, none moved, back free");
+    return failed;
+}
+
+// Where key is among list's n, or n.
+static uint32_t list_find(const int32_t *list, uint32_t n, int32_t key) {
+    uint32_t i = 0;
+    while (i < n && list[i] != key) i++;
+    return i;
+}
+
+// Key to list's front, from place at (n when it is new, the list then one longer).
+static void list_front(int32_t *list, uint32_t at, int32_t key) {
+    memmove(list + 1, list, at * sizeof *list);
+    list[0] = key;
+}
+
+// The slots split by uses (magma_cache_split) on test_cache's shapes, 24 experts of
+// 30 bytes in the first class and layer 2's 8 of 40, worked by hand, then a resize at the same
+// budget moving slots from the first class to layer 2's.
+static int test_cache_split(void) {
+    enum { NL = 4, NE = 8, NU = 2 };
+    const uint64_t bytes[NL][MAGMA_N_PROJ] = {{10, 10, 10}, {10, 10, 10}, {10, 10, 20}, {10, 10, 10}};
+    int32_t table[NL * NE];
+    uint32_t uses[NL * NE] = {0}, slots[2];
+    char err[256];
+    magma_cache c;
+    magma_cache_move moves[NL * NE];
+    int failed = 0, ok = magma_cache_init(&c, NL, NE, NU, bytes, 520, table, err, sizeof err) == 0;
+    // No counts: init's split, 12 and 4 at 520 bytes, and 3 slots of layer 2's under a minimum of 4.
+    ok = ok && magma_cache_split(&c, NULL, 520, NU, slots) == 0 && slots[0] == 12 && slots[1] == 4 &&
+         magma_cache_split(&c, uses, 520, NU, slots) == 0 && slots[0] == 12 && slots[1] == 4 &&
+         magma_cache_split(&c, uses, 519, 4, slots) == -1;
+    // Layer 2's experts 0 to 5 used 10 times, layer 0's 0 to 3 5 times. At 520 bytes each class
+    // first takes 2 slots (140 bytes); layer 2's 4 more used take 160 and layer 0's 2 more 60; the
+    // 160 left go to the unused, 20 of 30 bytes and 2 of 40: 4 and 0 slots. So 8 and 6.
+    for (int e = 0; e < 6; e++) uses[2 * NE + e] = 10;
+    for (int e = 0; e < 4; e++) uses[e] = 5;
+    ok = ok && magma_cache_split(&c, uses, 520, NU, slots) == 0 && slots[0] == 8 && slots[1] == 6;
+    // At 300 bytes layer 2's 4 more used take the 160 left, layer 0's none: 2 and 6 (by key, 4 and 4).
+    ok = ok && magma_cache_split(&c, uses, 300, NU, slots) == 0 && slots[0] == 2 && slots[1] == 6;
+    // At 175 bytes, 35 left past the minimums: layer 2's third expert (40 bytes) is passed over and
+    // layer 0's (30) takes a slot. 139 bytes cannot hold the minimums, nor 8 slots the 9 asked.
+    ok = ok && magma_cache_split(&c, uses, 175, NU, slots) == 0 && slots[0] == 3 && slots[1] == 2 &&
+         magma_cache_split(&c, uses, 139, NU, slots) == -1 && magma_cache_split(&c, uses, 520, 9, slots) == -1;
+    failed |= report(ok, "expert cache: the slots split by uses, the most used first wherever they sit");
+    if (ok) {
+        // Within the 12 and 4 slots the classes have (an area's lend): layer 2's
+        // class stops at its 4, its third and fourth used taking 80 bytes, layer 0's 2 more 60, and
+        // of the 240 left the first class takes 6 slots (20 of 30 bytes' 760), layer 2's its 1
+        // capped. So 10 and 4, nothing moved; 5 slots asked of a class of 4 refused.
+        memcpy(c.uses, uses, sizeof uses);
+        ok = magma_cache_split_within(&c, uses, 520, NU, slots) == 0 && slots[0] == 10 && slots[1] == 4 &&
+             magma_cache_split_within(&c, uses, 520, 5, slots) == -1 && magma_cache_shrink(&c, 520, NU, moves) == 0 &&
+             c.cls[0].n_slot == 10 && c.cls[1].n_slot == 4;
+    }
+    failed |= report(ok, "expert cache: a shrink by the counts gives no class more slots than it has");
+    if (ok) {
+        // The same counts in the cache: a resize at the same 520 bytes gives layer 2's class 2 more
+        // slots and the first class 2 fewer, all free, so nothing moves.
+        ok = magma_cache_resize(&c, 520, NU, moves) == 0 && c.cls[0].n_slot == 8 && c.cls[1].n_slot == 6 &&
+             magma_cache_slot_bytes(&c) <= 520;
+    }
+    failed |= report(ok, "expert cache: a resize at the same budget follows the counts");
+    if (ok) {
+        // An area's return from the 8 and 6 slots: back to 12 and 6 whatever the
+        // counts; a class asked to lose a slot is refused, changing nothing.
+        const uint32_t less[2] = {7, 6}, back[2] = {12, 6};
+        ok = magma_cache_grow(&c, less) == -1 && c.cls[0].n_slot == 8 && c.cls[1].n_slot == 6 &&
+             magma_cache_grow(&c, back) == 0 && c.cls[0].n_slot == 12 && c.cls[1].n_slot == 6;
+    }
+    failed |= report(ok, "expert cache: a grow gives every class back its slots and takes none");
+    magma_cache_free(&c);
+    return failed;
+}
+
+// The cache at another budget (magma_cache_resize) on test_cache's shapes, 24 experts of 30 bytes
+// in the first class and layer 2's 8 of 40, 12 and 4 slots at 520 bytes: worked by hand, then 2000
+// random steps and budgets against a list of each class's experts kept here, most recent first.
+// magma_cache_empty: every expert dropped, the slots and the counts kept, the next
+// steps filling the slots from the first; refused while slots are lent and with every expert cached.
+static int test_cache_empty(void) {
+    enum { NL = 2, NE = 8, NU = 2 };
+    const uint64_t bytes[NL][MAGMA_N_PROJ] = {{10, 10, 10}, {10, 10, 10}};
+    int32_t table[NL * NE], all_table[NL * NE];
+    char err[256];
+    magma_cache c, all;
+    magma_cache_miss out[NE];
+    magma_cache_move moves[NL * NE];
+    const int32_t a[NU] = {3, 5}, b[NU] = {1, 6};
+    int ok = magma_cache_init(&c, NL, NE, NU, bytes, 240, table, err, sizeof err) == 0;
+    ok = ok && magma_cache_step(&c, 0, a, NU, out) == 2 && magma_cache_step(&c, 1, b, NU, out) == 2 &&
+         magma_cache_step(&c, 1, b, NU, out) == 0;
+    const uint32_t slots = ok ? c.cls[0].n_slot : 0, uses = ok ? c.uses[NE + 1] : 0;
+    ok = ok && magma_cache_empty(&c) == 0 && c.cls[0].n_used == 0 && c.cls[0].head == -1 && c.cls[0].tail == -1 &&
+         c.cls[0].n_slot == slots && c.uses[NE + 1] == uses && uses == 2;
+    for (int i = 0; ok && i < NL * NE; i++) ok = table[i] == -1;
+    ok = ok && magma_cache_step(&c, 1, b, NU, out) == 2 && out[0].slot == 0 && out[0].evicted == -1 &&
+         out[1].slot == 1 && c.cls[0].n_used == 2;
+    ok = ok && magma_cache_lend(&c, 2, moves) != MAGMA_CACHE_BAD && magma_cache_empty(&c) == -1 &&
+         c.cls[0].n_used == 2;
+    magma_cache_return(&c);
+    ok = ok && magma_cache_init(&all, NL, NE, NU, bytes, 480, all_table, err, sizeof err) == 0;
+    if (ok) {
+        ok = magma_cache_fill_all(&all) == 0 && magma_cache_empty(&all) == -1 && all_table[0] >= 0;
+        magma_cache_free(&all);
+    }
+    magma_cache_free(&c);
+    return report(ok, "expert cache: emptied, every expert dropped with the slots and the counts kept; refused while "
+                      "lent and with every expert cached");
+}
+
+static int test_cache_resize(void) {
+    enum { NL = 4, NE = 8, NU = 2, NC = 2 };
+    const uint64_t bytes[NL][MAGMA_N_PROJ] = {{10, 10, 10}, {10, 10, 10}, {10, 10, 20}, {10, 10, 10}};
+    int32_t table[NL * NE], before[NL * NE];
+    char err[256];
+    magma_cache c;
+    magma_cache_miss out[NE];
+    magma_cache_move moves[NL * NE];
+    int failed = 0, ok = magma_cache_init(&c, NL, NE, NU, bytes, 520, table, err, sizeof err) == 0;
+    ok = ok && magma_cache_floor_slots(&c, NU) == magma_cache_floor(&c) && magma_cache_floor_slots(&c, 4) == 520 &&
+         magma_cache_class_slots(&c, 1, 520) == 4 && magma_cache_class_slots(&c, 1, 519) == 3 &&
+         magma_cache_class_slots(&c, 0, 520) == 12 && magma_cache_class_slots(&c, 0, 1040) == 24 &&
+         magma_cache_class_slots(&c, 0, 5000) == 24;
+    failed |= report(ok, "expert cache: a budget's slots for a class, and the least budget for some slots in each");
+    const int32_t *row = table + 2 * NE;
+    if (ok) {
+        // As in test_cache_lend, s3:3 s0:0 s2:2 s1:1. At 260 bytes layer 2's class keeps 2 of its 4
+        // slots: 1 and 2 go, 3 moves from s3 to s1. The first class keeps its 2 experts in 6 slots.
+        const int32_t a[NU] = {0, 1}, b[NU] = {2, 3}, touch[NU] = {0, 3};
+        ok = magma_cache_step(&c, 0, a, NU, out) == 2 && magma_cache_step(&c, 2, a, NU, out) == 2 &&
+             magma_cache_step(&c, 2, b, NU, out) == 2 && magma_cache_step(&c, 2, touch, NU, out) == 0;
+        // Without counts a resize splits as init does; test_cache_split covers the split by uses.
+        memset(c.uses, 0, sizeof table);
+        ok = ok && magma_cache_resize(&c, 260, NU, moves) == 1 && moves[0].cls == 1 && moves[0].from == 3 &&
+             moves[0].to == 1 &&
+             c.lent == 0 && c.cls[0].n_slot == 6 && c.cls[0].n_used == 2 && c.cls[1].n_slot == 2 &&
+             c.cls[1].n_used == 2 && row[0] == 0 && row[1] == -1 && row[2] == -1 && row[3] == 1 && table[0] == 0 &&
+             table[1] == 1;
+    }
+    failed |= report(ok, "expert cache: at half the budget a full class loses its last slots, the least recent gone, "
+                         "one expert moved");
+    if (ok) {
+        // At 780 bytes 18 and 6 slots and no move: {4, 5} and {6, 7} take the free s2 to s5, then
+        // s5:7 s4:6 s3:5 s2:4 s1:3 s0:0, so {1, 2} evicts 0 from s0 and 3 from s1.
+        const int32_t n1[NU] = {4, 5}, n2[NU] = {6, 7}, n3[NU] = {1, 2};
+        ok = magma_cache_resize(&c, 780, NU, moves) == 0 && c.cls[0].n_slot == 18 && c.cls[1].n_slot == 6 &&
+             c.cls[1].n_used == 2 && magma_cache_step(&c, 2, n1, NU, out) == 2 && out[0].slot == 2 &&
+             out[0].evicted == -1 && out[1].slot == 3 && out[1].evicted == -1 &&
+             magma_cache_step(&c, 2, n2, NU, out) == 2 && out[0].slot == 4 && out[1].slot == 5 &&
+             out[1].evicted == -1 && magma_cache_step(&c, 2, n3, NU, out) == 2 && out[0].slot == 0 &&
+             out[0].evicted == 2 * NE + 0 && out[1].slot == 1 && out[1].evicted == 2 * NE + 3;
+    }
+    failed |= report(ok, "expert cache: at a larger budget the new slots are free, the recency order kept");
+    if (ok) {
+        // Refused with nothing changed: every expert's budget, a class left 1 slot, fewer slots
+        // asked than a step's, more than layer 2's class gets; then while slots are lent, and
+        // with every expert cached.
+        memcpy(before, table, sizeof table);
+        memset(c.uses, 0, sizeof table);
+        magma_cache all;
+        int32_t all_table[NL * NE];
+        ok = magma_cache_resize(&c, 1040, NU, moves) == MAGMA_CACHE_BAD &&
+             magma_cache_resize(&c, 130, NU, moves) == MAGMA_CACHE_BAD &&
+             magma_cache_resize(&c, 520, NU - 1, moves) == MAGMA_CACHE_BAD &&
+             magma_cache_resize(&c, 520, 5, moves) == MAGMA_CACHE_BAD && memcmp(before, table, sizeof table) == 0 &&
+             c.cls[0].n_slot == 18 && c.cls[1].n_slot == 6 && magma_cache_lend(&c, 2, moves) != MAGMA_CACHE_BAD &&
+             magma_cache_resize(&c, 520, NU, moves) == MAGMA_CACHE_BAD && c.cls[1].n_slot == 4;
+        magma_cache_return(&c);
+        ok = ok && magma_cache_init(&all, NL, NE, NU, bytes, 1040, all_table, err, sizeof err) == 0;
+        if (ok) {
+            ok = magma_cache_resize(&all, 520, NU, moves) == MAGMA_CACHE_BAD && magma_cache_holds_all(&all);
+            magma_cache_free(&all);
+        }
+    }
+    failed |= report(ok, "expert cache: a budget out of range, lent slots and a cache of every expert refuse a change");
+    magma_cache_free(&c);
+    // After each change the cache holds the most recent experts that fit, each where it was or
+    // where a move from a lost slot put it; the steps between evict in the list's order.
+    static const uint64_t budgets[] = {260, 390, 520, 650, 780, 910, 1039};
+    int32_t ref[NC][NL * NE];
+    uint32_t ref_n[NC] = {0, 0}, seed = 12345, changes = 0, moved = 0;
+    ok = magma_cache_init(&c, NL, NE, NU, bytes, 520, table, err, sizeof err) == 0;
+    for (int it = 0; it < 2000 && ok; it++) {
+        seed = seed * 1664525u + 1013904223u;
+        const uint32_t r = seed >> 8;
+        if (r % 5 == 0) {
+            const uint64_t budget = budgets[(r >> 4) % (sizeof budgets / sizeof budgets[0])];
+            uint32_t was[NC], slots[NC];
+            for (uint32_t k = 0; k < NC; k++) was[k] = c.cls[k].n_slot;
+            memcpy(before, table, sizeof table);
+            // The steps' counts split the slots, whatever the split they give.
+            ok = magma_cache_split(&c, c.uses, budget, NU, slots) == 0;
+            const uint32_t n = ok ? magma_cache_resize(&c, budget, NU, moves) : MAGMA_CACHE_BAD;
+            ok = n != MAGMA_CACHE_BAD && n <= NL * NE;
+            for (uint32_t k = 0; k < NC && ok; k++) {
+                if (ref_n[k] > slots[k]) ref_n[k] = slots[k];
+                ok = c.cls[k].n_slot == slots[k] && c.cls[k].n_used == ref_n[k];
+            }
+            for (uint32_t i = 0; i < n && ok; i++)
+                ok = moves[i].cls < NC && moves[i].to >= 0 && moves[i].from >= (int32_t)c.cls[moves[i].cls].n_slot &&
+                     moves[i].from < (int32_t)was[moves[i].cls] && moves[i].to < (int32_t)c.cls[moves[i].cls].n_slot;
+            for (int32_t key = 0; key < NL * NE && ok; key++) {
+                const uint32_t k = c.class_of[key / NE];
+                if (list_find(ref[k], ref_n[k], key) == ref_n[k]) {
+                    ok = table[key] == -1;
+                    continue;
+                }
+                ok = before[key] >= 0 && table[key] >= 0 && (uint32_t)table[key] < c.cls[k].n_slot &&
+                     c.cls[k].key[table[key]] == key;
+                if (!ok || table[key] == before[key]) continue;
+                uint32_t i = 0;
+                while (i < n && !(moves[i].cls == k && moves[i].from == before[key] && moves[i].to == table[key]))
+                    i++;
+                ok = i < n;
+            }
+            changes++;
+            moved += ok ? n : 0;
+        } else {
+            const uint32_t il = (r >> 4) % NL, k = c.class_of[il], e0 = (r >> 8) % NE,
+                           e1 = (e0 + 1 + (r >> 12) % (NE - 1)) % NE;
+            const int32_t ids[NU] = {(int32_t)e0, (int32_t)e1};
+            int32_t want_expert[NU], want_evicted[NU];
+            uint32_t n_miss = 0;
+            // Hits to the front in the step's order, then each miss, the last gone when the class is full.
+            for (int j = 0; j < NU; j++) {
+                const int32_t key = (int32_t)(il * NE) + ids[j];
+                const uint32_t at = list_find(ref[k], ref_n[k], key);
+                if (at < ref_n[k]) list_front(ref[k], at, key);
+                else want_expert[n_miss++] = ids[j];
+            }
+            for (uint32_t j = 0; j < n_miss; j++) {
+                want_evicted[j] = ref_n[k] == c.cls[k].n_slot ? ref[k][--ref_n[k]] : -1;
+                list_front(ref[k], ref_n[k]++, (int32_t)(il * NE) + want_expert[j]);
+            }
+            ok = magma_cache_step(&c, il, ids, NU, out) == n_miss;
+            for (uint32_t j = 0; j < n_miss && ok; j++)
+                ok = out[j].expert == want_expert[j] && out[j].evicted == want_evicted[j];
+        }
+    }
+    // The run must have worked the paths it claims: changes of budget, and experts moved by them.
+    ok = ok && changes > 100 && moved > 20;
+    failed |= report(ok, "expert cache: 2000 random steps and budgets keep the most recent experts, moved only out of "
+                         "lost slots, and the order of eviction");
+    magma_cache_free(&c);
+    return failed;
+}
+
+// Weight decoding: fp16 special values, one Q8_0 block worked by hand, and the type switches of
+// decoding and activation rounding, which accept the model's eight types and refuse the rest.
+static int test_quant(void) {
+    const struct { uint16_t bits; float want; } halves[] = {
+        { 0x3C00, 1.0f }, { 0xC000, -2.0f }, { 0x0001, 0x1p-24f }, { 0x7BFF, 65504.0f }, { 0x7C00, INFINITY },
+    };
+    int ok = 1;
+    for (size_t i = 0; i < sizeof halves / sizeof halves[0]; i++) {
+        const uint8_t p[2] = { (uint8_t)halves[i].bits, (uint8_t)(halves[i].bits >> 8) };
+        ok &= magma_f16(p) == halves[i].want;
+    }
+    int failed = report(ok, "fp16 to float on normal, subnormal, largest and infinite values");
+
+    uint8_t block[34] = { 0x00, 0x38 };  // d = 0.5 as fp16, then 32 int8 values
+    for (int j = 0; j < 32; j++) block[2 + j] = (uint8_t)(int8_t)(j * 8 - 128);
+    float y[32];
+    size_t bad = 0, planted = 0;
+    const int rc = magma_dequant(MAGMA_T_Q8_0, block, y, 32);
+    for (int j = 0; j < 32; j++) {
+        bad += y[j] != (j * 8 - 128) * 0.5f;
+        planted += y[j] != (j * 8 - 128) * 0.25f;
+    }
+    failed |= report(rc == 0 && bad == 0 && planted > 0, "Q8_0 block decodes as worked by hand; a planted wrong scale differs");
+
+    static float x[256], out[256];
+    int decoded = 0, rounded = 0;
+    for (uint32_t t = 0; t < 256; t++) {
+        decoded += magma_dequant_ok(t);
+        rounded += magma_act_like_llama_cpu(t, x, out, 256) == 0;
+    }
+    const int partial = magma_dequant(MAGMA_T_Q8_0, block, y, 31) == -1 && magma_act_like_llama_cpu(MAGMA_T_Q4_K, x, out, 255) == -1 &&
+                        magma_act_like_llama_cpu(MAGMA_T_Q8_0, x, out, 33) == -1;
+    failed |= report(decoded == 17 && rounded == 17 && !magma_dequant_ok(3) && partial,
+                     "decoding and activation rounding take seventeen types, refuse Q4_1 and partial blocks");
+
+    // Q4_0: low nibbles give the first 16 values, high nibbles the next 16, each q - 8 times d; the
+    // plant reads the nibbles interleaved (value 2j from the low nibble, 2j + 1 from the high one).
+    uint8_t q4[18] = { 0x00, 0x38 };  // d = 0.5
+    for (int j = 0; j < 16; j++) q4[2 + j] = (uint8_t)(j | (15 - j) << 4);
+    bad = planted = 0;
+    const int rc_q4 = magma_dequant(MAGMA_T_Q4_0, q4, y, 32);
+    for (int j = 0; j < 16; j++) {
+        bad += y[j] != (j - 8) * 0.5f || y[j + 16] != (7 - j) * 0.5f;
+        planted += y[2 * (j / 2) + (j & 1)] != ((j & 1) ? (7 - j / 2) : (j / 2 - 8)) * 0.5f;
+    }
+    failed |= report(rc_q4 == 0 && bad == 0 && planted > 0, "Q4_0 block decodes as worked by hand; a planted interleaved order differs");
+
+    // IQ4_NL: low nibbles give the first 16 values, high nibbles the next 16, both through the
+    // non-linear table (ggml-common.h kvalues_iq4nl); a linear table (q - 8) * 16 is the plant.
+    static const int8_t kv[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+    uint8_t nl[18] = { 0x00, 0x38 };  // d = 0.5
+    for (int j = 0; j < 16; j++) nl[2 + j] = (uint8_t)(j | (15 - j) << 4);
+    bad = planted = 0;
+    const int rc_nl = magma_dequant(MAGMA_T_IQ4_NL, nl, y, 32);
+    for (int j = 0; j < 16; j++) {
+        bad += y[j] != kv[j] * 0.5f || y[j + 16] != kv[15 - j] * 0.5f;
+        planted += y[j] != (j - 8) * 16 * 0.5f;
+    }
+    // BF16 is the top half of a float: 0x3fc0 is 1.5, 0xc080 is -4.
+    const uint8_t b16[4] = { 0xc0, 0x3f, 0x80, 0xc0 };
+    const int rc_b16 = magma_dequant(MAGMA_T_BF16, b16, out, 2);
+    failed |= report(rc_nl == 0 && bad == 0 && planted > 0 && rc_b16 == 0 && out[0] == 1.5f && out[1] == -4.0f,
+                     "IQ4_NL block and BF16 values decode as worked by hand; a planted linear table differs");
+
+    // F32 to BF16 (the routers' copies): 1.5 is exact; 1 + 2^-8 and 1 + 3 * 2^-8 sit halfway and
+    // go to the even neighbour, 0x3f80 and 0x3f82; 1 + 2^-8 + 2^-20 goes up, 0x3f81. FLT_MAX, which
+    // rounds to infinity, and a NaN are refused. The plant: truncation keeps 0x3f81 for the third.
+    const uint32_t f32b[6] = { 0x3fc00000, 0x3f808000, 0x3f818000, 0x3f808008, 0x7f7fffff, 0x7fc00000 };
+    const uint16_t want16[4] = { 0x3fc0, 0x3f80, 0x3f82, 0x3f81 };
+    uint16_t got16[4];
+    char why[128];
+    const int64_t n_inexact = magma_f32_to_bf16(f32b, 4, got16, why, sizeof why);
+    bad = 0;
+    for (int i = 0; i < 4; i++) bad += got16[i] != want16[i];
+    failed |= report(n_inexact == 3 && bad == 0 && magma_f32_to_bf16(f32b + 4, 1, got16, why, sizeof why) < 0 &&
+                         magma_f32_to_bf16(f32b + 5, 1, got16, why, sizeof why) < 0 &&
+                         (uint16_t)(f32b[2] >> 16) != want16[2],
+                     "F32 to BF16 rounds to nearest, ties to even, as worked by hand, counts 3 of 4 inexact, refuses "
+                     "FLT_MAX and a NaN; planted truncation differs");
+
+    // The reference product decodes each row into float[MAGMA_REF_MAX_ROW]; a longer row from a
+    // crafted file must be refused, not written past it.
+    static float w[MAGMA_REF_MAX_ROW + 1], v[MAGMA_REF_MAX_ROW + 1];
+    for (int i = 0; i <= MAGMA_REF_MAX_ROW; i++) w[i] = v[i] = 1.0f;
+    const uint8_t *wb = (const uint8_t *)w;
+    float full = 0, too_long = -1, q4_1 = -1, part = -1;
+    const int rc_full = magma_ref_matvec(MAGMA_T_F32, wb, sizeof w, MAGMA_REF_MAX_ROW, 1, v, &full);
+    const int rc_long = magma_ref_matvec(MAGMA_T_F32, wb, sizeof w, MAGMA_REF_MAX_ROW + 1, 1, v, &too_long);
+    const int rc_q4_1 = magma_ref_matvec(3, wb, sizeof w, 32, 1, v, &q4_1);  // Q4_1, not decoded
+    const int rc_part = magma_ref_matvec(MAGMA_T_Q8_0, wb, sizeof w, 33, 1, v, &part);
+    failed |= report(rc_full == 0 && full == MAGMA_REF_MAX_ROW && rc_long == -1 && too_long == -1 && rc_q4_1 == -1 &&
+                         q4_1 == -1 && rc_part == -1 && part == -1,
+                     "reference product takes rows up to its buffer, refuses longer rows, Q4_1 and partial blocks");
+    return failed;
+}
+
+// The GPU's 8x8 simdgroup product with A in half, B and C in float, as the register tile runs it,
+// must add its 8 products as an fma chain from C in order: kernel_mul_rt1 (rtile.metal) reproduces
+// the tile's bits on that ground. Values: A the tile's codes 1 + q / 64, B and C
+// uniform in [-1, 1) scaled by 2^-8 to 2^7, half of C zero (a chain's start).
+static uint64_t mma_rng(uint64_t *s) {
+    uint64_t z = (*s += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+static float mma_val(uint64_t *s) {
+    const uint64_t r = mma_rng(s);
+    const float u = (float)(r >> 40) / (float)(1u << 24) * 2.0f - 1.0f;
+    return ldexpf(u, (int)((r >> 8) & 15) - 8);
+}
+static int test_mma(void) {
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    if (!gpu) {
+        printf("FAIL simdgroup product: %s\n", err);
+        return 1;
+    }
+    const uint32_t n = 4096;
+    magma_buf *bufs[4] = {magma_buf_new(gpu, n * 64 * sizeof(_Float16)), magma_buf_new(gpu, n * 64 * sizeof(float)),
+                          magma_buf_new(gpu, n * 64 * sizeof(float)), magma_buf_new(gpu, n * 64 * sizeof(float))};
+    _Float16 *a = magma_buf_ptr(bufs[0]);
+    float *b = magma_buf_ptr(bufs[1]), *c = magma_buf_ptr(bufs[2]), *d = magma_buf_ptr(bufs[3]);
+    uint64_t s = 1;
+    for (uint32_t i = 0; i < n * 64; i++) {
+        a[i] = (_Float16)(1.0f + (float)(mma_rng(&s) & 63) / 64.0f);
+        b[i] = mma_val(&s);
+        c[i] = (i & 1) ? 0.0f : mma_val(&s);
+        d[i] = NAN;
+    }
+    int failed = 1;
+    if (magma_gpu_run(gpu, "selftest_mma", bufs, 4, &n, sizeof n, (size_t)n * 32, err, sizeof err) != 0) {
+        printf("FAIL simdgroup product run: %s\n", err);
+    } else {
+        // the order kernel_mul_rt1 relies on, and a planted one (8 to 1) that must differ
+        size_t bad = 0, planted = 0;
+        for (uint32_t e = 0; e < n * 64; e++) {
+            const uint32_t cs = e / 64, m = (e / 8) % 8, col = e % 8;
+            float up = c[e], down = c[e];
+            for (int k = 0; k < 8; k++) {
+                up = fmaf((float)a[cs * 64 + m * 8 + k], b[cs * 64 + k * 8 + col], up);
+                down = fmaf((float)a[cs * 64 + m * 8 + 7 - k], b[cs * 64 + (7 - k) * 8 + col], down);
+            }
+            bad += memcmp(&up, &d[e], sizeof up) != 0;
+            planted += memcmp(&down, &d[e], sizeof down) != 0;
+        }
+        failed = bad != 0 || planted == 0;
+        printf("%s simdgroup product (half by float) as an fma chain from the accumulator, products 1 to 8: %zu of "
+               "%u values differ; the planted order 8 to 1 differs in %zu\n",
+               failed ? "FAIL" : "ok", bad, n * 64, planted);
+    }
+    for (int i = 0; i < 4; i++) magma_buf_free(bufs[i]);
+    magma_gpu_close(gpu);
+    return failed;
+}
+
+typedef struct {
+    magma_buf *buf;
+    long before, after;
+} ptr_reads;
+
+// Reads a buffer's contents pointer as the streaming service does, from a thread with no pool.
+static void *read_ptrs(void *arg) {
+    ptr_reads *r = arg;
+    r->before = magma_buf_retains(r->buf);
+    for (int i = 0; i < 1000; i++) {
+        void *volatile p = magma_buf_ptr(r->buf);
+        (void)p;
+    }
+    r->after = magma_buf_retains(r->buf);
+    return NULL;
+}
+
+static size_t mismatches(const float *got, const float *a, const float *b, size_t n, float scale) {
+    size_t bad = 0;
+    for (size_t i = 0; i < n; i++)
+        if (got[i] != a[i] + scale * b[i]) bad++;
+    return bad;
+}
+
+// One kernel on the GPU against the CPU, bit for bit; a planted wrong reference must differ.
+static int test_gpu(void) {
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    if (!gpu) {
+        printf("FAIL gpu: %s\n", err);
+        return 1;
+    }
+    const uint32_t n = 1u << 20;
+    magma_buf *bufs[3] = { magma_buf_new(gpu, n * sizeof(float)), magma_buf_new(gpu, n * sizeof(float)),
+                         magma_buf_new(gpu, n * sizeof(float)) };
+    int failed = 1;
+    if (bufs[0] && bufs[1] && bufs[2]) {
+        float *a = magma_buf_ptr(bufs[0]), *b = magma_buf_ptr(bufs[1]), *c = magma_buf_ptr(bufs[2]);
+        for (uint32_t i = 0; i < n; i++) {
+            a[i] = (float)i * 0.37f - 1000.0f;
+            // Same magnitude as a, so that b changes almost every output and a planted error shows.
+            b[i] = 0.5f + (float)(i % 4093) * 0.125f;
+            c[i] = -1.0f;
+        }
+        if (magma_gpu_run(gpu, "selftest_axpy", bufs, 3, &n, sizeof n, n, err, sizeof err) != 0) {
+            printf("FAIL gpu run: %s\n", err);
+        } else {
+            size_t bad = mismatches(c, a, b, n, 2.0f);
+            size_t planted = mismatches(c, a, b, n, 1.0f);
+            failed = bad != 0 || planted == 0;
+            printf("%s gpu kernel on %s: %zu of %u values differ from the CPU; a planted wrong reference "
+                   "differs in %zu\n", failed ? "FAIL" : "ok", magma_gpu_name(gpu), bad, n, planted);
+        }
+        // A read through Metal's contents message retains and autoreleases the buffer: on the
+        // streaming thread, which has no pool, the releases pile up for the whole run and all come
+        // due at its exit, one object at a time.
+        ptr_reads r = { .buf = bufs[0] };
+        pthread_t t;
+        const int started = pthread_create(&t, NULL, read_ptrs, &r) == 0;
+        if (started) pthread_join(t, NULL);
+        const int ptr_bad = !started || r.after != r.before;
+        printf("%s buffer contents read 1000 times from a thread with no autorelease pool: retain count %ld, then "
+               "%ld\n", ptr_bad ? "FAIL" : "ok", r.before, r.after);
+        failed |= ptr_bad;
+    } else {
+        printf("FAIL gpu: buffer allocation\n");
+    }
+    for (int i = 0; i < 3; i++) magma_buf_free(bufs[i]);
+    magma_gpu_close(gpu);
+    return failed;
+}
+
+// Dispatch timing (magma_gpu_time_dispatches): in one timed batch, axpy over n/16 floats, over n,
+// then over n/16 again. The times must come back as two entries, 2 calls and 1, with no invalid
+// stamp; the large grid's call must take over 4 times the small one's (16 times the bytes); their
+// sum must fit in the batch's GPU span; the outputs must stay exact. A planted defect, the two
+// entries' times swapped, must fail the ratio.
+static int test_timing(void) {
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    if (!gpu) {
+        printf("FAIL timing: %s\n", err);
+        return 1;
+    }
+    const uint32_t n = 1u << 24, small = n / 16;
+    magma_buf *bufs[3] = { magma_buf_new(gpu, n * sizeof(float)), magma_buf_new(gpu, n * sizeof(float)),
+                         magma_buf_new(gpu, n * sizeof(float)) };
+    int failed = 1;
+    magma_batch *bt = NULL;
+    if (!bufs[0] || !bufs[1] || !bufs[2]) {
+        printf("FAIL timing: buffer allocation\n");
+    } else if (magma_gpu_time_dispatches(gpu, 1, err, sizeof err) != 0) {
+        printf("FAIL timing: %s\n", err);
+    } else if (!(bt = magma_batch_begin(gpu))) {
+        printf("FAIL timing: out of memory\n");
+    } else {
+        float *a = magma_buf_ptr(bufs[0]), *b = magma_buf_ptr(bufs[1]), *c = magma_buf_ptr(bufs[2]);
+        for (uint32_t i = 0; i < n; i++) {
+            a[i] = (float)(i % 65521) * 0.37f - 1000.0f;
+            b[i] = 0.5f + (float)(i % 4093) * 0.125f;
+            c[i] = -1.0f;
+        }
+        const magma_arg args[3] = { { bufs[0], 0 }, { bufs[1], 0 }, { bufs[2], 0 } };
+        const uint32_t counts[3] = { small, n, small };
+        int rc = 0;
+        for (int k = 0; k < 3 && !rc; k++) {
+            const magma_dispatch d = { .kernel = "selftest_axpy", .consts = &counts[k], .consts_len = sizeof counts[k],
+                                     .args = args, .n_args = 3, .grid = { counts[k], 1, 1 },
+                                     .group = { 256, 1, 1 }, .per_thread = 1 };
+            rc = magma_batch_add(bt, &d, err, sizeof err);
+        }
+        double start[MAGMA_BATCH_MAX_SEGMENTS], end[MAGMA_BATCH_MAX_SEGMENTS];
+        uint32_t n_seg = 0;
+        const int rc_end = magma_batch_end_timed(bt, start, end, &n_seg, NULL, err, sizeof err);
+        magma_kernel_time t[MAGMA_TIMING_KEYS];
+        uint64_t bad = 0;
+        double rate = 0;
+        const uint32_t n_t = rc || rc_end ? 0 : magma_gpu_kernel_times(gpu, t, &bad, &rate);
+        if (rc || rc_end) {
+            printf("FAIL timing: %s\n", err);
+        } else if (n_t != 2 || t[0].calls != 2 || t[1].calls != 1 || t[0].grid[0] != small || t[1].grid[0] != n ||
+                   bad != 0) {
+            printf("FAIL timing: %u entries, calls %llu and %llu, %llu invalid stamps\n", n_t,
+                   n_t > 0 ? (unsigned long long)t[0].calls : 0ull, n_t > 1 ? (unsigned long long)t[1].calls : 0ull,
+                   (unsigned long long)bad);
+        } else {
+            const double per_small = t[0].seconds / 2, per_large = t[1].seconds;
+            const double sum = t[0].seconds + t[1].seconds, span = end[n_seg - 1];
+            const size_t wrong = mismatches(c, a, b, n, 2.0f);
+            const int planted = per_small > 4 * per_large;  // the swapped times, checked by the same rule
+            failed = !(per_large > 4 * per_small) || sum > span * 1.001 || wrong != 0 || planted;
+            printf("%s dispatch timing: axpy over %u floats %.1f us a call, over %u floats %.1f us; sum %.1f us in a "
+                   "GPU span of %.1f us; GPU clock %.4g ticks a second; %zu outputs wrong; the swapped times %s\n",
+                   failed ? "FAIL" : "ok", small, per_small * 1e6, n, per_large * 1e6, sum * 1e6, span * 1e6, rate,
+                   wrong, planted ? "pass the ratio" : "fail the ratio");
+        }
+        if (magma_gpu_time_dispatches(gpu, 0, err, sizeof err) != 0) {
+            printf("FAIL timing off: %s\n", err);
+            failed = 1;
+        }
+    }
+    for (int i = 0; i < 3; i++) magma_buf_free(bufs[i]);
+    magma_gpu_close(gpu);
+    return failed;
+}
+
+// magma_fwd_guess_take: of a layer's guesses, most routed first, a micro-batch reads
+// ahead those expected to be routed at least once, and only when they fill a staging set. With a
+// set of 6 slots a full micro-batch after a full one takes every guess, 256 tokens after 512 the
+// ones with 2 routes or more, 76 after 512 the ones with 7 or more, and nothing is taken with no
+// micro-batch before or from the 5 guesses of a layer that staged less than the set. Two planted
+// defects: the rule with no scaling by the tokens must take more than the 76 tokens do, and the
+// rule with no set to fill (a set of 5 slots) must take the 5 guesses.
+static int test_guess_take(void) {
+    const uint32_t routes[6] = { 40, 9, 7, 6, 2, 1 };
+    const uint32_t full = magma_fwd_guess_take(routes, 6, 6, 512, 512), half = magma_fwd_guess_take(routes, 6, 6, 256, 512);
+    const uint32_t tail = magma_fwd_guess_take(routes, 6, 6, 76, 512), none = magma_fwd_guess_take(routes, 6, 6, 76, 0);
+    const uint32_t empty = magma_fwd_guess_take(routes, 0, 6, 512, 512), few = magma_fwd_guess_take(routes, 5, 6, 512, 512);
+    const uint32_t ungated = magma_fwd_guess_take(routes, 5, 5, 512, 512);
+    uint32_t planted = 0;
+    while (planted < 6 && routes[planted] >= 1) planted++;
+    const int failed = full != 6 || half != 5 || tail != 3 || none != 0 || empty != 0 || few != 0 || ungated != 5 ||
+                       planted == tail;
+    printf("%s guess take: of 6 guesses with 40, 9, 7, 6, 2 and 1 routes in 512 tokens and a set of 6 slots, %u read "
+           "ahead for 512 tokens, %u for 256, %u for 76, %u with no micro-batch before, %u of no guesses, %u of the "
+           "first 5 alone; the rule with no scaling takes %u for 76, the rule with no set to fill %u of the 5\n",
+           failed ? "FAIL" : "ok", full, half, tail, none, empty, few, planted, ungated);
+    return failed;
+}
+
+// magma_fwd_ahead_fit_check and magma_fnv64: a header of a
+// read-ahead matrices file is taken only for its own version, shape and model key. The hash must
+// give FNV-1a's published values for the empty string and "a". Six planted defects, each one
+// field of a good header changed (the magic, the version, the layers, the experts, n_embd, the
+// key): every one must be refused.
+static int test_ahead_fit_header(void) {
+    const uint32_t shape[4] = {MAGMA_AHEAD_FIT_VERSION, 40, 256, 2048};
+    const uint64_t key = magma_fnv64("magma", 5);
+    uint8_t good[MAGMA_AHEAD_FIT_HEADER];
+    char err[256];
+    memcpy(good, "MAGMAAHD", 8);
+    memcpy(good + 8, shape, sizeof shape);
+    memcpy(good + 24, &key, sizeof key);
+    const int hash_ok = magma_fnv64("", 0) == 0xcbf29ce484222325ull && magma_fnv64("a", 1) == 0xaf63dc4c8601ec8cull;
+    const int taken = magma_fwd_ahead_fit_check(good, 40, 256, 2048, key, err, sizeof err) == 0;
+    const size_t field[6] = {0, 8, 12, 16, 20, 24};
+    int refused = 0;
+    for (int i = 0; i < 6; i++) {
+        uint8_t bad[MAGMA_AHEAD_FIT_HEADER];
+        memcpy(bad, good, sizeof bad);
+        bad[field[i]] ^= 1;
+        refused += magma_fwd_ahead_fit_check(bad, 40, 256, 2048, key, err, sizeof err) != 0;
+    }
+    const int failed = !hash_ok || !taken || refused != 6;
+    printf("%s read-ahead matrices header: FNV-1a 64 of \"\" and \"a\" %s, a good header %s, %d of 6 headers with one "
+           "field changed refused\n", failed ? "FAIL" : "ok", hash_ok ? "as published" : "wrong",
+           taken ? "taken" : "refused", refused);
+    return failed;
+}
+
+// The prompt states' checksum: CRC-32C's published check value, the hardware
+// path against a bitwise one over every length and alignment of a buffer, and chaining. A planted
+// defect, one flipped bit, must change the checksum.
+static uint32_t crc32c_bitwise(const uint8_t *p, size_t n) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) {
+        crc ^= p[i];
+        for (int b = 0; b < 8; b++) crc = crc >> 1 ^ (0x82F63B78u & -(crc & 1));
+    }
+    return ~crc;
+}
+
+static int test_states_crc(void) {
+    uint8_t buf[67];
+    for (size_t i = 0; i < sizeof buf; i++) buf[i] = (uint8_t)(i * 131 + 7);
+    const int check = magma_crc32c(0, "123456789", 9) == 0xE3069283u;
+    int agree = 1, chained = 1;
+    for (size_t at = 0; at < 8; at++)
+        for (size_t n = 0; at + n <= sizeof buf; n++) {
+            agree &= magma_crc32c(0, buf + at, n) == crc32c_bitwise(buf + at, n);
+            const size_t half = n / 2;
+            chained &= magma_crc32c(magma_crc32c(0, buf + at, half), buf + at + half, n - half) == magma_crc32c(0, buf + at, n);
+        }
+    const uint32_t before = magma_crc32c(0, buf, sizeof buf);
+    buf[40] ^= 4;
+    const int planted = magma_crc32c(0, buf, sizeof buf) != before;
+    const int failed = !check || !agree || !chained || !planted;
+    printf("%s prompt states' CRC-32C: check value %s, hardware and bitwise %s over every length and alignment, "
+           "chaining %s, one flipped bit %s\n", failed ? "FAIL" : "ok", check ? "as published" : "wrong",
+           agree ? "agree" : "differ", chained ? "holds" : "broken", planted ? "caught" : "missed");
+    return failed;
+}
+
+// The use profile's file in a fresh directory: none read as none, a written one
+// read back the same, owner-only and with no file beside it; then another model's key, another
+// shape, one flipped count and a cut file each refused with its reason and the counts zeroed.
+static int test_states_uses(void) {
+    enum { NL = 3, NE = 5 };
+    const uint64_t key = 0x0123456789abcdefull;
+    const char *tmp = getenv("TMPDIR");
+    char dir[1024], path[1100], err[512];
+    uint32_t w[NL * NE], r[(NL + 1) * NE], zero[(NL + 1) * NE] = {0};  // r has room for the shape of NL + 1
+    for (uint32_t i = 0; i < NL * NE; i++) w[i] = i * 7919u + 1;
+    memset(r, 0xff, sizeof r);
+    snprintf(dir, sizeof dir, "%s/magma-uses-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) return report(0, "use profile: a temporary directory");
+    snprintf(path, sizeof path, "%s/%016llx.uses", dir, (unsigned long long)key);
+    struct stat st;
+    int ok = magma_states_uses_read(dir, key, NL, NE, r, err, sizeof err) == 0 &&
+             magma_states_uses_write(dir, key, NL, NE, w, err, sizeof err) == 0 &&
+             magma_states_uses_read(dir, key, NL, NE, r, err, sizeof err) == 1 && memcmp(r, w, sizeof w) == 0 &&
+             stat(path, &st) == 0 && (st.st_mode & 0777) == 0600 &&
+             st.st_size == MAGMA_STATES_USES_HEADER + (off_t)sizeof w;
+    char beside[1200];
+    snprintf(beside, sizeof beside, "%s.tmp", path);
+    ok = ok && access(beside, F_OK) != 0;
+    int failed = report(ok, "use profile: none read as none, a written one read back the same, owner only, whole");
+    int refused = magma_states_uses_read(dir, key ^ 1, NL, NE, r, err, sizeof err) == 0;  // its own file: none
+    char other[1100];
+    snprintf(other, sizeof other, "%s/%016llx.uses", dir, (unsigned long long)(key ^ 1));
+    refused = refused && rename(path, other) == 0 &&
+              magma_states_uses_read(dir, key ^ 1, NL, NE, r, err, sizeof err) == -1 && strstr(err, "another model") &&
+              memcmp(r, zero, sizeof w) == 0 && rename(other, path) == 0 &&
+              magma_states_uses_read(dir, key, NL + 1, NE, r, err, sizeof err) == -1 && strstr(err, "4 and 5");
+    FILE *f = fopen(path, "r+b");
+    if (f) {  // one count's low byte flipped
+        refused = refused && fseek(f, MAGMA_STATES_USES_HEADER + 4 * 5, SEEK_SET) == 0 && fputc(0x5a, f) != EOF;
+        fclose(f);
+    }
+    refused = refused && f && magma_states_uses_read(dir, key, NL, NE, r, err, sizeof err) == -1 &&
+              strstr(err, "CRC") && memcmp(r, zero, sizeof w) == 0 &&
+              magma_states_uses_write(dir, key, NL, NE, w, err, sizeof err) == 0 &&
+              truncate(path, MAGMA_STATES_USES_HEADER + 8) == 0 &&
+              magma_states_uses_read(dir, key, NL, NE, r, err, sizeof err) == -1 && strstr(err, "damaged") &&
+              memcmp(r, zero, sizeof w) == 0;
+    failed |= report(refused, "use profile: another model's, another shape, a flipped count and a cut file refused, "
+                              "the counts zeroed");
+    unlink(path);
+    unlink(other);
+    rmdir(dir);
+    return failed;
+}
+
+// magma_batch_commit and magma_batch_wait: two segments, each an axpy into an output
+// of its own, the first closed by magma_batch_flush and the second by magma_batch_commit. After
+// magma_batch_wait with 1 behind, the first output must be whole while the batch is still open; with
+// 0 behind, the second; the batch must then end as two segments. A dispatch or a flush after the
+// commit must be refused and fail its batch. A planted defect, a reference with another factor,
+// must differ everywhere.
+static int test_commit_wait(void) {
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    if (!gpu) {
+        printf("FAIL commit and wait: %s\n", err);
+        return 1;
+    }
+    const uint32_t n = 1u << 22;
+    magma_buf *bufs[4] = { magma_buf_new(gpu, n * sizeof(float)), magma_buf_new(gpu, n * sizeof(float)),
+                         magma_buf_new(gpu, n * sizeof(float)), magma_buf_new(gpu, n * sizeof(float)) };
+    int failed = 1;
+    magma_batch *bt = NULL;
+    if (!bufs[0] || !bufs[1] || !bufs[2] || !bufs[3] || !(bt = magma_batch_begin(gpu))) {
+        printf("FAIL commit and wait: out of memory\n");
+    } else {
+        float *a = magma_buf_ptr(bufs[0]), *b = magma_buf_ptr(bufs[1]);
+        const float *c1 = magma_buf_ptr(bufs[2]), *c2 = magma_buf_ptr(bufs[3]);
+        for (uint32_t i = 0; i < n; i++) {
+            a[i] = (float)(i % 65521) * 0.37f - 1000.0f;
+            b[i] = 0.5f + (float)(i % 4093) * 0.125f;
+        }
+        memset(magma_buf_ptr(bufs[2]), 0, n * sizeof(float));
+        memset(magma_buf_ptr(bufs[3]), 0, n * sizeof(float));
+        const magma_arg args1[3] = { { bufs[0], 0 }, { bufs[1], 0 }, { bufs[2], 0 } };
+        const magma_arg args2[3] = { { bufs[0], 0 }, { bufs[1], 0 }, { bufs[3], 0 } };
+        const magma_dispatch d1 = { .kernel = "selftest_axpy", .consts = &n, .consts_len = sizeof n, .args = args1,
+                                  .n_args = 3, .grid = { n, 1, 1 }, .group = { 256, 1, 1 }, .per_thread = 1 };
+        magma_dispatch d2 = d1;
+        d2.args = args2;
+        const int rc = magma_batch_add(bt, &d1, err, sizeof err) || magma_batch_flush(bt, err, sizeof err) ||
+                       magma_batch_add(bt, &d2, err, sizeof err) || magma_batch_commit(bt, err, sizeof err);
+        magma_batch_wait(bt, 1);
+        const size_t first = rc ? n : mismatches(c1, a, b, n, 2.0f);
+        magma_batch_wait(bt, 0);
+        const size_t second = rc ? n : mismatches(c2, a, b, n, 2.0f), planted = mismatches(c2, a, b, n, 2.5f);
+        double start[MAGMA_BATCH_MAX_SEGMENTS], end[MAGMA_BATCH_MAX_SEGMENTS];
+        uint32_t n_seg = 0;
+        const int rc_end = magma_batch_end_timed(bt, start, end, &n_seg, NULL, err, sizeof err);
+        // A batch of its own for each refusal: a refused call fails its batch, which then ends in error.
+        int refused = 0;
+        for (int k = 0; k < 2; k++) {
+            char e2[512];
+            magma_batch *b2 = magma_batch_begin(gpu);
+            if (!b2) break;
+            const int committed = magma_batch_add(b2, &d1, e2, sizeof e2) == 0 && magma_batch_commit(b2, e2, sizeof e2) == 0;
+            const int late = k == 0 ? magma_batch_add(b2, &d2, e2, sizeof e2) : magma_batch_flush(b2, e2, sizeof e2);
+            refused += committed && late != 0 && magma_batch_end(b2, e2, sizeof e2) != 0;
+        }
+        failed = rc || rc_end || first != 0 || second != 0 || n_seg != 2 || refused != 2 || planted != n;
+        printf("%s commit and wait: %zu of %u values of the first segment missing after the wait behind the "
+               "committed one, %zu of the second after the wait for it, %u segments at the end; a dispatch and a "
+               "flush after the commit refused (%d of 2); the planted factor differs in %zu\n",
+               failed ? "FAIL" : "ok", first, n, second, n_seg, refused, planted);
+        if (failed && (rc || rc_end)) printf("     %s\n", err);
+    }
+    for (int i = 0; i < 4; i++) magma_buf_free(bufs[i]);
+    magma_gpu_close(gpu);
+    return failed;
+}
+
+static double now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+// b's contents for pause k of test_pause: the dispatch before pause k reads pattern k, the one
+// after it pattern k + 1, which the CPU writes during the pause. Neighbouring patterns differ by
+// 0.5, so c + 2 b differs by 1, a whole number of ulps at every magnitude c takes here.
+static float pause_b(uint32_t k, uint32_t i) { return 0.5f * (float)(k + 1) + (float)(i % 97); }
+
+// The CPU side of test_pause: at pause k it checks that c_k, written by the dispatch before the
+// pause, is complete, writes b's pattern k + 1 for the dispatch after it, and releases the GPU.
+typedef struct {
+    magma_fence *fence;
+    uint32_t first;    // the first pause's value; pause k is at first + 2 k
+    uint32_t n_pause;
+    const float *a, *c;  // c_k at c + k n
+    float *b;
+    uint32_t n;
+    size_t early;      // values of the c_k not yet written when their pause came
+    int timed_out;
+    double t_first, t_last;  // when the CPU saw the first pause and released the last
+} pause_job;
+
+static void *pause_answer(void *arg) {
+    pause_job *P = arg;
+    for (uint32_t k = 0; k < P->n_pause; k++) {
+        const uint32_t v = P->first + 2 * k;
+        const double give_up = now() + 10.0;
+        while (magma_fence_reached(P->fence) < v)
+            if (now() > give_up) {
+                P->timed_out = 1;
+                magma_fence_release(P->fence, UINT32_MAX);  // lets go of a pause the GPU reaches later
+                return NULL;
+            }
+        if (k == 0) P->t_first = now();
+        const float *ck = P->c + (size_t)k * P->n;
+        for (uint32_t i = 0; i < P->n; i++) P->early += ck[i] != P->a[i] + 2.0f * pause_b(k, i);
+        for (uint32_t i = 0; i < P->n; i++) P->b[i] = pause_b(k + 1, i);
+        magma_fence_release(P->fence, v + 1);
+        P->t_last = now();
+    }
+    return NULL;
+}
+
+static magma_dispatch axpy(const uint32_t *n, const magma_arg *args) {
+    return (magma_dispatch){.kernel = "selftest_axpy", .consts = n, .consts_len = sizeof *n, .args = args, .n_args = 3,
+                          .grid = {*n, 1, 1}, .group = {256, 1, 1}, .per_thread = 1};
+}
+
+// One run of test_pause on n floats from a reset fence: for k below n_pause, c_k = a + 2 b, a
+// pause, d_k = c_k + 2 b, with a segment boundary before the pause when flush is set. Fills P and
+// the time from commit to end; 0, or -1 with the reason in err.
+static int pause_run(magma_gpu *gpu, magma_fence *fence, magma_buf *const buf[4], uint32_t n, uint32_t n_pause, int flush,
+                     pause_job *P, double *seconds, char *err, size_t err_len) {
+    float *a = magma_buf_ptr(buf[0]), *b = magma_buf_ptr(buf[1]), *c = magma_buf_ptr(buf[2]), *d = magma_buf_ptr(buf[3]);
+    for (uint32_t i = 0; i < n; i++) {
+        a[i] = (float)i * 0.37f - 1000.0f;
+        b[i] = pause_b(0, i);
+    }
+    for (size_t i = 0; i < (size_t)n_pause * n; i++) c[i] = d[i] = -1.0f;  // never a + 2 b for these a and b
+    magma_fence_reset(fence);
+    *P = (pause_job){.fence = fence, .first = 1, .n_pause = n_pause, .a = a, .c = c, .b = b, .n = n};
+    pthread_t th;
+    if (pthread_create(&th, NULL, pause_answer, P) != 0) {
+        snprintf(err, err_len, "no thread");
+        return -1;
+    }
+    magma_batch *bt = magma_batch_begin(gpu);
+    int rc = !bt;
+    if (!bt) snprintf(err, err_len, "out of memory");
+    for (uint32_t k = 0; !rc && k < n_pause; k++) {
+        const uint64_t off = (uint64_t)k * n * sizeof(float);
+        const magma_arg first[3] = {{buf[0], 0}, {buf[1], 0}, {buf[2], off}},
+                      second[3] = {{buf[2], off}, {buf[1], 0}, {buf[3], off}};
+        const magma_dispatch d1 = axpy(&n, first), d2 = axpy(&n, second);
+        rc = magma_batch_add(bt, &d1, err, err_len) || (flush && magma_batch_flush(bt, err, err_len)) ||
+             magma_batch_pause(bt, fence, P->first + 2 * k, err, err_len) || magma_batch_add(bt, &d2, err, err_len);
+    }
+    const double t0 = now();
+    // A batch that failed before its pauses were committed never reaches them: the thread gives up.
+    if (bt) rc |= magma_batch_end(bt, err, err_len);
+    *seconds = now() - t0;
+    pthread_join(th, NULL);
+    return rc ? -1 : 0;
+}
+
+// Pauses in a batch (magma_batch_pause): c_k = a + 2 b, a pause, d_k = c_k + 2 b. At
+// pause k, c_k must be complete for the CPU, and the b it writes then must be the one the dispatch
+// after the pause reads: c_k and d_k against the CPU's values bit for bit, and d_k against the
+// planted c_k + 2 b of pattern k, which must differ everywhere. Once on 4M floats with the pause in
+// c's command buffer, once in the next one (magma_batch_flush in between); then 64 pauses on 4096
+// floats, small enough to stay in the GPU's caches from one dispatch to the next, timed. Last,
+// pauses at 0, below the released value and past MAGMA_FENCE_MAX are refused, and one just above is
+// taken.
+static int test_pause(void) {
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    if (!gpu) {
+        printf("FAIL pause: %s\n", err);
+        return 1;
+    }
+    const uint32_t big = 1u << 22, small = 4096, n_small = 64;
+    magma_fence *fence = magma_fence_new(gpu);
+    magma_buf *buf[4];
+    for (int i = 0; i < 4; i++) buf[i] = magma_buf_new(gpu, (size_t)big * sizeof(float));  // 64 x 4096 fit as well
+    int failed = !fence || !buf[0] || !buf[1] || !buf[2] || !buf[3];
+    if (failed) printf("FAIL pause: out of memory\n");
+    static const char *const what[3] = {"in the same command buffer", "in the next command buffer",
+                                        "64 times on 4096 values"};
+    for (int run = 0; !failed && run < 3; run++) {
+        const uint32_t n = run < 2 ? big : small, n_pause = run < 2 ? 1 : n_small;
+        pause_job P;
+        double seconds = 0;
+        const int rc = pause_run(gpu, fence, buf, n, n_pause, run == 1, &P, &seconds, err, sizeof err);
+        const float *a = magma_buf_ptr(buf[0]), *c = magma_buf_ptr(buf[2]), *d = magma_buf_ptr(buf[3]);
+        size_t bad = 0, planted = 0;
+        for (uint32_t k = 0; k < n_pause; k++)
+            for (uint32_t i = 0; i < n; i++) {
+                const size_t j = (size_t)k * n + i;
+                bad += c[j] != a[i] + 2.0f * pause_b(k, i) || d[j] != c[j] + 2.0f * pause_b(k + 1, i);
+                planted += d[j] != c[j] + 2.0f * pause_b(k, i);
+            }
+        const size_t total = (size_t)n_pause * n;
+        const int fail = rc || P.timed_out || P.early || bad || planted != total;
+        printf("%s pause %s: %zu of %zu values written before a pause missing at it, %zu wrong after the batch; "
+               "the dispatch after a pause differs from the planted old input in %zu",
+               fail ? "FAIL" : "ok", what[run], P.early, total, bad, planted);
+        if (run == 2 && !fail)
+            printf("; %.3f ms from commit to end, %.1f us per pause between the CPU seeing the first and releasing "
+                   "the last", 1e3 * seconds, 1e6 * (P.t_last - P.t_first) / (n_pause - 1));
+        printf("%s\n", P.timed_out ? "; the GPU never reached a pause" : "");
+        if (rc) printf("  %s\n", err);
+        failed |= fail;
+    }
+    if (!failed) {
+        // The fence stands released at 2 n_small: the timed run's last pause, 2 n_small - 1, plus one.
+        const uint32_t refused_at[3] = {0, 5, MAGMA_FENCE_MAX + 1u}, taken_at = 2 * n_small + 1;
+        int refused = 0, taken = 0;
+        for (int i = 0; i < 4; i++) {
+            magma_batch *bt = magma_batch_begin(gpu);
+            if (!bt) break;
+            const int rc = magma_batch_pause(bt, fence, i < 3 ? refused_at[i] : taken_at, err, sizeof err);
+            if (i < 3) refused += rc != 0;
+            if (i == 3) magma_fence_release(fence, taken_at + 1);  // before the commit: the GPU goes straight on
+            const int end = magma_batch_end(bt, err, sizeof err);
+            if (i == 3) taken = rc == 0 && end == 0 && magma_fence_reached(fence) == taken_at;
+        }
+        failed = refused != 3 || !taken;
+        printf("%s pause refused at 0, below the released value and past MAGMA_FENCE_MAX (%d of 3); taken just above "
+               "it, released ahead: %s\n", failed ? "FAIL" : "ok", refused, taken ? "yes" : "no");
+    }
+    for (int i = 0; i < 4; i++) magma_buf_free(buf[i]);
+    magma_fence_free(fence);
+    magma_gpu_close(gpu);
+    return failed;
+}
+
+// The GPU argmax and its CPU twin on hand-made cases, each with the index worked by hand: ties
+// within a thread, across lanes, simdgroups and chunks go to the lower index; NaN never wins and
+// all NaN gives 0; -0 ties with +0; infinities order as numbers; the last chunk is partial. The
+// launcher refuses no values, partials one int short and a misaligned offset.
+static int test_argmax(void) {
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    if (!gpu) {
+        printf("FAIL argmax gpu: %s\n", err);
+        return 1;
+    }
+    enum { N = 5000 };  // chunks of 2048, 2048 and 904
+    const uint64_t part_bytes = magma_k_argmax_part_bytes(N);
+    magma_buf *xb = magma_buf_new(gpu, N * sizeof(float)), *pb = magma_buf_new(gpu, part_bytes + 16),
+            *bb = magma_buf_new(gpu, 16);
+    int failed = !xb || !pb || !bb;
+    // Base values lie in [-30, -10]; each case then sets up to three values.
+    const struct {
+        const char *name;
+        uint32_t n;
+        int fill;  // 0: the base values, 1: NaN everywhere, 2: -infinity everywhere
+        int n_set;
+        uint32_t at[3];
+        float v[3];
+        uint32_t want;
+    } cases[] = {
+        {"unique maximum in the partial chunk", N, 0, 1, {4999}, {5}, 4999},
+        {"tie within one thread", N, 0, 2, {263, 7}, {5, 5}, 7},
+        {"tie across lanes", N, 0, 2, {5, 2}, {5, 5}, 2},
+        {"tie across simdgroups", N, 0, 2, {200, 40}, {5, 5}, 40},
+        {"tie across chunks", N, 0, 2, {4000, 100}, {5, 5}, 100},
+        {"NaN at 0 and 10", N, 0, 3, {0, 10, 2500}, {NAN, NAN, 5}, 2500},
+        {"all NaN", N, 1, 0, {0}, {0}, 0},
+        {"-0 before +0 as the largest", N, 0, 2, {9, 4}, {0.0f, -0.0f}, 4},
+        {"+infinity over a finite maximum", N, 0, 2, {4500, 20}, {INFINITY, 5}, 4500},
+        {"one finite value among -infinity", N, 2, 1, {3000}, {-3.0e38f}, 3000},
+        {"all -infinity", N, 2, 0, {0}, {0}, 0},
+        {"a single value", 1, 0, 1, {0}, {-3}, 0},
+    };
+    const int n_cases = (int)(sizeof cases / sizeof cases[0]);
+    int passed = 0;
+    for (int c = 0; !failed && c < n_cases; c++) {
+        float *x = magma_buf_ptr(xb);
+        for (uint32_t i = 0; i < N; i++)
+            x[i] = cases[c].fill == 1 ? NAN : cases[c].fill == 2 ? -INFINITY : -20.0f + 10.0f * sinf(0.37f * (float)i);
+        for (int k = 0; k < cases[c].n_set; k++) x[cases[c].at[k]] = cases[c].v[k];
+        int32_t *best = magma_buf_ptr(bb);
+        best[0] = -1;
+        magma_batch *b = magma_batch_begin(gpu);
+        const magma_arg X = {xb, 0}, P = {pb, 0}, B = {bb, 0};
+        const int rc = !b || magma_k_argmax(b, cases[c].n, X, P, B, err, sizeof err);
+        const int rc_end = b ? magma_batch_end(b, err, sizeof err) : -1;
+        const uint32_t cpu = magma_argmax(x, cases[c].n);
+        if (rc || rc_end || best[0] != (int32_t)cases[c].want || cpu != cases[c].want) {
+            printf("FAIL argmax %s: GPU %d, CPU %u, want %u%s%s\n", cases[c].name, best[0], cpu, cases[c].want,
+                   rc || rc_end ? ": " : "", rc || rc_end ? err : "");
+            failed = 1;
+        } else {
+            passed++;
+        }
+    }
+    int refused = 0, accepted = 0;
+    const int guarded = !failed;
+    if (guarded) {
+        magma_batch *b = magma_batch_begin(gpu);
+        const magma_arg X = {xb, 0}, B = {bb, 0}, misaligned = {pb, 4};
+        const magma_arg tight = {pb, 16};  // the buffer holds part_bytes + 16: exactly part_bytes from here
+        magma_buf *small = magma_buf_new(gpu, part_bytes - 4);
+        const magma_arg too_small = {small, 0};
+        if (b && small) {
+            refused += magma_k_argmax(b, 0, X, tight, B, err, sizeof err) != 0;
+            refused += magma_k_argmax(b, N, X, too_small, B, err, sizeof err) != 0;
+            refused += magma_k_argmax(b, N, X, misaligned, B, err, sizeof err) != 0;
+        }
+        if (b) magma_batch_end(b, err, sizeof err);  // the batch failed on purpose
+        if ((b = magma_batch_begin(gpu))) {
+            const int rc = magma_k_argmax(b, N, X, tight, B, err, sizeof err);
+            accepted = magma_batch_end(b, err, sizeof err) == 0 && rc == 0;
+        }
+        magma_buf_free(small);
+        failed = refused != 3 || !accepted;
+    }
+    if (guarded)
+        printf("%s argmax: %d of %d cases as worked by hand on the GPU and the CPU; no values, partials one int "
+               "short and a misaligned offset refused (%d of 3), an exact fit %s\n",
+               failed ? "FAIL" : "ok", passed, n_cases, refused, accepted ? "accepted" : "refused");
+    else
+        printf("FAIL argmax: %d of %d cases as worked by hand; launch guards not run\n", passed, n_cases);
+    magma_buf_free(xb);
+    magma_buf_free(pb);
+    magma_buf_free(bb);
+    magma_gpu_close(gpu);
+    return failed;
+}
+
+// causal_mask: every cell of each row as the host's causal mask had it,
+// 0 up to the row's position and -MAXHALF past it, and nothing written past the last row; a chunk of
+// a micro-batch at the first sparse position, and a row whose position ends a group of four cells.
+static int test_causal_mask(void) {
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    if (!gpu) {
+        printf("FAIL causal mask gpu: %s\n", err);
+        return 1;
+    }
+    const struct {
+        uint32_t pos, n_tok, n_kv;
+    } cases[] = {{0, 5, 64}, {3, 1, 4}, {2050, 300, 2368}};
+    const uint16_t guard = 0x1234;
+    int failed = 0;
+    for (size_t c = 0; !failed && c < sizeof cases / sizeof cases[0]; c++) {
+        const uint32_t pos = cases[c].pos, n_tok = cases[c].n_tok, n_kv = cases[c].n_kv;
+        const uint64_t cells = (uint64_t)n_tok * n_kv, extra = 64;
+        magma_buf *mb = magma_buf_new(gpu, (cells + extra) * sizeof(uint16_t));
+        if (!mb) {
+            printf("FAIL causal mask: out of memory\n");
+            failed = 1;
+            break;
+        }
+        uint16_t *raw = magma_buf_ptr(mb);
+        for (uint64_t i = 0; i < cells + extra; i++) raw[i] = guard;
+        magma_batch *b = magma_batch_begin(gpu);
+        int rc = !b || magma_k_causal_mask(b, pos, n_tok, n_kv, (magma_arg){mb, 0}, err, sizeof err);
+        if (b && magma_batch_end(b, err, sizeof err) != 0) rc = 1;
+        if (rc) {
+            printf("FAIL causal mask %u tokens at %u: %s\n", n_tok, pos, err);
+            failed = 1;
+        }
+        const _Float16 *m = magma_buf_ptr(mb);
+        for (uint64_t i = 0; !failed && i < cells; i++) {
+            const uint32_t t = (uint32_t)(i / n_kv), j = (uint32_t)(i % n_kv);
+            const _Float16 want = j <= pos + t ? (_Float16)0.0f : (_Float16)-65504.0f;
+            if (memcmp(&m[i], &want, sizeof want) != 0) {
+                printf("FAIL causal mask %u tokens at %u: row %u cell %u is %g, want %g\n", n_tok, pos, t, j,
+                       (double)m[i], (double)want);
+                failed = 1;
+            }
+        }
+        for (uint64_t i = cells; !failed && i < cells + extra; i++)
+            if (raw[i] != guard) {
+                printf("FAIL causal mask %u tokens at %u: half %llu past the last row written\n", n_tok, pos,
+                       (unsigned long long)(i - cells));
+                failed = 1;
+            }
+        if (!failed) printf("ok causal mask: %u tokens from position %u over %u cells\n", n_tok, pos, n_kv);
+        magma_buf_free(mb);
+    }
+    magma_gpu_close(gpu);
+    return failed;
+}
+
+// magma_k_rms_norm_gate bit for bit against magma_k_rms_norm then
+// magma_k_sigmoid_mul, or magma_k_swiglu with silu, into its own output and in place, with nothing
+// written past the rows: the DeltaNet's heads of 128, a row count off the 8 rows a threadgroup, rows
+// shorter than a simdgroup's run and the longest.
+static int test_rms_norm_gate(void) {
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    if (!gpu) {
+        printf("FAIL rms_norm_gate gpu: %s\n", err);
+        return 1;
+    }
+    const struct {
+        uint32_t n, rows;
+    } cases[] = {{128, 32 * 37}, {100, 9}, {MAGMA_NORM_GATE_MAX, 3}, {20, 1}};
+    const float eps = 1e-6f, guard = 1234.5f;
+    enum { EXTRA = 64 };
+    int failed = 0;
+    for (size_t c = 0; !failed && c < sizeof cases / sizeof cases[0]; c++) {
+        const uint32_t n = cases[c].n, rows = cases[c].rows;
+        const uint64_t cnt = (uint64_t)rows * n, bytes = (cnt + EXTRA) * sizeof(float);
+        magma_buf *xb = magma_buf_new(gpu, bytes), *wb = magma_buf_new(gpu, n * sizeof(float)),
+                  *gb = magma_buf_new(gpu, bytes), *nb = magma_buf_new(gpu, bytes), *rb = magma_buf_new(gpu, bytes),
+                  *yb = magma_buf_new(gpu, bytes), *ib = magma_buf_new(gpu, bytes);
+        if (!xb || !wb || !gb || !nb || !rb || !yb || !ib) {
+            printf("FAIL rms_norm_gate: out of memory\n");
+            failed = 1;
+        }
+        for (int silu = 0; !failed && silu < 2; silu++) {
+            float *x = magma_buf_ptr(xb), *w = magma_buf_ptr(wb), *g = magma_buf_ptr(gb), *y = magma_buf_ptr(yb),
+                  *in = magma_buf_ptr(ib), *ref = magma_buf_ptr(rb);
+            uint32_t s = 0x9e3779b9u + (uint32_t)(c * 2 + silu);
+            for (uint64_t i = 0; i < cnt + EXTRA; i++) {
+                s = s * 1664525u + 1013904223u;
+                x[i] = ((float)(s >> 8) / 16777216.0f - 0.5f) * 6.0f;
+                s = s * 1664525u + 1013904223u;
+                g[i] = ((float)(s >> 8) / 16777216.0f - 0.5f) * 16.0f;
+                in[i] = x[i];
+                y[i] = ref[i] = guard;
+            }
+            for (uint32_t i = 0; i < n; i++) w[i] = 0.5f + (float)i / (float)n;
+            const magma_arg xa = {xb, 0}, wa = {wb, 0}, ga = {gb, 0}, na = {nb, 0}, ra = {rb, 0}, ya = {yb, 0},
+                            ia = {ib, 0};
+            magma_batch *b = magma_batch_begin(gpu);
+            int rc = !b || magma_k_rms_norm(b, n, rows, eps, xa, wa, na, err, sizeof err) ||
+                     (silu ? magma_k_swiglu(b, (uint32_t)cnt, ga, na, ra, err, sizeof err)
+                           : magma_k_sigmoid_mul(b, (uint32_t)cnt, 1, (uint32_t)cnt, na, ga, ra, err, sizeof err)) ||
+                     magma_k_rms_norm_gate(b, n, rows, eps, silu, xa, wa, ga, ya, err, sizeof err) ||
+                     magma_k_rms_norm_gate(b, n, rows, eps, silu, ia, wa, ga, ia, err, sizeof err);
+            if (b && magma_batch_end(b, err, sizeof err) != 0) rc = 1;
+            if (rc) {
+                printf("FAIL rms_norm_gate %u rows of %u: %s\n", rows, n, err);
+                failed = 1;
+            }
+            for (uint64_t i = 0; !failed && i < cnt + EXTRA; i++) {
+                const int past = i >= cnt;
+                if (memcmp(&y[i], &ref[i], sizeof y[i]) != 0 || memcmp(&in[i], past ? &x[i] : &ref[i], sizeof in[i])) {
+                    printf("FAIL rms_norm_gate %u rows of %u (%s): value %llu%s is %.9g, in place %.9g, the two "
+                           "launches' %.9g\n",
+                           rows, n, silu ? "silu" : "sigmoid", (unsigned long long)i, past ? " past the rows" : "",
+                           (double)y[i], (double)in[i], (double)ref[i]);
+                    failed = 1;
+                }
+            }
+            if (!failed)
+                printf("ok rms_norm_gate %s: %u rows of %u bit for bit the two launches, in place too\n",
+                       silu ? "silu" : "sigmoid", rows, n);
+        }
+        magma_buf_free(xb);
+        magma_buf_free(wb);
+        magma_buf_free(gb);
+        magma_buf_free(nb);
+        magma_buf_free(rb);
+        magma_buf_free(yb);
+        magma_buf_free(ib);
+    }
+    magma_gpu_close(gpu);
+    return failed;
+}
+
+// magma_k_conv_l2 bit for bit against magma_k_conv_steps with one window then
+// magma_k_l2_norm, outputs and live window, its window read from another window of the state and
+// in place, with nothing written past them: the DeltaNet's shape over a token count off the runs,
+// batches shorter than the window, the longest window, heads of 32 and 256, none or all normed.
+static int test_conv_l2(void) {
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    if (!gpu) {
+        printf("FAIL conv_l2 gpu: %s\n", err);
+        return 1;
+    }
+    const struct {
+        uint32_t n_ch, head, n_norm, dc, n_tok;
+    } cases[] = {{8192, 128, 32, 4, 37}, {8192, 128, 32, 4, 2}, {8192, 128, 32, 4, 1}, {1024, 128, 4, 8, 5},
+                 {1024, 128, 8, 8, 40}, {512, 32, 16, 3, 17}, {1024, 256, 0, 4, 20}, {512, 256, 2, 2, 33}};
+    const float eps = 1e-6f, guard = 1234.5f;
+    enum { EXTRA = 64 };
+    int failed = 0;
+    for (size_t c = 0; !failed && c < sizeof cases / sizeof cases[0]; c++) {
+        const uint32_t n_ch = cases[c].n_ch, head = cases[c].head, n_norm = cases[c].n_norm, dc = cases[c].dc,
+                       n_tok = cases[c].n_tok;
+        const uint64_t io = (uint64_t)n_tok * n_ch, win = (uint64_t)(dc - 1) * n_ch, st = 2 * win + EXTRA;
+        magma_buf *xb = magma_buf_new(gpu, io * sizeof(float)), *wb = magma_buf_new(gpu, (uint64_t)n_ch * dc * sizeof(float)),
+                  *sb = magma_buf_new(gpu, st * sizeof(float)), *rsb = magma_buf_new(gpu, st * sizeof(float)),
+                  *yb = magma_buf_new(gpu, (io + EXTRA) * sizeof(float)),
+                  *ryb = magma_buf_new(gpu, (io + EXTRA) * sizeof(float));
+        if (!xb || !wb || !sb || !rsb || !yb || !ryb) {
+            printf("FAIL conv_l2: out of memory\n");
+            failed = 1;
+        }
+        for (int in_place = 0; !failed && in_place < 2; in_place++) {
+            float *x = magma_buf_ptr(xb), *w = magma_buf_ptr(wb), *s = magma_buf_ptr(sb), *rs = magma_buf_ptr(rsb),
+                  *y = magma_buf_ptr(yb), *ry = magma_buf_ptr(ryb);
+            uint32_t r = 0x85ebca6bu + (uint32_t)(c * 2 + in_place);
+#define RND(scale) (r = r * 1664525u + 1013904223u, ((float)(r >> 8) / 16777216.0f - 0.5f) * (scale))
+            for (uint64_t i = 0; i < io; i++) x[i] = RND(4.0f);
+            for (uint64_t i = 0; i < (uint64_t)n_ch * dc; i++) w[i] = RND(1.5f);
+            for (uint64_t i = 0; i < st; i++) s[i] = rs[i] = i < 2 * win ? RND(4.0f) : guard;
+            for (uint64_t i = 0; i < io + EXTRA; i++) y[i] = ry[i] = guard;
+#undef RND
+            // The window read: the state's second window, or the live one itself.
+            const uint64_t in_at = in_place ? 0 : win * sizeof(float);
+            const magma_arg xa = {xb, 0}, wa = {wb, 0}, sa = {sb, 0}, rsa = {rsb, 0}, ya = {yb, 0}, rya = {ryb, 0},
+                            wina = {sb, in_at}, rwina = {rsb, in_at};
+            magma_batch *b = magma_batch_begin(gpu);
+            int rc = !b || magma_k_conv_steps(b, n_ch, dc, n_tok, 1, xa, wa, rwina, rsa, rya, err, sizeof err) ||
+                     (n_norm && magma_k_l2_norm(b, head, n_norm, n_tok, n_ch, eps, rya, rya, err, sizeof err)) ||
+                     magma_k_conv_l2(b, n_ch, head, n_norm, dc, n_tok, eps, xa, wa, wina, sa, ya, err, sizeof err);
+            if (b && magma_batch_end(b, err, sizeof err) != 0) rc = 1;
+            if (rc) {
+                printf("FAIL conv_l2 %u tokens of %u channels: %s\n", n_tok, n_ch, err);
+                failed = 1;
+            }
+            for (uint64_t i = 0; !failed && i < io + EXTRA; i++) {
+                if (memcmp(&y[i], &ry[i], sizeof y[i]) != 0) {
+                    printf("FAIL conv_l2 %u tokens of %u channels in heads of %u (%u normed), window %u%s: value "
+                           "%llu%s is %.9g, the two launches' %.9g\n",
+                           n_tok, n_ch, head, n_norm, dc, in_place ? ", in place" : "", (unsigned long long)i,
+                           i >= io ? " past the outputs" : "", (double)y[i], (double)ry[i]);
+                    failed = 1;
+                }
+            }
+            for (uint64_t i = 0; !failed && i < st; i++) {
+                if (memcmp(&s[i], &rs[i], sizeof s[i]) != 0) {
+                    printf("FAIL conv_l2 %u tokens of %u channels, window %u%s: state value %llu%s is %.9g, the two "
+                           "launches' %.9g\n",
+                           n_tok, n_ch, dc, in_place ? ", in place" : "", (unsigned long long)i,
+                           i >= win ? " past the live window" : "", (double)s[i], (double)rs[i]);
+                    failed = 1;
+                }
+            }
+            if (!failed)
+                printf("ok conv_l2: %u tokens of %u channels in heads of %u (%u normed), window %u%s, bit for bit the "
+                       "two launches\n",
+                       n_tok, n_ch, head, n_norm, dc, in_place ? ", in place" : "");
+        }
+        magma_buf_free(xb);
+        magma_buf_free(wb);
+        magma_buf_free(sb);
+        magma_buf_free(rsb);
+        magma_buf_free(yb);
+        magma_buf_free(ryb);
+    }
+    magma_gpu_close(gpu);
+    return failed;
+}
+
+// The gated delta rule in double for test_gdn_scan, from the state in S (updated in place) over
+// the token rows of x, gates g (alpha then beta) and p (dt_bias then a) as the kernels read them;
+// Y takes [n_tok][nv][hd]. skip_h >= 0 plants a defect: value head skip_h skips the last token's
+// update, its decay kept.
+static void gdn_ref(const float *x, const float *g, const float *p, uint32_t nk, uint32_t nv, uint32_t hd,
+                    uint32_t n_tok, uint32_t stride, int skip_h, double *S, double *Y) {
+    const uint64_t gates = (uint64_t)n_tok * nv;
+    for (uint32_t t = 0; t < n_tok; t++) {
+        for (uint32_t h = 0; h < nv; h++) {
+            const uint32_t kh = h % nk;
+            const float *q = x + (uint64_t)t * stride + kh * hd, *k = q + (uint64_t)nk * hd,
+                        *v = x + (uint64_t)t * stride + 2ull * nk * hd + h * hd;
+            const double xg = (double)g[(uint64_t)t * nv + h] + p[h];
+            const double decay = exp((double)p[nv + h] * (xg > 20 ? xg : log1p(exp(xg))));
+            const double bt = (skip_h == (int)h && t == n_tok - 1) ? 0.0 : 1.0 / (1.0 + exp(-(double)g[gates + (uint64_t)t * nv + h]));
+            for (uint32_t row = 0; row < hd; row++) {
+                double *s = S + ((uint64_t)h * hd + row) * hd, sk = 0, y = 0;
+                for (uint32_t c = 0; c < hd; c++) {
+                    s[c] *= decay;
+                    sk += s[c] * k[c];
+                }
+                const double d = (v[row] - sk) * bt;
+                for (uint32_t c = 0; c < hd; c++) {
+                    s[c] += k[c] * d;
+                    y += s[c] * q[c];
+                }
+                Y[((uint64_t)t * nv + h) * hd + row] = y / sqrt((double)hd);
+            }
+        }
+    }
+}
+
+// The largest |a - b| over n values, and the RMS of a - b; b in double when bd is set.
+static double max_diff(const float *a, const float *b, const double *bd, uint64_t n, double *rms) {
+    double m = 0, s = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        const double e = fabs((double)a[i] - (bd ? bd[i] : (double)b[i]));
+        if (e > m) m = e;
+        s += e * e;
+    }
+    if (rms) *rms = sqrt(s / (double)n);
+    return m;
+}
+
+static double rms_of(const float *a, uint64_t n) {
+    double s = 0;
+    for (uint64_t i = 0; i < n; i++) s += (double)a[i] * a[i];
+    return sqrt(s / (double)n);
+}
+
+// magma_k_gated_delta_net_prompt (gdn_scan) against magma_k_gated_delta_net_l4,
+// the four-lane scan it replaces, outputs and state, the state read from another slot and in
+// place, with nothing written past them: the DeltaNet's shape over token counts off the blocks,
+// one block, one token and a micro-batch, and fewer heads on a token row of its own stride; raw
+// gates both sides of softplus's threshold. The GPU compiler orders the two kernels' fast-math sums
+// differently, so they agree to rounding, not bit for bit (5.112f3d: at most 1.5e-8 apart, under
+// 5e-6 of the values' RMS): every output and state value within GDN_TOL of the four-lane scan's
+// RMS of them, and up to 64 tokens gdn_scan's RMS error against gdn_ref at most 1.25 times the
+// four-lane scan's (measured within 1%). Planted: gdn_ref with a head skipping the last token's
+// update must fall outside GDN_TOL.
+#define GDN_TOL 1e-4
+static int test_gdn_scan(void) {
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    if (!gpu) {
+        printf("FAIL gdn_scan gpu: %s\n", err);
+        return 1;
+    }
+    const struct {
+        uint32_t nk, nv, n_tok, stride;
+    } cases[] = {{16, 32, 37, 8192}, {16, 32, MAGMA_GDN_SCAN_BLOCK, 8192}, {16, 32, 1, 8192}, {16, 32, 2048, 8192},
+                 {2, 4, 13, 1028}};
+    const uint32_t hd = 128;
+    const float guard = 1234.5f;
+    enum { EXTRA = 64 };
+    int failed = 0;
+    for (size_t c = 0; !failed && c < sizeof cases / sizeof cases[0]; c++) {
+        const uint32_t nk = cases[c].nk, nv = cases[c].nv, n_tok = cases[c].n_tok, stride = cases[c].stride;
+        const uint64_t rows = (uint64_t)n_tok * stride, gates = (uint64_t)n_tok * nv, st = (uint64_t)hd * hd * nv,
+                       out = (uint64_t)n_tok * nv * hd;
+        magma_buf *xb = magma_buf_new(gpu, rows * sizeof(float)), *gb = magma_buf_new(gpu, 2 * gates * sizeof(float)),
+                  *pb = magma_buf_new(gpu, 2 * nv * sizeof(float)),
+                  *sb = magma_buf_new(gpu, (2 * st + EXTRA) * sizeof(float)),
+                  *rsb = magma_buf_new(gpu, (2 * st + EXTRA) * sizeof(float)),
+                  *yb = magma_buf_new(gpu, (out + EXTRA) * sizeof(float)),
+                  *ryb = magma_buf_new(gpu, (out + EXTRA) * sizeof(float));
+        if (!xb || !gb || !pb || !sb || !rsb || !yb || !ryb) {
+            printf("FAIL gdn_scan: out of memory\n");
+            failed = 1;
+        }
+        for (int in_place = 0; !failed && in_place < 2; in_place++) {
+            float *x = magma_buf_ptr(xb), *g = magma_buf_ptr(gb), *p = magma_buf_ptr(pb), *s = magma_buf_ptr(sb),
+                  *rs = magma_buf_ptr(rsb), *y = magma_buf_ptr(yb), *ry = magma_buf_ptr(ryb);
+            uint32_t r = 0x5112f3u + (uint32_t)(c * 2 + in_place);
+#define RND(scale) (r = r * 1664525u + 1013904223u, ((float)(r >> 8) / 16777216.0f - 0.5f) * (scale))
+            // A token row: its query heads, key heads (near unit norm), value heads, then the rest.
+            for (uint64_t i = 0; i < rows; i++) {
+                const uint64_t at = i % stride;
+                x[i] = at < (uint64_t)nk * hd ? RND(0.5f) : at < 2ull * nk * hd ? RND(0.15f) : RND(2.0f);
+            }
+            for (uint64_t i = 0; i < 2 * gates; i++) g[i] = i < gates ? RND(48.0f) : RND(6.0f);  // alpha, beta
+            for (uint32_t i = 0; i < nv; i++) {
+                p[i] = RND(2.0f);                   // dt_bias
+                p[nv + i] = RND(1.0f) - 0.8f;  // a, negative
+            }
+            for (uint64_t i = 0; i < 2 * st + EXTRA; i++) s[i] = rs[i] = i < 2 * st ? RND(1.0f) : guard;
+            for (uint64_t i = 0; i < out + EXTRA; i++) y[i] = ry[i] = guard;
+#undef RND
+            const uint64_t qkv = (uint64_t)nk * hd * sizeof(float), in_at = in_place ? 0 : st * sizeof(float);
+            const magma_arg q = {xb, 0}, k = {xb, qkv}, v = {xb, 2 * qkv}, al = {gb, 0},
+                            be = {gb, gates * sizeof(float)}, bias = {pb, 0}, a = {pb, nv * sizeof(float)},
+                            sa = {sb, 0}, rsa = {rsb, 0}, ina = {sb, in_at}, rina = {rsb, in_at}, ya = {yb, 0},
+                            rya = {ryb, 0};
+            magma_batch *b = magma_batch_begin(gpu);
+            int rc = !b ||
+                     magma_k_gated_delta_net_l4(b, hd, nk, nv, n_tok, stride, q, k, v, al, be, bias, a, rina, rsa, rya,
+                                                err, sizeof err) ||
+                     magma_k_gated_delta_net_prompt(b, hd, nk, nv, n_tok, stride, q, k, v, al, be, bias, a, ina, sa, ya,
+                                                    err, sizeof err);
+            if (b && magma_batch_end(b, err, sizeof err) != 0) rc = 1;
+            if (rc) {
+                printf("FAIL gdn_scan %u tokens, %u and %u heads: %s\n", n_tok, nk, nv, err);
+                failed = 1;
+            }
+            const char *how = in_place ? ", in place" : "";
+            // Nothing written past the outputs or the state; not in place, state_in left as it was.
+            for (uint64_t i = out; !failed && i < out + EXTRA; i++) {
+                if (memcmp(&y[i], &guard, sizeof guard) != 0 || memcmp(&ry[i], &guard, sizeof guard) != 0) {
+                    printf("FAIL gdn_scan %u tokens, %u and %u heads%s: value %llu past the outputs written\n", n_tok,
+                           nk, nv, how, (unsigned long long)(i - out));
+                    failed = 1;
+                }
+            }
+            for (uint64_t i = st; !failed && i < 2 * st + EXTRA; i++) {
+                if (memcmp(&s[i], &rs[i], sizeof s[i]) != 0) {
+                    printf("FAIL gdn_scan %u tokens, %u and %u heads%s: state value %llu, past the state, is %.9g, "
+                           "the four-lane scan's %.9g\n",
+                           n_tok, nk, nv, how, (unsigned long long)i, (double)s[i], (double)rs[i]);
+                    failed = 1;
+                }
+            }
+            const double y_rms = rms_of(ry, out), s_rms = rms_of(rs, st);
+            const double dy = max_diff(y, ry, NULL, out, NULL), ds = max_diff(s, rs, NULL, st, NULL);
+            if (!failed && (!(dy <= GDN_TOL * y_rms) || !(ds <= GDN_TOL * s_rms))) {
+                printf("FAIL gdn_scan %u tokens, %u and %u heads%s: outputs up to %.3g from the four-lane scan's "
+                       "(their RMS %.3g), state up to %.3g (%.3g), over %.2g of the RMS\n",
+                       n_tok, nk, nv, how, dy, y_rms, ds, s_rms, GDN_TOL);
+                failed = 1;
+            }
+            char ref[192] = "";
+            if (!failed && !in_place && n_tok <= 64) {
+                double *S = malloc(st * sizeof *S), *Y = malloc(out * sizeof *Y), *SP = malloc(st * sizeof *SP),
+                       *YP = malloc(out * sizeof *YP);
+                if (!S || !Y || !SP || !YP) {
+                    printf("FAIL gdn_scan: out of memory\n");
+                    failed = 1;
+                } else {
+                    for (uint64_t i = 0; i < st; i++) S[i] = SP[i] = rs[st + i];  // state_in, untouched in its slot
+                    gdn_ref(x, g, p, nk, nv, hd, n_tok, stride, -1, S, Y);
+                    gdn_ref(x, g, p, nk, nv, hd, n_tok, stride, (int)nv - 1, SP, YP);
+                    double ey, ery, es, ers;
+                    max_diff(y, NULL, Y, out, &ey);
+                    max_diff(ry, NULL, Y, out, &ery);
+                    max_diff(s, NULL, S, st, &es);
+                    max_diff(rs, NULL, S, st, &ers);
+                    const double planted = max_diff(y, NULL, YP, out, NULL);
+                    if (!(ey <= 1.25 * ery) || !(es <= 1.25 * ers) || !(planted > GDN_TOL * y_rms)) {
+                        printf("FAIL gdn_scan %u tokens, %u and %u heads: RMS error against double, outputs %.4g "
+                               "(the four-lane scan's %.4g), state %.4g (%.4g); a planted skipped update %.3g "
+                               "apart\n",
+                               n_tok, nk, nv, ey, ery, es, ers, planted);
+                        failed = 1;
+                    } else {
+                        snprintf(ref, sizeof ref,
+                                 "; RMS error against double %.3g and %.3g times the four-lane scan's, a planted "
+                                 "skipped update %.2g apart",
+                                 ey / ery, es / ers, planted);
+                    }
+                }
+                free(S);
+                free(Y);
+                free(SP);
+                free(YP);
+            }
+            if (!failed)
+                printf("ok gdn_scan: %u tokens, %u key and %u value heads, rows %u apart%s: outputs and state within "
+                       "%.2g and %.2g of the four-lane scan's RMS%s\n",
+                       n_tok, nk, nv, stride, how, dy / y_rms, ds / s_rms, ref);
+        }
+        magma_buf_free(xb);
+        magma_buf_free(gb);
+        magma_buf_free(pb);
+        magma_buf_free(sb);
+        magma_buf_free(rsb);
+        magma_buf_free(yb);
+        magma_buf_free(ryb);
+    }
+    magma_gpu_close(gpu);
+    return failed;
+}
+
+// magma_k_matmul_id_map: the tile list and every expert's entries as the
+// host groups them, in token order and then slot order, with skipped (-1) and out-of-range slots and
+// an expert repeated inside a token, and nothing written past the scratch; a prompt unit, a verify
+// step, one token, a count off the kernel's chunks, and 20 and 1,024 experts.
+static int test_mm_id_map(void) {
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    if (!gpu) {
+        printf("FAIL matmul_id map gpu: %s\n", err);
+        return 1;
+    }
+    const struct {
+        uint32_t n_tok, n_used, n_expert;
+    } cases[] = {{2048, 8, 256}, {8, 8, 256}, {1, 8, 256}, {300, 4, 128}, {700, 8, 1024}, {5, 2, 20}};
+    const uint32_t guard = 0xA5A5A5A5u, extra = 16;
+    uint64_t s = 0x5108b7;
+    int failed = 0;
+    for (size_t c = 0; !failed && c < sizeof cases / sizeof cases[0]; c++) {
+        const uint32_t n_tok = cases[c].n_tok, nu = cases[c].n_used, ne = cases[c].n_expert;
+        const uint64_t n_ent = (uint64_t)n_tok * nu, bytes = magma_k_matmul_id_scratch_bytes(n_tok, nu, ne);
+        // the entries follow the tile list and end the scratch, each expert's slice one longer
+        const uint64_t ent_off = bytes - (n_ent + ne) * sizeof(int32_t);
+        magma_buf *ib = magma_buf_new(gpu, n_ent * sizeof(int32_t));
+        magma_buf *sb = magma_buf_new(gpu, bytes + extra * sizeof(uint32_t));
+        uint32_t *cnt = calloc(ne, sizeof *cnt), *bas = calloc(ne, sizeof *bas);
+        if (!ib || !sb || !cnt || !bas) {
+            printf("FAIL matmul_id map: out of memory\n");
+            failed = 1;
+        }
+        int32_t *ids = failed ? NULL : magma_buf_ptr(ib);
+        for (uint64_t i = 0; ids && i < n_ent; i++) {
+            const uint64_t r = mma_rng(&s);
+            if ((r & 15) == 0)
+                ids[i] = (r >> 4) & 1 ? -1 : (int32_t)(ne + (r >> 8) % 3);
+            else if ((r & 15) == 1 && i % nu)
+                ids[i] = ids[i - i % nu];
+            else
+                ids[i] = (int32_t)((r >> 8) % ne);
+        }
+        uint32_t *raw = failed ? NULL : magma_buf_ptr(sb);
+        for (uint64_t i = 0; raw && i < bytes / sizeof(uint32_t) + extra; i++) raw[i] = guard;
+        if (!failed) {
+            magma_batch *b = magma_batch_begin(gpu);
+            int rc = !b || magma_k_matmul_id_map(b, n_tok, nu, ne, (magma_arg){ib, 0}, (magma_arg){sb, 0}, err,
+                                                 sizeof err);
+            if (b && magma_batch_end(b, err, sizeof err) != 0) rc = 1;
+            if (rc) {
+                printf("FAIL matmul_id map %u tokens, %u of %u experts: %s\n", n_tok, nu, ne, err);
+                failed = 1;
+            }
+        }
+        uint32_t base = 0, tile = 0;
+        for (uint64_t i = 0; !failed && i < n_ent; i++)
+            if ((uint32_t)ids[i] < ne) cnt[ids[i]]++;
+        for (uint32_t e = 0; !failed && e < ne; e++) {
+            bas[e] = base;
+            for (uint32_t k = 0; !failed && k < cnt[e]; k += 32, tile++) {
+                const uint32_t want[3] = {e, base + k, cnt[e] - k < 32 ? cnt[e] - k : 32};
+                const uint32_t *got = raw + 1 + 3 * (uint64_t)tile;
+                if (memcmp(got, want, sizeof want) != 0) {
+                    printf("FAIL matmul_id map %u tokens, %u of %u experts: tile %u is (%u, %u, %u), want (%u, %u, %u)\n",
+                           n_tok, nu, ne, tile, got[0], got[1], got[2], want[0], want[1], want[2]);
+                    failed = 1;
+                }
+            }
+            base += cnt[e] + 1;
+        }
+        if (!failed && raw[0] != tile) {
+            printf("FAIL matmul_id map %u tokens, %u of %u experts: %u tiles, want %u\n", n_tok, nu, ne, raw[0], tile);
+            failed = 1;
+        }
+        const int32_t *ent = failed ? NULL : (const int32_t *)((const char *)raw + ent_off);
+        for (uint64_t i = 0; ent && i < n_ent; i++) {
+            const int32_t e = ids[i];
+            if ((uint32_t)e >= ne) continue;
+            if (ent[bas[e]] != (int32_t)i) {
+                printf("FAIL matmul_id map %u tokens, %u of %u experts: expert %d's entry %u is %d, want %llu\n", n_tok,
+                       nu, ne, e, bas[e], ent[bas[e]], (unsigned long long)i);
+                failed = 1;
+                break;
+            }
+            bas[e]++;
+        }
+        for (uint64_t i = bytes / sizeof(uint32_t); !failed && i < bytes / sizeof(uint32_t) + extra; i++)
+            if (raw[i] != guard) {
+                printf("FAIL matmul_id map %u tokens, %u of %u experts: word %llu past the scratch written\n", n_tok,
+                       nu, ne, (unsigned long long)(i - bytes / sizeof(uint32_t)));
+                failed = 1;
+            }
+        if (!failed) printf("ok matmul_id map: %u tokens, %u of %u experts, %u tiles\n", n_tok, nu, ne, tile);
+        free(cnt);
+        free(bas);
+        magma_buf_free(ib);
+        magma_buf_free(sb);
+    }
+    magma_gpu_close(gpu);
+    return failed;
+}
+
+// The fused gate and up expert product, reading x's f16 copy and writing
+// f16, against the gate and up gathered products of x and swiglu over the same grouping, then
+// rounded to f16 on the GPU as the down product's stage rounds them: the same bytes in every row of
+// a cached expert, and the rows of the others left as they were, over shapes whose tiles hold 1 to
+// 32 entries.
+// mm_gu_diff counts the values of got that differ from want on a cached expert's row (tbl[id] a
+// slot) or from guard on another's, with the first such index and the cached rows counted.
+static uint64_t mm_gu_diff(const uint32_t *got, const uint32_t *want, const int32_t *ids, const int32_t *tbl,
+                           uint64_t n_ent, uint32_t nr, uint32_t guard, uint64_t *first, uint64_t *n_rows) {
+    uint64_t n_bad = 0;
+    *n_rows = 0;
+    for (uint64_t i = 0; i < n_ent; i++) {
+        const int cached = tbl[ids[i]] >= 0;
+        *n_rows += cached;
+        for (uint32_t j = 0; j < nr; j++) {
+            const uint64_t k = i * nr + j;
+            if (got[k] != (cached ? want[k] : guard) && n_bad++ == 0) *first = k;
+        }
+    }
+    return n_bad;
+}
+
+// Whether mm_gu_diff, finding got equal to want, catches two planted defects, one cached value a
+// bit off, then an uncached expert's row written; got and want are restored.
+static int mm_gu_planted(uint32_t *got, uint32_t *want, const int32_t *ids, const int32_t *tbl, uint64_t n_ent,
+                         uint32_t nr, uint32_t guard) {
+    uint64_t k_c = UINT64_MAX, k_u = UINT64_MAX, f2, r2;
+    for (uint64_t i = 0; i < n_ent; i++) {
+        if (tbl[ids[i]] >= 0 && k_c == UINT64_MAX) k_c = i * nr;
+        if (tbl[ids[i]] < 0 && k_u == UINT64_MAX) k_u = i * nr;
+    }
+    int caught = 1;
+    if (k_c != UINT64_MAX) {
+        want[k_c] ^= 1;
+        caught &= mm_gu_diff(got, want, ids, tbl, n_ent, nr, guard, &f2, &r2) == 1 && f2 == k_c;
+        want[k_c] ^= 1;
+    }
+    if (k_u != UINT64_MAX) {
+        got[k_u] = 0;
+        caught &= mm_gu_diff(got, want, ids, tbl, n_ent, nr, guard, &f2, &r2) == 1 && f2 == k_u;
+        got[k_u] = guard;
+    }
+    return caught;
+}
+
+static _Float16 mm_h16(uint32_t bits) {
+    const uint16_t b = (uint16_t)bits;
+    _Float16 h;
+    memcpy(&h, &b, sizeof h);
+    return h;
+}
+
+static int test_mm_id_swiglu(void) {
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    if (!gpu) {
+        printf("FAIL matmul_id swiglu gpu: %s\n", err);
+        return 1;
+    }
+    // the gate's and the up's types and block bytes (IQ2_XS 74, IQ3_S 110, IQ4_XS 136, test_mm_id_h)
+    const struct {
+        uint32_t type_g, bb_g, type_u, bb_u, n_tok, n_used, n_expert, ncols, nrows, n_slot;
+    } cases[] = {
+        {MAGMA_T_IQ2_XS, 74, MAGMA_T_IQ2_XS, 74, 2048, 8, 256, 2048, 512, 61},
+        {MAGMA_T_IQ2_XS, 74, MAGMA_T_IQ2_XS, 74, 37, 8, 256, 2048, 512, 61},
+        {MAGMA_T_IQ2_XS, 74, MAGMA_T_IQ2_XS, 74, 300, 4, 20, 768, 64, 7},
+        {MAGMA_T_IQ2_XS, 74, MAGMA_T_IQ2_XS, 74, 1, 8, 256, 256, 64, 3},
+        {MAGMA_T_IQ2_XS, 74, MAGMA_T_IQ3_S, 110, 2048, 8, 256, 2048, 512, 61},
+        {MAGMA_T_IQ2_XS, 74, MAGMA_T_IQ3_S, 110, 300, 4, 20, 768, 64, 7},
+        {MAGMA_T_IQ3_S, 110, MAGMA_T_IQ4_XS, 136, 37, 8, 256, 2048, 512, 61},
+        {MAGMA_T_IQ3_S, 110, MAGMA_T_IQ4_XS, 136, 300, 4, 20, 768, 64, 7},
+    };
+    const uint32_t guard = 0xA5A5A5A5u;
+    uint64_t s = 0x5108c2;
+    int failed = 0;
+    for (size_t c = 0; !failed && c < sizeof cases / sizeof cases[0]; c++) {
+        const uint32_t tyg = cases[c].type_g, tyu = cases[c].type_u, n_tok = cases[c].n_tok, nu = cases[c].n_used,
+                       ne = cases[c].n_expert, nc = cases[c].ncols, nr = cases[c].nrows, ns = cases[c].n_slot;
+        const uint64_t ebg = (uint64_t)nr * (nc / 256) * cases[c].bb_g, ebu = (uint64_t)nr * (nc / 256) * cases[c].bb_u,
+                       n_ent = (uint64_t)n_tok * nu, n_out = n_ent * nr;
+        magma_buf *wg = magma_buf_new(gpu, ns * ebg), *wu = magma_buf_new(gpu, ns * ebu),
+                  *xb = magma_buf_new(gpu, (uint64_t)n_tok * nc * sizeof(float)),
+                  *hb = magma_buf_new(gpu, (uint64_t)n_tok * nc * sizeof(uint16_t)),
+                  *ib = magma_buf_new(gpu, n_ent * sizeof(int32_t)), *tb = magma_buf_new(gpu, ne * sizeof(int32_t)),
+                  *sb = magma_buf_new(gpu, magma_k_matmul_id_scratch_bytes(n_tok, nu, ne)),
+                  *eg = magma_buf_new(gpu, n_out * sizeof(float)), *eu = magma_buf_new(gpu, n_out * sizeof(float)),
+                  *yb = magma_buf_new(gpu, n_out * sizeof(uint16_t)), *wh = magma_buf_new(gpu, n_out * sizeof(uint16_t));
+        uint32_t *want = malloc(n_out * sizeof(uint32_t)), *got = malloc(n_out * sizeof(uint32_t));
+        if (!wg || !wu || !xb || !hb || !ib || !tb || !sb || !eg || !eu || !yb || !wh || !want || !got) {
+            printf("FAIL matmul_id swiglu: out of memory\n");
+            failed = 1;
+        }
+        for (int w = 0; !failed && w < 2; w++) {  // a small f16 scale first in each block, then any bytes
+            uint8_t *p = magma_buf_ptr(w ? wu : wg);
+            const uint32_t bb = w ? cases[c].bb_u : cases[c].bb_g;
+            for (uint64_t i = 0; i < ns * (w ? ebu : ebg); i += bb) {
+                const _Float16 d = (_Float16)ldexpf(1.0f + (float)(mma_rng(&s) & 255) / 256.0f, -10);
+                memcpy(p + i, &d, sizeof d);
+                for (uint32_t j = 2; j < bb; j++) p[i + j] = (uint8_t)mma_rng(&s);
+            }
+        }
+        float *x = failed ? NULL : magma_buf_ptr(xb);
+        for (uint64_t i = 0; x && i < (uint64_t)n_tok * nc; i++)
+            x[i] = (float)((int)(mma_rng(&s) % 4001) - 2000) / 1000.0f;
+        int32_t *ids = failed ? NULL : magma_buf_ptr(ib), *tbl = failed ? NULL : magma_buf_ptr(tb);
+        for (uint64_t i = 0; ids && i < n_ent; i++) ids[i] = (int32_t)(mma_rng(&s) % ne);
+        // a fifth of the experts outside the slot table, as a staging round leaves them
+        for (uint32_t e = 0; tbl && e < ne; e++) tbl[e] = e % 5 == 4 ? -1 : (int32_t)(e % ns);
+        for (int o = 0; !failed && o < 2; o++) {
+            uint32_t *p = magma_buf_ptr(o == 0 ? eg : eu);
+            for (uint64_t i = 0; i < n_out; i++) p[i] = guard;
+        }
+        uint16_t *yh = failed ? NULL : magma_buf_ptr(yb);
+        for (uint64_t i = 0; yh && i < n_out; i++) yh[i] = (uint16_t)guard;
+        if (!failed) {
+            const magma_arg a_w[] = {{wg, 0}, {wu, 0}}, a_x = {xb, 0}, a_h = {hb, 0}, a_ids = {ib, 0},
+                            a_tbl = {tb, 0}, a_s = {sb, 0}, a_g = {eg, 0}, a_u = {eu, 0}, a_y = {yb, 0},
+                            a_wh = {wh, 0};
+            magma_batch *b = magma_batch_begin(gpu);
+            int rc = !b || magma_k_matmul_id_map(b, n_tok, nu, ne, a_ids, a_s, err, sizeof err) ||
+                     magma_k_matmul_id(b, tyg, nc, nr, ns, ebg, n_tok, nu, ne, 1, a_w[0], a_x, a_tbl, a_s, a_g, err,
+                                       sizeof err) ||
+                     magma_k_matmul_id(b, tyu, nc, nr, ns, ebu, n_tok, nu, ne, 1, a_w[1], a_x, a_tbl, a_s, a_u, err,
+                                       sizeof err) ||
+                     magma_k_swiglu(b, (uint32_t)n_out, a_g, a_u, a_g, err, sizeof err) ||
+                     magma_k_to_f16(b, (uint32_t)n_out, a_g, a_wh, err, sizeof err) ||
+                     magma_k_to_f16(b, n_tok * nc, a_x, a_h, err, sizeof err) ||
+                     magma_k_matmul_id_swiglu(b, tyg, tyu, nc, nr, ns, ebg, ebu, n_tok, nu, ne, a_w[0], a_w[1], a_h,
+                                              a_tbl, a_s, a_y, err, sizeof err);
+            if (b && magma_batch_end(b, err, sizeof err) != 0) rc = 1;
+            if (rc) {
+                printf("FAIL matmul_id swiglu types %u and %u, %u tokens, %u of %u experts, %u x %u: %s\n", tyg, tyu,
+                       n_tok, nu, ne, nr, nc, err);
+                failed = 1;
+            }
+        }
+        // the f16 values widened, so the guard is the f16 guard's
+        const uint16_t *wh16 = failed ? NULL : magma_buf_ptr(wh);
+        for (uint64_t i = 0; wh16 && i < n_out; i++) want[i] = wh16[i], got[i] = yh[i];
+        const uint32_t guard16 = (uint16_t)guard;
+        uint64_t first = 0, n_rows = 0;
+        const uint64_t n_bad = !failed ? mm_gu_diff(got, want, ids, tbl, n_ent, nr, guard16, &first, &n_rows) : 0;
+        if (!failed && !n_bad && !mm_gu_planted(got, want, ids, tbl, n_ent, nr, guard16)) {
+            printf("FAIL matmul_id swiglu types %u and %u, %u tokens: the comparison misses a planted defect\n", tyg,
+                   tyu, n_tok);
+            failed = 1;
+        }
+        if (!failed && n_bad) {
+            const _Float16 hw = mm_h16(want[first]), hg = mm_h16(got[first]);
+            printf("FAIL matmul_id swiglu types %u and %u, %u tokens, %u of %u experts, %u x %u: %llu of %llu values "
+                   "differ, first at entry %llu row %llu: %04x (%g), want %04x (%g)%s\n",
+                   tyg, tyu, n_tok, nu, ne, nr, nc, (unsigned long long)n_bad, (unsigned long long)n_out,
+                   (unsigned long long)(first / nr), (unsigned long long)(first % nr), got[first], (double)hg,
+                   want[first], (double)hw, tbl[ids[first / nr]] >= 0 ? "" : " (an uncached expert's row, want it unwritten)");
+            failed = 1;
+        }
+        if (!failed)
+            printf("ok matmul_id swiglu: types %u and %u, %u tokens, %u of %u experts, %u x %u, %llu cached rows bit "
+                   "for bit\n",
+                   tyg, tyu, n_tok, nu, ne, nr, nc, (unsigned long long)n_rows);
+        free(want);
+        free(got);
+        magma_buf *all[] = {wg, wu, xb, hb, ib, tb, sb, eg, eu, yb, wh};
+        for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) magma_buf_free(all[i]);
+    }
+    magma_gpu_close(gpu);
+    return failed;
+}
+
+// The gathered product over an f16 input, reading x's f16 copy,
+// against magma_k_matmul_id over x, one input vector a token and slot as the down product has them:
+// the same bytes in every row of a cached expert and the others' rows left as they were, for the
+// down kernel's IQ2_XS, IQ3_S and IQ4_XS formats and kernel_mul_mm_id's f16 variant (IQ2_XS on rows
+// the down kernel does not tile), over shapes whose tiles hold 1 to 32 entries.
+static int test_mm_id_h(void) {
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    if (!gpu) {
+        printf("FAIL matmul_id_h gpu: %s\n", err);
+        return 1;
+    }
+    // block bytes: IQ2_XS d, 32 grid entries, 8 scales; IQ3_S d, 64 + 8 + 32 + 4; IQ4_XS d, 2 + 4 + 128
+    const struct {
+        uint32_t type, block_bytes, n_tok, n_used, n_expert, ncols, nrows, n_slot;
+    } cases[] = {
+        {MAGMA_T_IQ2_XS, 74, 2048, 8, 256, 512, 2048, 61}, {MAGMA_T_IQ2_XS, 74, 37, 8, 256, 512, 2048, 61},
+        {MAGMA_T_IQ2_XS, 74, 300, 4, 20, 256, 384, 7},     {MAGMA_T_IQ2_XS, 74, 1, 8, 256, 512, 128, 3},
+        {MAGMA_T_IQ2_XS, 74, 300, 4, 20, 256, 64, 7},      {MAGMA_T_IQ3_S, 110, 37, 8, 256, 512, 2048, 61},
+        {MAGMA_T_IQ4_XS, 136, 37, 8, 256, 512, 2048, 61},  {MAGMA_T_IQ3_S, 110, 2048, 8, 256, 512, 2048, 61},
+        {MAGMA_T_IQ4_XS, 136, 300, 4, 20, 256, 384, 7},
+    };
+    const uint32_t guard = 0xA5A5A5A5u;
+    uint64_t s = 0x5108c3;
+    int failed = 0;
+    for (size_t c = 0; !failed && c < sizeof cases / sizeof cases[0]; c++) {
+        const uint32_t ty = cases[c].type, bb = cases[c].block_bytes, n_tok = cases[c].n_tok, nu = cases[c].n_used,
+                       ne = cases[c].n_expert, nc = cases[c].ncols, nr = cases[c].nrows, ns = cases[c].n_slot;
+        const uint64_t eb = (uint64_t)nr * (nc / 256) * bb, n_ent = (uint64_t)n_tok * nu, n_out = n_ent * nr,
+                       n_x = n_ent * nc;
+        magma_buf *wb = magma_buf_new(gpu, ns * eb), *xb = magma_buf_new(gpu, n_x * sizeof(float)),
+                  *hb = magma_buf_new(gpu, n_x * sizeof(uint16_t)), *ib = magma_buf_new(gpu, n_ent * sizeof(int32_t)),
+                  *tb = magma_buf_new(gpu, ne * sizeof(int32_t)),
+                  *sb = magma_buf_new(gpu, magma_k_matmul_id_scratch_bytes(n_tok, nu, ne)),
+                  *wantb = magma_buf_new(gpu, n_out * sizeof(float)), *gotb = magma_buf_new(gpu, n_out * sizeof(float));
+        if (!wb || !xb || !hb || !ib || !tb || !sb || !wantb || !gotb) {
+            printf("FAIL matmul_id_h: out of memory\n");
+            failed = 1;
+        }
+        uint8_t *p = failed ? NULL : magma_buf_ptr(wb);
+        for (uint64_t i = 0; p && i < ns * eb; i += bb) {  // a small f16 scale first, then any bytes
+            const _Float16 d = (_Float16)ldexpf(1.0f + (float)(mma_rng(&s) & 255) / 256.0f, -10);
+            memcpy(p + i, &d, sizeof d);
+            for (uint32_t j = 2; j < bb; j++) p[i + j] = (uint8_t)mma_rng(&s);
+        }
+        float *x = failed ? NULL : magma_buf_ptr(xb);
+        for (uint64_t i = 0; x && i < n_x; i++) x[i] = (float)((int)(mma_rng(&s) % 4001) - 2000) / 1000.0f;
+        int32_t *ids = failed ? NULL : magma_buf_ptr(ib), *tbl = failed ? NULL : magma_buf_ptr(tb);
+        for (uint64_t i = 0; ids && i < n_ent; i++) ids[i] = (int32_t)(mma_rng(&s) % ne);
+        // a fifth of the experts outside the slot table, as a staging round leaves them
+        for (uint32_t e = 0; tbl && e < ne; e++) tbl[e] = e % 5 == 4 ? -1 : (int32_t)(e % ns);
+        uint32_t *want = failed ? NULL : magma_buf_ptr(wantb), *got = failed ? NULL : magma_buf_ptr(gotb);
+        for (uint64_t i = 0; want && i < n_out; i++) want[i] = got[i] = guard;
+        if (!failed) {
+            const magma_arg a_w = {wb, 0}, a_x = {xb, 0}, a_h = {hb, 0}, a_ids = {ib, 0}, a_tbl = {tb, 0},
+                            a_s = {sb, 0}, a_want = {wantb, 0}, a_got = {gotb, 0};
+            magma_batch *b = magma_batch_begin(gpu);
+            int rc = !b || magma_k_matmul_id_map(b, n_tok, nu, ne, a_ids, a_s, err, sizeof err) ||
+                     magma_k_matmul_id(b, ty, nc, nr, ns, eb, n_tok, nu, ne, 0, a_w, a_x, a_tbl, a_s, a_want, err,
+                                       sizeof err) ||
+                     magma_k_to_f16(b, (uint32_t)n_x, a_x, a_h, err, sizeof err) ||
+                     magma_k_matmul_id_h(b, ty, nc, nr, ns, eb, n_tok, nu, ne, 0, a_w, a_h, a_tbl, a_s, a_got, err,
+                                         sizeof err);
+            if (b && magma_batch_end(b, err, sizeof err) != 0) rc = 1;
+            if (rc) {
+                printf("FAIL matmul_id_h type %u, %u tokens, %u of %u experts, %u x %u: %s\n", ty, n_tok, nu, ne, nr,
+                       nc, err);
+                failed = 1;
+            }
+        }
+        uint64_t first = 0, n_rows = 0;
+        const uint64_t n_bad = !failed ? mm_gu_diff(got, want, ids, tbl, n_ent, nr, guard, &first, &n_rows) : 0;
+        if (!failed && !n_bad && !mm_gu_planted(got, want, ids, tbl, n_ent, nr, guard)) {
+            printf("FAIL matmul_id_h type %u, %u tokens: the comparison misses a planted defect\n", ty, n_tok);
+            failed = 1;
+        }
+        if (!failed && n_bad) {
+            float fw, fg;
+            memcpy(&fw, want + first, sizeof fw);
+            memcpy(&fg, got + first, sizeof fg);
+            printf("FAIL matmul_id_h type %u, %u tokens, %u of %u experts, %u x %u: %llu of %llu values differ, first "
+                   "at entry %llu row %llu: %08x (%g), want %08x (%g)%s\n",
+                   ty, n_tok, nu, ne, nr, nc, (unsigned long long)n_bad, (unsigned long long)n_out,
+                   (unsigned long long)(first / nr), (unsigned long long)(first % nr), got[first], fg, want[first], fw,
+                   tbl[ids[first / nr]] >= 0 ? "" : " (an uncached expert's row, want it unwritten)");
+            failed = 1;
+        }
+        if (!failed)
+            printf("ok matmul_id_h: type %u, %u tokens, %u of %u experts, %u x %u, %llu cached rows bit for bit\n", ty,
+                   n_tok, nu, ne, nr, nc, (unsigned long long)n_rows);
+        magma_buf *all[] = {wb, xb, hb, ib, tb, sb, wantb, gotb};
+        for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) magma_buf_free(all[i]);
+    }
+    magma_gpu_close(gpu);
+    return failed;
+}
+
+// qwen4exp's sparse kernels over a batch: qsa_score and qsa_mask for n_tok tokens
+// at once give each token the scores, mask row and index list of its own one-token dispatch, bit for
+// bit, the reference's scores within their tolerance and the reference's selection from the GPU's
+// scores, the index list its visible cells in order then -1, also when the batch
+// writes no mask (qsa_list). The batches start below
+// the first sparse position, and copied pools make ties across the threshold. The one-token
+// dispatches and the small batch run qsa_score_1, Qwen4's batch of 250 qsa_score.
+static int test_qsa_batch(void) {
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    if (!gpu) {
+        printf("FAIL qsa batch gpu: %s\n", err);
+        return 1;
+    }
+    const struct {
+        const char *name;
+        uint32_t n, n_head, pool, n_top, pos, n_tok, n_kv;
+    } cases[] = {
+        {"small", 32, 2, 4, 8, 30, 40, 96},
+        {"Qwen4's shape across its first sparse position", 128, 4, 4, 512, 2050, 250, 2304},
+    };
+    int failed = 0;
+    for (size_t c = 0; !failed && c < sizeof cases / sizeof cases[0]; c++) {
+        const uint32_t n = cases[c].n, nh = cases[c].n_head, pool = cases[c].pool, n_top = cases[c].n_top,
+                       pos = cases[c].pos, n_tok = cases[c].n_tok, n_kv = cases[c].n_kv;
+        // The one-token rows start 16-byte aligned, as the launchers require of an offset.
+        const uint32_t n_pool = (pos + n_tok) / pool, nq = n * nh, s1_row = (n_pool + 3) / 4 * 4;
+        const uint32_t n_sel = n_top * pool + pool - 1, i_row = (uint32_t)(magma_k_flash_attn_idx_bytes(1, n_sel) / 4);
+        const float scale = 1.0f / sqrtf((float)n);
+        magma_buf *qb = magma_buf_new(gpu, (uint64_t)n_tok * nq * sizeof(float)),
+                *kb = magma_buf_new(gpu, (uint64_t)n_pool * n * sizeof(_Float16)),
+                *sb = magma_buf_new(gpu, (uint64_t)n_tok * n_pool * sizeof(float)),
+                *s1 = magma_buf_new(gpu, (uint64_t)n_tok * s1_row * sizeof(float)),
+                *mb = magma_buf_new(gpu, (uint64_t)n_tok * n_kv * sizeof(_Float16)),
+                *m1 = magma_buf_new(gpu, (uint64_t)n_tok * n_kv * sizeof(_Float16)),
+                *ib = magma_buf_new(gpu, magma_k_flash_attn_idx_bytes(n_tok, n_sel)),
+                *i1 = magma_buf_new(gpu, magma_k_flash_attn_idx_bytes(n_tok, n_sel)),
+                *i2 = magma_buf_new(gpu, magma_k_flash_attn_idx_bytes(n_tok, n_sel));
+        float *qf = malloc((size_t)nq * sizeof(float)), *kf = malloc((size_t)n_pool * n * sizeof(float)),
+              *ref = malloc(n_pool * sizeof(float)), *sorted = malloc(n_pool * sizeof(float));
+        uint8_t *vis = malloc(n_kv);
+        int32_t *want = malloc((size_t)i_row * sizeof(int32_t));
+        if (!qb || !kb || !sb || !s1 || !mb || !m1 || !ib || !i1 || !i2 || !qf || !kf || !ref || !sorted || !vis ||
+            !want) {
+            printf("FAIL qsa batch %s: out of memory\n", cases[c].name);
+            failed = 1;
+        }
+        float *q = failed ? NULL : magma_buf_ptr(qb);
+        _Float16 *k = failed ? NULL : magma_buf_ptr(kb);
+        for (uint32_t i = 0; !failed && i < n_tok * nq; i++) q[i] = sinf(0.61f * (float)i + 0.3f * (float)(i % 7));
+        for (uint32_t i = 0; !failed && i < n_pool * n; i++) {
+            const uint32_t p = i / n;
+            // Every fifth pool repeats pool 3: equal scores for every token, some across the threshold.
+            const uint32_t src = p > 3 && p % 5 == 0 ? 3 * n + i % n : i;
+            k[i] = (_Float16)cosf(0.37f * (float)src + 0.11f * (float)(src % 13));
+            kf[i] = (float)k[i];
+        }
+        magma_batch *b = failed ? NULL : magma_batch_begin(gpu);
+        int rc = !failed && !b;
+        if (b && !rc)
+            rc = magma_k_qsa_score(b, n, nh, pool, pos, n_tok, scale, (magma_arg){qb, 0}, (magma_arg){kb, 0},
+                                 (magma_arg){sb, 0}, err, sizeof err) ||
+                 magma_k_qsa_mask(b, n_top, pool, pos, n_tok, n_kv, n_sel, (magma_arg){sb, 0}, (magma_arg){mb, 0},
+                                (magma_arg){ib, 0}, err, sizeof err) ||
+                 magma_k_qsa_mask(b, n_top, pool, pos, n_tok, n_kv, n_sel, (magma_arg){sb, 0}, (magma_arg){NULL, 0},
+                                (magma_arg){i2, 0}, err, sizeof err);
+        for (uint32_t t = 0; b && !rc && t < n_tok; t++) {
+            const magma_arg qt = {qb, (uint64_t)t * nq * sizeof(float)}, st = {s1, (uint64_t)t * s1_row * sizeof(float)},
+                          mt = {m1, (uint64_t)t * n_kv * sizeof(_Float16)},
+                          it = {i1, (uint64_t)t * i_row * sizeof(int32_t)};
+            rc = magma_k_qsa_score(b, n, nh, pool, pos + t, 1, scale, qt, (magma_arg){kb, 0}, st, err, sizeof err) ||
+                 magma_k_qsa_mask(b, n_top, pool, pos + t, 1, n_kv, n_sel, st, mt, it, err, sizeof err);
+        }
+        if (b && magma_batch_end(b, err, sizeof err) != 0) rc = 1;
+        if (!failed && rc) {
+            printf("FAIL qsa batch %s: %s\n", cases[c].name, err);
+            failed = 1;
+        }
+        uint32_t sparse = 0, ties = 0;
+        double worst = 0;
+        for (uint32_t t = 0; !failed && t < n_tok; t++) {
+            const uint32_t at = pos + t, np = (at + 1) / pool;
+            const float *srow = (const float *)magma_buf_ptr(sb) + (uint64_t)t * n_pool,
+                        *s1row = (const float *)magma_buf_ptr(s1) + (uint64_t)t * s1_row;
+            const _Float16 *mrow = (const _Float16 *)magma_buf_ptr(mb) + (uint64_t)t * n_kv,
+                           *m1row = (const _Float16 *)magma_buf_ptr(m1) + (uint64_t)t * n_kv;
+            for (uint32_t i = 0; i < nq; i++) qf[i] = (float)(_Float16)q[(uint64_t)t * nq + i];
+            magma_ref_qsa_scores(qf, nh, n, kf, np, ref);
+            for (uint32_t p = 0; !failed && p < np; p++) {
+                double bound = 0;
+                for (uint32_t h = 0; h < nh; h++)
+                    for (uint32_t i = 0; i < n; i++) bound += fabs((double)qf[h * n + i] * kf[(size_t)p * n + i]);
+                const double rel = fabs((double)srow[p] - ref[p]) / (bound * scale);
+                if (rel > worst) worst = rel;
+                if (memcmp(&srow[p], &s1row[p], sizeof(float)) != 0 || rel > 1e-5) {
+                    printf("FAIL qsa batch %s: token %u, pool %u scores %.9g batched, %.9g alone, %.9g here\n",
+                           cases[c].name, t, p, (double)srow[p], (double)s1row[p], (double)ref[p]);
+                    failed = 1;
+                }
+            }
+            magma_ref_qsa_select(srow, n_top, pool, at, sorted, vis);
+            if (np > n_top) {
+                sparse++;
+                ties += sorted[n_top - 1] == sorted[n_top];
+            }
+            for (uint32_t i = 0; !failed && i < n_kv; i++) {
+                const float want = i <= at && vis[i] ? 0.0f : -65504.0f;
+                if (memcmp(&mrow[i], &m1row[i], sizeof(_Float16)) != 0 || (float)mrow[i] != want) {
+                    printf("FAIL qsa batch %s: token %u, cell %u is %g batched, %g alone, %g by the selection\n",
+                           cases[c].name, t, i, (double)mrow[i], (double)m1row[i], (double)want);
+                    failed = 1;
+                }
+            }
+            const int32_t *irow = (const int32_t *)magma_buf_ptr(ib) + (uint64_t)t * i_row,
+                          *i1row = (const int32_t *)magma_buf_ptr(i1) + (uint64_t)t * i_row,
+                          *i2row = (const int32_t *)magma_buf_ptr(i2) + (uint64_t)t * i_row;
+            // The visible cells in order, then -1 to the row's end; the selection shows at most n_sel.
+            uint32_t n_want = 0;
+            for (uint32_t i = 0; i <= at; i++)
+                if (vis[i] && n_want < i_row) want[n_want++] = (int32_t)i;
+            for (uint32_t j = n_want; j < i_row; j++) want[j] = -1;
+            for (uint32_t j = 0; !failed && j < i_row; j++)
+                if (irow[j] != want[j] || i1row[j] != want[j] || i2row[j] != want[j]) {
+                    printf("FAIL qsa batch %s: token %u, index entry %u is %d batched, %d alone, %d without the "
+                           "mask, %d by the selection\n",
+                           cases[c].name, t, j, irow[j], i1row[j], i2row[j], want[j]);
+                    failed = 1;
+                }
+        }
+        if (!failed)
+            printf("ok qsa batch %s: %u tokens from position %u, %u sparse (%u with a tie across the threshold), "
+                   "scores, masks and index lists equal to one-token dispatches bit for bit, the lists without "
+                   "the mask too, scores within %.2g of the reference's, masks and lists its selection\n",
+                   cases[c].name, n_tok, pos, sparse, ties, worst);
+        free(qf);
+        free(kf);
+        free(ref);
+        free(sorted);
+        free(vis);
+        free(want);
+        magma_buf_free(qb);
+        magma_buf_free(kb);
+        magma_buf_free(sb);
+        magma_buf_free(s1);
+        magma_buf_free(mb);
+        magma_buf_free(m1);
+        magma_buf_free(ib);
+        magma_buf_free(i1);
+        magma_buf_free(i2);
+    }
+    magma_gpu_close(gpu);
+    return failed;
+}
+
+// The DeltaNet launchers refuse what their kernels would read or write past: heads other than
+// 128, no heads, a window under 2, an argument 16 bytes short; Ornith's shapes are accepted.
+static int test_guards(void) {
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    if (!gpu) {
+        printf("FAIL gpu: %s\n", err);
+        return 1;
+    }
+    const uint32_t hd = 128, nk = 16, nv = 32, nch = 8192, dc = 4;
+    const size_t state = (size_t)nv * hd * hd * sizeof(float), conv_state = (size_t)(dc - 1) * nch * sizeof(float);
+    magma_buf *buf = magma_buf_new(gpu, state);  // the delta rule state, the largest argument
+    magma_batch *b = buf ? magma_batch_begin(gpu) : NULL;
+    int failed = 1;
+    if (b) {
+        memset(magma_buf_ptr(buf), 0, state);
+        const magma_arg A = {buf, 0}, short_state = {buf, 16}, short_conv = {buf, state - conv_state + 16};
+        int refused = 0;
+        refused += magma_k_gated_delta_net(b, 64, nk, nv, 1, 0, A, A, A, A, A, A, A, A, A, err, sizeof err) != 0;
+        refused += magma_k_gated_delta_net(b, hd, 0, nv, 1, 0, A, A, A, A, A, A, A, A, A, err, sizeof err) != 0;
+        refused += magma_k_gated_delta_net(b, hd, nk, nv, 0, 0, A, A, A, A, A, A, A, A, A, err, sizeof err) != 0;
+        refused +=
+            magma_k_gated_delta_net(b, hd, nk, nv, 1, 0, A, A, A, A, A, A, A, short_state, A, err, sizeof err) != 0;
+        refused += magma_k_conv(b, nch, 1, 1, A, A, A, A, err, sizeof err) != 0;
+        refused += magma_k_conv(b, nch, MAGMA_CONV_MAX_DC + 1, 1, A, A, A, A, err, sizeof err) != 0;
+        refused += magma_k_conv(b, nch, dc, 1, A, A, short_conv, A, err, sizeof err) != 0;
+        refused += magma_k_l2_norm(b, hd, nv * hd + 1, 1, 0, 1e-6f, A, A, err, sizeof err) != 0;
+        // A verification's kept states: none, more than its tokens, two where one state fits.
+        refused += magma_k_gated_delta_net_steps(b, hd, nk, nv, 2, nch, 0, A, A, A, A, A, A, A, A, A, A, err,
+                                               sizeof err) != 0;
+        refused += magma_k_gated_delta_net_steps(b, hd, nk, nv, 2, nch, 3, A, A, A, A, A, A, A, A, A, A, err,
+                                               sizeof err) != 0;
+        refused += magma_k_gated_delta_net_steps(b, hd, nk, nv, 2, nch, 2, A, A, A, A, A, A, A, A, A, A, err,
+                                               sizeof err) != 0;
+        refused += magma_k_conv_steps(b, nch, dc, 2, 3, A, A, A, A, A, err, sizeof err) != 0;
+        // Ornith's attention: 16 query heads of 256 over 2 KV heads, a query row of 512 with its gate.
+        const uint32_t ah = 256, anh = 16, ankv = 2, aqs = 2 * ah, n_rot = 64;
+        const float scale = 0.0625f, base = 1e7f;
+        const magma_arg short_tmp = {buf, state - magma_k_flash_attn_tmp_bytes(1, anh) + 16};
+        const magma_arg short_half = {buf, state - (uint64_t)ankv * ah * 2 + 16};
+        refused += magma_k_flash_attn(b, 128, anh, ankv, aqs, 1, 32, scale, A, A, A, A, A, A, err, sizeof err) != 0;
+        refused += magma_k_flash_attn(b, ah, anh, 3, aqs, 1, 32, scale, A, A, A, A, A, A, err, sizeof err) != 0;
+        refused += magma_k_flash_attn(b, ah, anh, ankv, aqs, 1, 33, scale, A, A, A, A, A, A, err, sizeof err) != 0;
+        refused += magma_k_flash_attn(b, ah, anh, ankv, aqs, 0, 32, scale, A, A, A, A, A, A, err, sizeof err) != 0;
+        refused +=
+            magma_k_flash_attn(b, ah, anh, ankv, aqs, 1, 32, scale, A, A, A, A, short_tmp, A, err, sizeof err) != 0;
+        // A verification's queries: more than MAGMA_FA_MAX_STEP, a cache past the last one's blocks, dense
+        // first queries without index lists or all of them dense.
+        refused += magma_k_flash_attn_steps(b, ah, anh, ankv, aqs, MAGMA_FA_MAX_STEP + 1, 0, 32, 0, 0, scale, A, A, A,
+                                          A, A, A, A, 0, err, sizeof err) != 0;
+        refused += magma_k_flash_attn_steps(b, ah, anh, ankv, aqs, 2, 0, 64, 0, 0, scale, A, A, A, A, A, A, A, 0, err,
+                                          sizeof err) != 0;
+        refused += magma_k_flash_attn_steps(b, ah, anh, ankv, aqs, 2, 30, 32, 0, 1, scale, A, A, A, A, A, A, A, 0, err,
+                                          sizeof err) != 0;
+        refused += magma_k_flash_attn_steps(b, ah, anh, ankv, aqs, 2, 30, 32, 31, 2, scale, A, A, A, A, A, A, A, 0, err,
+                                          sizeof err) != 0;
+        // The gate in the sparse write: a lone query's split read, query rows
+        // with no room for it.
+        refused += magma_k_flash_attn_sparse(b, ah, anh, ankv, aqs, 1, 64, 32, scale, A, A, A, A, A, A, A, 1, err,
+                                           sizeof err) != 0;
+        refused += magma_k_flash_attn_sparse(b, ah, anh, ankv, ah, 2, 64, 32, scale, A, A, A, A, A, A, A, 1, err,
+                                           sizeof err) != 0;
+        refused += magma_k_head_norm_rope(b, ah, ankv, 1, ah, ah, 63, 0, base, 1e-6f, 0, A, A, A, err, sizeof err) != 0;
+        refused += magma_k_head_norm_rope(b, ah, ankv, 1, ah, ah, n_rot, 0, base, 1e-6f, 1, A, A, short_half, err,
+                                        sizeof err) != 0;
+        // The batched forms: two tokens a DeltaNet convolution row apart, two queries.
+        const int accepted =
+            magma_k_gated_delta_net(b, hd, nk, nv, 1, 0, A, A, A, A, A, A, A, A, A, err, sizeof err) == 0 &&
+            magma_k_gated_delta_net(b, hd, nk, nv, 2, nch, A, A, A, A, A, A, A, A, A, err, sizeof err) == 0 &&
+            magma_k_conv(b, nch, dc, 1, A, A, A, A, err, sizeof err) == 0 &&
+            magma_k_conv(b, nch, dc, 2, A, A, A, A, err, sizeof err) == 0 &&
+            magma_k_gated_delta_net_steps(b, hd, nk, nv, 2, nch, 1, A, A, A, A, A, A, A, A, A, A, err, sizeof err) ==
+                0 &&
+            magma_k_conv_steps(b, nch, dc, 2, 2, A, A, A, A, A, err, sizeof err) == 0 &&
+            magma_k_l2_norm(b, hd, 2 * nk, 1, 0, 1e-6f, A, A, err, sizeof err) == 0 &&
+            magma_k_l2_norm(b, hd, 2 * nk, 2, nch, 1e-6f, A, A, err, sizeof err) == 0 &&
+            magma_k_head_norm_rope(b, ah, anh, 1, aqs, aqs, n_rot, 5, base, 1e-6f, 0, A, A, A, err, sizeof err) == 0 &&
+            magma_k_head_norm_rope(b, ah, ankv, 2, ah, ah, n_rot, 5, base, 1e-6f, 1, A, A, A, err, sizeof err) == 0 &&
+            magma_k_to_f16(b, ankv * ah, A, A, err, sizeof err) == 0 &&
+            magma_k_flash_attn(b, ah, anh, ankv, aqs, 1, 64, scale, A, A, A, A, A, A, err, sizeof err) == 0 &&
+            magma_k_flash_attn(b, ah, anh, ankv, aqs, 2, 64, scale, A, A, A, A, A, A, err, sizeof err) == 0 &&
+            magma_k_flash_attn_steps(b, ah, anh, ankv, aqs, 2, 31, 64, 0, 0, scale, A, A, A, A, A, A, A, 0, err,
+                                   sizeof err) == 0 &&
+            magma_k_flash_attn_sparse(b, ah, anh, ankv, aqs, 2, 64, 32, scale, A, A, A, A, A, A, A, 1, err,
+                                    sizeof err) == 0 &&
+            magma_k_sigmoid_mul(b, ah, anh, aqs, A, A, A, err, sizeof err) == 0;
+        const int ran = magma_batch_end(b, err, sizeof err) == 0;  // the accepted ones, on zeros
+        failed = report(refused == 25 && accepted && ran,
+                        "DeltaNet and attention launchers refuse heads of 64 or 128, no heads, no tokens or queries, "
+                        "a window of 1 or past MAGMA_CONV_MAX_DC, uneven head groups, a cache not in whole blocks, odd rotary, short "
+                        "arguments, too many verification queries, a cache past their blocks or misplaced dense ones, "
+                        "no kept states or "
+                        "more than the tokens or the buffer holds, a sparse gate on one query or no room; batches of "
+                        "two accepted");
+    } else {
+        printf("FAIL gpu: buffer allocation\n");
+    }
+    if (buf) magma_buf_free(buf);
+    magma_gpu_close(gpu);
+    return failed;
+}
+
+// The softmax of n logits in double, its log probabilities into lp.
+static void log_probs(const float *logits, int n, double *lp) {
+    double max = logits[0], sum = 0;
+    for (int i = 1; i < n; i++) max = logits[i] > max ? logits[i] : max;
+    for (int i = 0; i < n; i++) sum += exp(logits[i] - max);
+    for (int i = 0; i < n; i++) lp[i] = logits[i] - max - log(sum);
+}
+
+// llama-perplexity's KL scoring: a distribution against its own record scores near zero with the
+// same top token and its own log likelihood; a shifted one with another top token, the planted
+// defect, scores the divergence computed directly in double. Then the base file reader on a small
+// file, and on a copy one byte short, which it must refuse.
+static int test_kld(void) {
+    enum { NV = 1001, N_CTX = 4, N_CHUNK = 2 };
+    static float base[NV], ours[NV];
+    static double lp_base[NV], lp_ours[NV];
+    static uint16_t rec[2 * ((NV + 1) / 2) + 4], got[2 * ((NV + 1) / 2) + 4];
+    uint32_t s = 12345;
+    for (int i = 0; i < NV; i++) {
+        s = s * 1664525u + 1013904223u;
+        base[i] = (float)(s >> 8) / (1 << 24) * 24.0f - 12.0f;  // some below the cut of 16
+        ours[i] = base[i] + (i % 3 == 0 ? 1.5f : 0.0f);
+    }
+    base[7] = 14.0f;
+    ours[7] = 13.0f;
+    ours[11] = 15.0f;
+    magma_kld_encode(NV, base, rec);
+    log_probs(base, NV, lp_base);
+    log_probs(ours, NV, lp_ours);
+    double direct = 0;
+    for (int i = 0; i < NV; i++)
+        if (lp_base[i] > -16) direct += exp(lp_base[i]) * (lp_base[i] - lp_ours[i]);
+    magma_kld k = {0};
+    float dp_self, dp_shift;
+    const double self = magma_kld_add(&k, NV, base, rec, 7, &dp_self);
+    const double nll_self = k.sum_nll_base;
+    const double shifted = magma_kld_add(&k, NV, ours, rec, 7, &dp_shift);
+    // Rounding the record to the nearest step keeps the self divergence near 0; truncating would
+    // shift it by about half a step, 1.2e-4 in log probability.
+    const int scored = fabs(self) < 2e-5 && fabsf(dp_self) < 1e-3f && fabs(nll_self + lp_base[7]) < 1e-3 &&
+                       fabs(shifted - direct) < 1e-3 && shifted > 1e-3 && k.n_same_top == 1 && k.count == 2 &&
+                       fabs(k.sum_nll - k.sum_nll_base - (lp_base[7] - lp_ours[7])) < 1e-3;
+    printf("   kld: self %.2e, shifted %.6f against %.6f computed directly\n", self, shifted, direct);
+    int failed = report(scored, "kld: a record scores itself near 0, a shifted distribution its direct divergence");
+
+    const char *dir = getenv("TMPDIR");
+    char path[1024];
+    snprintf(path, sizeof path, "%s/magma-kld-XXXXXX", dir && *dir ? dir : "/tmp");
+    const int fd = mkstemp(path);
+    FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
+    int32_t tokens[N_CTX * N_CHUNK];
+    for (int i = 0; i < N_CTX * N_CHUNK; i++) tokens[i] = i * 97 % NV;
+    const int32_t head[3] = {N_CTX, NV, N_CHUNK};
+    int wrote = f && fwrite("_logits_", 1, 8, f) == 8 && fwrite(head, sizeof head, 1, f) == 1 &&
+                fwrite(tokens, sizeof tokens, 1, f) == 1;
+    for (int c = 0; c < N_CHUNK && wrote; c++) wrote = fwrite(rec, sizeof rec, 1, f) == 1;
+    wrote = f && fclose(f) == 0 && wrote;
+    magma_kld_base b;
+    char err[256];
+    int read_ok = wrote && magma_kld_base_open(&b, path, err, sizeof err) == 0;
+    if (read_ok) {
+        read_ok = b.n_ctx == N_CTX && b.n_vocab == NV && b.n_chunk == N_CHUNK &&
+                  memcmp(b.tokens, tokens, sizeof tokens) == 0;
+        for (int c = 0; c < N_CHUNK && read_ok; c++)
+            read_ok = magma_kld_base_read(&b, got, err, sizeof err) == 0 && memcmp(got, rec, sizeof rec) == 0;
+        read_ok = read_ok && magma_kld_base_read(&b, got, err, sizeof err) != 0;  // no record past the last
+        magma_kld_base_close(&b);
+    }
+    const int refused = wrote && truncate(path, 8 + sizeof head + sizeof tokens + N_CHUNK * sizeof rec - 1) == 0 &&
+                        magma_kld_base_open(&b, path, err, sizeof err) != 0;
+    if (fd >= 0) unlink(path);
+    failed |= report(read_ok && refused, "kld: the base file reads back; a file one byte short is refused");
+    return failed;
+}
+
+// The hardware profile's format: a hand-made profile parses to its values and
+// chooses the fewest threads within MAGMA_PROFILE_NEAR of the best, from read and fill lines apart;
+// each planted fault is refused (an unknown key, a key twice, one missing, a wrong value, a read,
+// fill or wait measured twice, too many threads, no reads, no waits); a profile above the live
+// values is refused in each of its three limits and one below is taken; a written profile reads
+// back the same.
+static int test_profile(void) {
+    static const char good[] = "# comment\n"
+                               "ram_bytes 17179869184\n"
+                               "gpu_max_buffer_bytes 9534832640   # trailing comment\n"
+                               "gpu_working_set_bytes 11453251584\n"
+                               "cache Ornith.gguf 7700000000 6000000000 250000000\n"
+                               "cache other.gguf 3000000000 3000000000 0\n"
+                               "wait 0 0.35\n"
+                               "wait 2.5 0.72\n"
+                               "pause_us 28.5\n"
+                               "read 8388608 1 5.0\n"
+                               "read 8388608 2 6.5\n"
+                               "read 8388608 4 6.8\n"
+                               "read 1048576 4 6.35\n"
+                               "read 1048576 8 6.67\n"
+                               "fill 8388608 2 2.9\n"
+                               "fill 8388608 4 3.4\n"
+                               "fill 8388608 8 3.5\n";
+    char err[512];
+    magma_profile p, q;
+    uint32_t threads = 0, threads_1m = 0, threads_fill = 0;
+    double gbps = 0, gbps_1m = 0, gbps_fill = 0;
+    // Reads: 6.5 is within 5% of 6.8 at 8 MiB, so 2 threads; 6.35 is 4.8% under 6.67 at 1 MiB, so 4.
+    // Fills: 2.9 is 17% under 3.5, 3.4 within 5%, so 4; none at 1 MiB, where only reads were measured.
+    const int parsed =
+        magma_profile_parse(&p, good, err, sizeof err) == 0 && p.ram_bytes == 17179869184ull &&
+        p.gpu_max_buffer_bytes == 9534832640ull && p.gpu_working_set_bytes == 11453251584ull && p.n_wait == 2 &&
+        p.wait[0].idle_ms == 0 && p.wait[0].ms == 0.35 && p.wait[1].idle_ms == 2.5 && p.wait[1].ms == 0.72 &&
+        p.pause_us == 28.5 && p.n_read == 8 && p.n_cache == 2 &&
+        magma_profile_find_cache(&p, "/models/a/Ornith.gguf") == &p.cache[0] && p.cache[0].recommended == 7700000000ull &&
+        p.cache[0].minimum == 6000000000ull && p.cache[0].gpu_overhead == 250000000ull &&
+        p.cache[1].gpu_overhead == 0 && magma_profile_find_cache(&p, "Ornith") == NULL &&
+        magma_profile_threads(&p, 8388608, 0, &threads, &gbps, err, sizeof err) == 0 && threads == 2 && gbps == 6.5 &&
+        magma_profile_threads(&p, 1048576, 0, &threads_1m, &gbps_1m, err, sizeof err) == 0 && threads_1m == 4 &&
+        magma_profile_threads(&p, 8388608, 1, &threads_fill, &gbps_fill, err, sizeof err) == 0 && threads_fill == 4 &&
+        gbps_fill == 3.4 && magma_profile_threads(&p, 1048576, 1, &threads, &gbps, err, sizeof err) != 0 &&
+        magma_profile_threads(&p, 4096, 0, &threads, &gbps, err, sizeof err) != 0;
+    int failed = report(parsed, "profile: a hand-made profile parses, its models' caches with their "
+                                "GPU overhead (0 too) found by file name; reads on 2 threads at 8 MiB and 4 at 1 MiB, "
+                                "fills on 4 at 8 MiB, none at 4 KiB nor fills at 1 MiB");
+
+#define HEAD "ram_bytes 1\ngpu_max_buffer_bytes 1\ngpu_working_set_bytes 1\npause_us 1\nwait 0 1\n"
+    static const char *const planted[] = {
+        HEAD "read 1 1 1\nswap 1\n",
+        // An older profile's reserve is refused: auto reads the memory in use at each start (budget.h).
+        HEAD "read 1 1 1\nreserve_bytes 1\n",
+        "ram_bytes 1\n" HEAD "read 1 1 1\n",
+        "ram_bytes 1\ngpu_max_buffer_bytes 1\npause_us 1\nwait 0 1\nread 1 1 1\n",
+        "ram_bytes 1\ngpu_max_buffer_bytes 1\ngpu_working_set_bytes 1\nwait 0 1\nread 1 1 1\n",
+        HEAD "read 1 1 1\ncache m.gguf 2 1 0\ncache m.gguf 2 1 0\n",
+        HEAD "read 1 1 1\ncache m.gguf 1 2 0\n",
+        HEAD "read 1 1 1\ncache m.gguf 0 0 0\n",
+        HEAD "read 1 1 1\ncache m.gguf 2 1\n",
+        HEAD "read 1 1 1\ncache m.gguf 2 1 -1\n",
+        HEAD "read 1 1 1\ncache m.gguf 2 1 0x10\n",
+        HEAD "read 1 1 1\nwait 1 -1\n",
+        HEAD "read 1 1 1\nwait -1 1\n",
+        HEAD "read 1 1 1\nwait 0 2\n",
+        HEAD "read 1 1 1\nread 1 1 2\n",
+        HEAD "read 1 1 1\nfill 1 1 1\nfill 1 1 2\n",
+        HEAD "read 1 17 1\n",
+        HEAD,
+        "ram_bytes 1\ngpu_max_buffer_bytes 1\ngpu_working_set_bytes 1\npause_us 1\nread 1 1 1\n",
+        "ram_bytes 0x10\ngpu_max_buffer_bytes 1\ngpu_working_set_bytes 1\npause_us 1\nwait 0 1\nread 1 1 1\n",
+    };
+    const int n_planted = (int)(sizeof planted / sizeof *planted);
+    int refused = 0;
+    for (int i = 0; i < n_planted; i++) refused += magma_profile_parse(&q, planted[i], err, sizeof err) != 0;
+    // The planted texts differ from a valid one only in their fault: the same text without it parses,
+    // a read and a fill of the same size and threads included.
+    const int control = magma_profile_parse(&q, HEAD "read 1 1 1\nread 1 16 2\nfill 1 1 1\nwait 1 2\n"
+                                              "cache m.gguf 2 1 0\ncache n.gguf 1 1 1\n", err, sizeof err) == 0;
+#undef HEAD
+    // A name the parser cannot give (a blank, a '#') is refused when set; setting a model again
+    // replaces its line.
+    const int named = magma_profile_set_cache(&q, "/a/b c.gguf", 2, 1, 0, err, sizeof err) != 0 &&
+                      magma_profile_set_cache(&q, "/a/#c.gguf", 2, 1, 0, err, sizeof err) != 0 &&
+                      magma_profile_set_cache(&q, "/a/", 2, 1, 0, err, sizeof err) != 0 &&
+                      magma_profile_set_cache(&q, "/b/m.gguf", 5, 4, 3, err, sizeof err) == 0 && q.n_cache == 2 &&
+                      q.cache[0].recommended == 5 && q.cache[0].minimum == 4 && q.cache[0].gpu_overhead == 3;
+    failed |= report(refused == n_planted && control && named,
+                     "profile: unknown key (the old reserve too), key twice, key missing (working set, pause), "
+                     "negative wait, negative "
+                     "idle, wait twice, read twice, fill twice, 17 threads, no reads, no waits, a hex value, a "
+                     "model's cache twice, its minimum above the recommended, zero, a field missing, a negative or "
+                     "hex GPU overhead refused; the same text without a fault taken; a cache line's name with a "
+                     "blank, a '#' or empty refused, a model set again replaced");
+
+    const uint64_t ram = p.ram_bytes, buf = p.gpu_max_buffer_bytes, ws = p.gpu_working_set_bytes;
+    const int checked = magma_profile_check(&p, ram, buf, ws, err, sizeof err) == 0 &&
+                        magma_profile_check(&p, ram + 1, buf + 1, ws + 1, err, sizeof err) == 0 &&
+                        magma_profile_check(&p, ram - 1, buf, ws, err, sizeof err) != 0 &&
+                        magma_profile_check(&p, ram, buf - 1, ws, err, sizeof err) != 0 &&
+                        !strstr(err, "wired_limit_mb") &&
+                        magma_profile_check(&p, ram, buf, ws - 1, err, sizeof err) != 0 && strstr(err, "wired_limit_mb=");
+    failed |= report(checked, "profile: equal to or below this Mac taken, above it in memory, buffer or working set "
+                              "refused, the working set alone naming iogpu.wired_limit_mb");
+
+    const char *dir = getenv("TMPDIR");
+    char path[1024];
+    snprintf(path, sizeof path, "%s/magma-profile-XXXXXX", dir && *dir ? dir : "/tmp");
+    const int fd = mkstemp(path);
+    int same = 0;
+    if (fd >= 0) {
+        close(fd);
+        same = magma_profile_write(&p, path, err, sizeof err) == 0 && magma_profile_load(&q, path, err, sizeof err) == 0 &&
+               q.ram_bytes == p.ram_bytes && q.gpu_max_buffer_bytes == p.gpu_max_buffer_bytes &&
+               q.gpu_working_set_bytes == p.gpu_working_set_bytes && fabs(q.pause_us - p.pause_us) < 1e-2 &&
+               q.n_read == p.n_read && q.n_wait == p.n_wait &&
+               q.n_cache == p.n_cache && memcmp(q.cache, p.cache, p.n_cache * sizeof *p.cache) == 0;
+        for (uint32_t i = 0; same && i < p.n_wait; i++)
+            same = fabs(q.wait[i].idle_ms - p.wait[i].idle_ms) < 1e-2 && fabs(q.wait[i].ms - p.wait[i].ms) < 1e-4;
+        for (uint32_t i = 0; same && i < p.n_read; i++)
+            same = q.read[i].block == p.read[i].block && q.read[i].threads == p.read[i].threads &&
+                   q.read[i].fresh == p.read[i].fresh && fabs(q.read[i].gbps - p.read[i].gbps) < 1e-3;
+        unlink(path);
+    }
+    failed |= report(same, "profile: a written profile reads back the same");
+
+    // A profile replaced whole or not at all. In a read-only directory the check and the
+    // write both fail and the old profile reads back unchanged; made writable again, the write replaces
+    // it, keeps its mode and leaves no file beside it; a link in its place is refused and left a link.
+    char dpath[1024], fpath[1100], lpath[1100];
+    snprintf(dpath, sizeof dpath, "%s/magma-profiles-XXXXXX", dir && *dir ? dir : "/tmp");
+    int whole = 0;
+    if (mkdtemp(dpath)) {
+        snprintf(fpath, sizeof fpath, "%s/profile.txt", dpath);
+        snprintf(lpath, sizeof lpath, "%s/link.txt", dpath);
+        magma_profile r = p;
+        r.ram_bytes = p.ram_bytes / 2;
+        struct stat st;
+        whole = magma_profile_write(&p, fpath, err, sizeof err) == 0 && chmod(fpath, 0640) == 0 &&
+                chmod(dpath, 0555) == 0 && magma_profile_writable(fpath, err, sizeof err) != 0 &&
+                magma_profile_write(&r, fpath, err, sizeof err) != 0 &&
+                magma_profile_load(&q, fpath, err, sizeof err) == 0 && q.ram_bytes == p.ram_bytes;
+        whole = chmod(dpath, 0700) == 0 && whole && magma_profile_writable(fpath, err, sizeof err) == 0 &&
+                magma_profile_write(&r, fpath, err, sizeof err) == 0 &&
+                magma_profile_load(&q, fpath, err, sizeof err) == 0 && q.ram_bytes == r.ram_bytes &&
+                stat(fpath, &st) == 0 && (st.st_mode & 0777) == 0640;
+        DIR *d = opendir(dpath);
+        int n_files = 0;
+        for (struct dirent *de; d && (de = readdir(d));) n_files += de->d_name[0] != '.';
+        if (d) closedir(d);
+        whole = whole && n_files == 1 && symlink(fpath, lpath) == 0 &&
+                magma_profile_writable(lpath, err, sizeof err) != 0 && strstr(err, "not a regular file") &&
+                magma_profile_write(&p, lpath, err, sizeof err) != 0 && lstat(lpath, &st) == 0 && S_ISLNK(st.st_mode);
+        unlink(lpath);
+        unlink(fpath);
+        rmdir(dpath);
+    }
+    failed |= report(whole, "profile: a write into a read-only directory refused, its check too, the old profile "
+                            "read back unchanged; once writable replaced, its mode kept, no file left beside it; a "
+                            "link in its place refused and left a link");
+    return failed;
+}
+
+// The memory budget on a hand-made 16 GiB profile, 1.5 GB of fixed part
+// and 9.538 GB of experts: "at most 8 GiB" and "keep 8 GiB free" give the same budget; auto takes
+// the share macOS counts as free of the profile's memory less MAGMA_AUTO_FREE and MAGMA_AUTO_RUN_EXTRA
+// whatever the recommended cache, gives a cache under the model's minimum on an 8 GiB profile at
+// 70% free (flagged), every expert at 95% free and stops at a lower working set at 100% free with
+// larger experts; a budget at or below the fixed part is refused with the figure needed, auto's
+// too; a cache under the model's minimum is flagged; the working set caps the budget; auto with a
+// share above 100 or with a free memory leaving nothing, keeping all of it free and an unknown mode
+// are refused. Without the model's cache line (a Mac's first run) the default GPU
+// overhead is counted, auto runs, and on 24 and 32 GiB profiles at 70% free it caches every expert of
+// Ornith and of Qwen4 at 32K (their fixed parts measured here, 1.85 and 3.16 GB, with the default
+// added on top; experts 9.54 and 10.05 GB; working sets of two thirds of the memory, estimate). The pick takes the first caches at 90% and 75% of the speed
+// on a hand curve and refuses one that never reaches 90% or caches not ascending.
+static int test_budget(void) {
+    const uint64_t gib = 1073741824ull, fixed = 1500000000ull, experts = 9538000000ull;
+    const unsigned free_pct = 70;
+    magma_profile p, small, lean;
+    memset(&p, 0, sizeof p);
+    p.ram_bytes = 16 * gib;
+    p.gpu_working_set_bytes = 13960000000ull;
+    small = p;
+    small.ram_bytes = 8 * gib;
+    small.gpu_working_set_bytes = 5700000000ull;
+    lean = p;
+    lean.gpu_working_set_bytes = 10000000000ull;
+    const magma_profile_cache c = {"m.gguf", 7700000000ull, 6000000000ull, 0};
+    const magma_budget_opt at_most = {MAGMA_BUDGET_AT_MOST, 8 * gib}, keep = {MAGMA_BUDGET_KEEP_FREE, 8 * gib},
+                         autom = {MAGMA_BUDGET_AUTO, 0}, every = {MAGMA_BUDGET_CACHE, UINT64_MAX},
+                         tiny = {MAGMA_BUDGET_AT_MOST, 1000000000ull}, at_fixed = {MAGMA_BUDGET_AT_MOST, fixed},
+                         under_min = {MAGMA_BUDGET_AT_MOST, fixed + 5000000000ull},
+                         huge = {MAGMA_BUDGET_AT_MOST, 20 * gib}, keep_all = {MAGMA_BUDGET_KEEP_FREE, 16 * gib},
+                         unknown = {(magma_budget_mode)99, 1};
+    char err[512], tiny_err[512] = "", auto_err[512] = "", nothing_err[512] = "";
+    magma_budget a, k, au, sm, wh, wc, ev, um, um_free, hu, x;
+    // A Mac's first run: no cache line.
+    magma_profile p24 = p, p32 = p;
+    p24.ram_bytes = 24 * gib;
+    p24.gpu_working_set_bytes = 16 * gib;
+    p32.ram_bytes = 32 * gib;
+    p32.gpu_working_set_bytes = 32 * gib / 3 * 2;
+    const uint64_t dflt = magma_budget_overhead(NULL), orn_fixed = 1850000000ull + dflt, orn_experts = 9540000000ull,
+                   q4_fixed = 3160000000ull + dflt, q4_experts = 10050000000ull;
+    int first_run = dflt == MAGMA_DEFAULT_GPU_OVERHEAD + MAGMA_OVERHEAD_SPREAD &&
+                    magma_budget_overhead(&c) == MAGMA_OVERHEAD_SPREAD &&
+                    magma_budget_plan(&autom, &p, NULL, free_pct, fixed + dflt, experts, 0, 0, &x, err, sizeof err) == 0 &&
+                    !x.below_minimum && !x.all;
+    const magma_profile *bigger[] = {&p24, &p32};
+    for (int i = 0; i < 2; i++) {
+        magma_budget o, q;
+        first_run = first_run &&
+                    magma_budget_plan(&autom, bigger[i], NULL, free_pct, orn_fixed, orn_experts, 0, 0, &o, err, sizeof err) == 0 &&
+                    o.all && !o.capped && o.budget == orn_fixed + orn_experts &&
+                    magma_budget_plan(&autom, bigger[i], NULL, free_pct, q4_fixed, q4_experts, 0, 0, &q, err, sizeof err) == 0 &&
+                    q.all && !q.capped && q.budget == q4_fixed + q4_experts;
+    }
+    const int planned = first_run &&
+        magma_budget_plan(&at_most, &p, &c, free_pct, fixed, experts, 0, 0, &a, err, sizeof err) == 0 &&
+        magma_budget_plan(&keep, &p, &c, 0, fixed, experts, 0, 0, &k, err, sizeof err) == 0 && a.budget == 8 * gib &&
+        k.budget == a.budget && k.cache == a.cache && a.cache == 8 * gib - fixed && !a.below_minimum &&
+        // 70% of 16 GiB, 12.03 GB, less 2.5 and 1.2: 8.33 GB, a cache of 6.83 GB, under the 7.7 recommended.
+        magma_budget_plan(&autom, &p, &c, free_pct, fixed, experts, 0, 0, &au, err, sizeof err) == 0 &&
+        au.budget == p.ram_bytes / 100 * free_pct - MAGMA_AUTO_FREE - MAGMA_AUTO_RUN_EXTRA &&
+        au.cache == au.budget - fixed && !au.all && !au.capped && !au.below_minimum &&
+        // 70% of 8 GiB, 6.01 GB, less 3.7: 2.31 GB, a cache of 0.81 GB, under the minimum.
+        magma_budget_plan(&autom, &small, &c, free_pct, fixed, experts, 0, 0, &sm, err, sizeof err) == 0 &&
+        sm.budget == small.ram_bytes / 100 * free_pct - MAGMA_AUTO_FREE - MAGMA_AUTO_RUN_EXTRA &&
+        sm.cache == sm.budget - fixed && sm.below_minimum &&
+        // 95% free leaves 12.62 GB, more than the 11.04 GB of every expert with the fixed part.
+        magma_budget_plan(&autom, &p, &c, 95, fixed, experts, 0, 0, &wh, err, sizeof err) == 0 && wh.all &&
+        wh.cache == experts && wh.budget == fixed + experts && !wh.capped &&
+        // 100% free leaves 13.48 GB: experts of 20 GB stop at a 10 GB working set.
+        magma_budget_plan(&autom, &lean, &c, 100, fixed, 20000000000ull, 0, 0, &wc, err, sizeof err) == 0 &&
+        wc.capped && wc.budget == lean.gpu_working_set_bytes && !wc.all &&
+        magma_budget_plan(&every, &p, &c, free_pct, fixed, experts, 0, 0, &ev, err, sizeof err) == 0 && ev.all &&
+        !ev.below_minimum &&
+        magma_budget_plan(&under_min, &p, &c, free_pct, fixed, experts, 0, 0, &um, err, sizeof err) == 0 && um.below_minimum &&
+        magma_budget_plan(&under_min, &p, NULL, free_pct, fixed, experts, 0, 0, &um_free, err, sizeof err) == 0 &&
+        !um_free.below_minimum &&
+        magma_budget_plan(&huge, &p, &c, free_pct, fixed, experts, 0, 0, &hu, err, sizeof err) == 0 && hu.capped &&
+        hu.budget == p.gpu_working_set_bytes && hu.all;
+    const int refused =
+        magma_budget_plan(&tiny, &p, &c, free_pct, fixed, experts, 0, 0, &x, tiny_err, sizeof tiny_err) != 0 &&
+        strstr(tiny_err, "give more than 1.50 GB (1.40 GiB)") != NULL &&
+        magma_budget_plan(&at_fixed, &p, &c, free_pct, fixed, experts, 0, 0, &x, err, sizeof err) != 0 &&
+        magma_budget_plan(&autom, &p, &c, 101, fixed, experts, 0, 0, &x, err, sizeof err) != 0 &&
+        // 21% of 16 GiB, 3.61 GB, is under the 3.7 GB auto keeps aside; 0% too.
+        magma_budget_plan(&autom, &p, &c, 21, fixed, experts, 0, 0, &x, nothing_err, sizeof nothing_err) != 0 &&
+        strstr(nothing_err, "leave nothing") != NULL &&
+        magma_budget_plan(&autom, &p, &c, 0, fixed, experts, 0, 0, &x, err, sizeof err) != 0 &&
+        // 22%, 3.78 GB, leaves 0.08 GB, under the fixed part.
+        magma_budget_plan(&autom, &p, &c, 22, fixed, experts, 0, 0, &x, auto_err, sizeof auto_err) != 0 &&
+        strstr(auto_err, "give more than 1.50 GB") != NULL &&
+        magma_budget_plan(&keep_all, &p, &c, free_pct, fixed, experts, 0, 0, &x, err, sizeof err) != 0 &&
+        magma_budget_plan(&unknown, &p, &c, free_pct, fixed, experts, 0, 0, &x, err, sizeof err) != 0;
+    int failed = report(planned && refused,
+                        "budget: at most 8 GiB equals keep 8 GiB free; auto takes macOS's free share less 2.5 and "
+                        "1.2 GB, under the minimum on 8 GiB (flagged), every expert at 95% free, capped at the "
+                        "working set; at or below the fixed part refused with its figure, auto's too; without a "
+                        "cache line the default GPU overhead counted and auto runs, caching every expert of Ornith and "
+                        "of Qwen4 at 32K on 24 and 32 GiB; auto past 100% or without room, keeping all free and an "
+                        "unknown mode refused");
+    // The store's floor: a cache 1 byte under 1.64 GB refused with the least to give
+    // rounded up, a cache at it kept; every expert passes whatever the floor.
+    const uint64_t q4_floor = 1640000001ull;
+    const magma_budget_opt under_floor = {MAGMA_BUDGET_AT_MOST, fixed + q4_floor - 1},
+                         at_floor = {MAGMA_BUDGET_CACHE, q4_floor};
+    char floor_err[512] = "";
+    magma_budget fl;
+    const int floored =
+        magma_budget_plan(&under_floor, &p, &c, free_pct, fixed, experts, q4_floor, 0, &x, floor_err, sizeof floor_err) != 0 &&
+        strstr(floor_err, "under the 1.65 GB") != NULL && strstr(floor_err, "give at least 3.15 GB") != NULL &&
+        strstr(floor_err, "a cache of at least 1.65 GB") != NULL &&
+        magma_budget_plan(&at_floor, &p, &c, free_pct, fixed, experts, q4_floor, 0, &fl, err, sizeof err) == 0 &&
+        fl.cache == q4_floor && !fl.all &&
+        magma_budget_plan(&every, &p, &c, free_pct, fixed, experts, experts, 0, &fl, err, sizeof err) == 0 && fl.all;
+    failed |= report(floored, "budget: a cache under the store's floor refused, giving the least budget and cache "
+                              "rounded up; at the floor kept, every expert past it");
+    // The prompt's scratch a streaming cache lends: every expert takes it
+    // beside them, held by the forward; a budget between the two streams with the largest cache that
+    // does; auto stops at both; a floor at the total asks for both.
+    const uint64_t lend = 370000000ull;
+    const magma_budget_opt between = {MAGMA_BUDGET_AT_MOST, fixed + experts},
+                           with_lend = {MAGMA_BUDGET_AT_MOST, fixed + experts + lend};
+    char lend_err[512] = "";
+    magma_budget lb, lw, le, la;
+    const int lent =
+        magma_budget_plan(&between, &p, &c, free_pct, fixed, experts, 0, lend, &lb, err, sizeof err) == 0 && !lb.all &&
+        lb.cache == experts - 1 && lb.held == 0 &&
+        magma_budget_plan(&with_lend, &p, &c, free_pct, fixed, experts, 0, lend, &lw, err, sizeof err) == 0 && lw.all &&
+        lw.cache == experts && lw.held == lend &&
+        magma_budget_plan(&every, &p, &c, free_pct, fixed, experts, 0, lend, &le, err, sizeof err) == 0 && le.all &&
+        le.budget == fixed + experts + lend && le.held == lend &&
+        magma_budget_plan(&autom, &p, &c, 95, fixed, experts, 0, lend, &la, err, sizeof err) == 0 && la.all &&
+        la.budget == fixed + experts + lend &&
+        magma_budget_plan(&between, &p, &c, free_pct, fixed, experts, experts, lend, &x, lend_err, sizeof lend_err) != 0 &&
+        strstr(lend_err, "give at least 11.41 GB") != NULL && strstr(lend_err, "a cache of at least 9.91 GB") != NULL;
+    failed |= report(lent, "budget: the prompt's scratch held beside every expert, a budget short of it streaming at "
+                           "the experts less a byte, auto stopping at both, a floor at the total asking for both");
+    // The cache that follows the free memory, 8 GB of it from 2 to 9 GB: it stays
+    // from 2.15 to 3.0 GB free, both ends included, and moves by the distance from 2.75 GB past
+    // them, up by 0.5 GB at the most, held at the floor and the ceiling; a step under 0.1 GB and a
+    // cache already past a limit stay.
+    const uint64_t fc = 8000000000ull, lo = 2000000000ull, hi = 9000000000ull;
+    const int followed =
+        magma_budget_follow(fc, 2150000000ull, lo, hi) == fc && magma_budget_follow(fc, 3000000000ull, lo, hi) == fc &&
+        magma_budget_follow(fc, 2600000000ull, lo, hi) == fc &&
+        magma_budget_follow(fc, 2149999999ull, lo, hi) == 7399999999ull &&
+        magma_budget_follow(fc, 3000000001ull, lo, hi) == 8250000001ull &&
+        magma_budget_follow(fc, 0, lo, hi) == 5250000000ull &&
+        magma_budget_follow(fc, 3249999999ull, lo, hi) == 8499999999ull &&
+        magma_budget_follow(fc, 5000000000ull, lo, hi) == 8500000000ull &&
+        magma_budget_follow(8800000000ull, 5000000000ull, lo, hi) == hi &&
+        magma_budget_follow(2300000000ull, 1000000000ull, lo, hi) == lo &&
+        magma_budget_follow(2050000000ull, 1000000000ull, lo, hi) == 2050000000ull &&
+        magma_budget_follow(8950000000ull, 5000000000ull, lo, hi) == 8950000000ull &&
+        magma_budget_follow(1500000000ull, 1000000000ull, lo, hi) == 1500000000ull &&
+        magma_budget_follow(9500000000ull, 5000000000ull, lo, hi) == 9500000000ull;
+    failed |= report(followed, "budget: a cache following the free memory stays between 2.15 and 3.0 GB free, moves "
+                               "toward 2.75 GB past them, up by 0.5 GB at the most, within its floor and ceiling, by "
+                               "0.1 GB at the least");
+
+    // A token of 30 ms and a wait of 0.5 ms: shares 0.60, 0.79, 0.91 and 0.95, so the minimum is the
+    // second cache and the recommended the third.
+    const uint64_t caches[] = {1000000000ull, 2000000000ull, 3000000000ull, 4000000000ull},
+                   unsorted[] = {1000000000ull, 3000000000ull, 2000000000ull, 4000000000ull};
+    const double waits[] = {40, 16, 6, 3}, slow[] = {40, 30, 20, 10};
+    uint64_t rec = 0, min = 0, r2, m2;
+    const int picked = magma_budget_pick(caches, waits, 4, 30, 0.5, &rec, &min, err, sizeof err) == 0 &&
+                       rec == caches[2] && min == caches[1] &&
+                       magma_budget_pick(caches, slow, 4, 30, 0.5, &r2, &m2, err, sizeof err) != 0 &&
+                       magma_budget_pick(unsorted, waits, 4, 30, 0.5, &r2, &m2, err, sizeof err) != 0 &&
+                       magma_budget_pick(caches, waits, 0, 30, 0.5, &r2, &m2, err, sizeof err) != 0;
+    failed |= report(picked, "budget: the pick takes the first caches at 90% and 75% of the speed; a curve under 90%, "
+                             "caches not ascending and no caches refused");
+    return failed;
+}
+
+// The RNG against libc++ (values printed by std::mt19937 and uniform_real_distribution<double>
+// built with Apple clang, the toolchain of the reference build), the sampler's
+// filters by their frequencies, and the reasoning budget's forcing.
+// magma_draft_ngram on hand-made histories.
+static int test_draft(void) {
+    int failed = 0;
+    uint32_t out[4] = {0};
+    static const uint32_t h1[] = {1, 2, 3, 4, 9, 1, 2, 3, 4};
+    uint32_t n = magma_draft_ngram(h1, 9, 4, 3, 3, out);
+    failed |= report(n == 3 && out[0] == 9 && out[1] == 1 && out[2] == 2, "draft: a 4-gram's follow-up, 3 tokens");
+    static const uint32_t h2[] = {5, 6, 7, 1, 5, 6, 7, 2, 5, 6, 7};
+    n = magma_draft_ngram(h2, 11, 3, 3, 2, out);
+    failed |= report(n == 2 && out[0] == 2 && out[1] == 5, "draft: the latest occurrence wins");
+    static const uint32_t h3[] = {5, 2, 3, 4, 6, 1, 2, 3, 4};
+    n = magma_draft_ngram(h3, 9, 4, 3, 1, out);
+    failed |= report(n == 1 && out[0] == 6, "draft: no 4-gram recurs, the 3-gram does");
+    static const uint32_t h4[] = {1, 1, 1, 1};
+    n = magma_draft_ngram(h4, 4, 3, 3, 3, out);
+    failed |= report(n == 1 && out[0] == 1, "draft: never past the history's end");
+    static const uint32_t h5[] = {1, 2, 3};
+    failed |= report(magma_draft_ngram(h5, 3, 3, 3, 3, out) == 0, "draft: a lookup never finds itself");
+    static const uint32_t h6[] = {1, 2, 3, 4, 5, 6, 2, 9, 4};
+    failed |= report(magma_draft_ngram(h6, 9, 4, 2, 3, out) == 0, "draft: no n-gram of 2 to 4 recurs, no draft");
+    failed |= report(magma_draft_ngram(h1, 9, 4, 0, 3, out) == 0, "draft: n-grams of 0 tokens refused");
+    return failed;
+}
+
+// The sampler's order written out: larger logit first, equal logits by lower id.
+static int cmp_cand_ref(const void *a, const void *b) {
+    const magma_cand *x = a, *y = b;
+    if (x->logit != y->logit) return x->logit > y->logit ? -1 : 1;
+    return x->id < y->id ? -1 : x->id > y->id;
+}
+
+// Logits for magma_cand_sort: values that use every byte of the key, a quarter of them rounded
+// into ties, zeros of both signs, infinities and denormals.
+static float sort_logit(uint32_t i) {
+    const uint32_t r = i * 2654435761u >> 8;
+    const float l = (float)r / 16777216.0f * 40.0f - 20.0f;
+    if (i % 1000 == 1) return 0.0f;
+    if (i % 1000 == 2) return -0.0f;
+    if (i % 5000 == 3) return INFINITY;
+    if (i % 5000 == 4) return -INFINITY;
+    if (i % 3000 == 5) return 1e-42f;
+    if (i % 3000 == 6) return -1e-42f;
+    return i % 4 == 0 ? roundf(l) : l;
+}
+
+// magma_top_scan's plain loop, every value compared: the oracle for its skipped blocks.
+static uint32_t top_scan_plain(const float *x, uint32_t len, uint32_t base, uint32_t K, uint32_t n, float *val,
+                               uint32_t *id) {
+    for (uint32_t j = 0; j < len; j++) {
+        const float v = x[j];
+        if (n == K && !(v > val[K - 1])) continue;
+        uint32_t i = n < K ? n++ : K - 1;
+        while (i > 0 && v > val[i - 1]) {
+            val[i] = val[i - 1];
+            id[i] = id[i - 1];
+            i--;
+        }
+        val[i] = v;
+        id[i] = base + j;
+    }
+    return n;
+}
+
+// magma_top_scan against top_scan_plain over two ranges, as a draft's row is scanned: ties,
+// infinities and NaNs, lengths around the block of 16, rows rising and falling, a NaN beside the
+// largest value of its block, and k of 1, the draft's 16, the server's default 20 and 64.
+static int test_top_scan(void) {
+    enum { LEN = 4099, K_MAX = 64 };
+    static float x[2 * LEN];
+    static const uint32_t lens[] = {0, 1, 15, 16, 17, 33, 100, 1000, LEN};
+    static const uint32_t ks[] = {1, MAGMA_DF_TOP, 20, K_MAX};
+    magma_mt m;
+    magma_mt_seed(&m, 11u);
+    uint32_t cases = 0, wrong = 0;
+    for (uint32_t kk = 0; kk < sizeof ks / sizeof ks[0]; kk++)
+    for (uint32_t kind = 0; kind < 5; kind++)
+        for (uint32_t a = 0; a < sizeof lens / sizeof lens[0]; a++)
+            for (uint32_t b = 0; b < sizeof lens / sizeof lens[0]; b += 2) {
+                const uint32_t k = ks[kk];
+                const uint32_t la = lens[a], lb = lens[b];
+                for (uint32_t i = 0; i < la + lb; i++) {
+                    const uint32_t r = magma_mt_next(&m);
+                    float v = kind == 0   ? (float)(r % 7)
+                              : kind == 1 ? (float)i
+                              : kind == 2 ? -(float)i
+                                          : (float)magma_mt_uniform(&m) * 40.0f - 20.0f;
+                    if (kind == 3 && r % 97 == 0) v = NAN;
+                    if (kind == 3 && r % 89 == 0) v = r & 1 ? INFINITY : -INFINITY;
+                    x[i] = v;
+                }
+                // The row's largest value beside a NaN, in the third block of 16.
+                if (kind == 4 && la >= 48) {
+                    x[33] = NAN;
+                    x[34] = 1e30f;
+                }
+                float want_v[K_MAX], got_v[K_MAX];
+                uint32_t want_i[K_MAX], got_i[K_MAX];
+                uint32_t nw = top_scan_plain(x, la, 0, k, 0, want_v, want_i);
+                nw = top_scan_plain(x + la, lb, la + 5, k, nw, want_v, want_i);
+                uint32_t ng = magma_top_scan(x, la, 0, k, 0, got_v, got_i);
+                ng = magma_top_scan(x + la, lb, la + 5, k, ng, got_v, got_i);
+                cases++;
+                wrong += nw != ng || memcmp(want_v, got_v, nw * sizeof(float)) != 0 ||
+                         memcmp(want_i, got_i, nw * sizeof(uint32_t)) != 0;
+            }
+    char what[128];
+    snprintf(what, sizeof what, "sampler: the top scan against the plain loop, %u of %u cases equal", cases - wrong,
+             cases);
+    return report(wrong == 0, what);
+}
+
+static int allow_all(void *ctx, uint32_t id) {
+    (void)ctx;
+    (void)id;
+    return 1;
+}
+
+// magma_sample's scan of the logits against its copy and heap (taken under an allow that refuses
+// nothing): the same id drawn with the same seed and the same candidates left in cand, over a
+// vocabulary of Qwen4's size, near-normal logits with a quarter rounded into ties, a few peaks,
+// zeros of both signs and -inf; top-k from 1 to the scan's limit of 64, at temperature 0 and above.
+static int test_sample_scan(void) {
+    enum { VOCAB = 248320, DRAWS = 8, K_MAX = 64 };
+    float *logits = malloc(VOCAB * sizeof *logits);
+    magma_cand *cand = malloc(2 * (size_t)VOCAB * sizeof *cand);
+    if (!logits || !cand) {
+        free(logits);
+        free(cand);
+        return report(0, "sampler: memory for the scan's check");
+    }
+    magma_cand kept[K_MAX];
+    static const magma_sampling set[] = {
+        {.temp = 1.0f, .top_p = 0.95f, .min_p = 0.0f, .top_k = 20},
+        {.temp = 0.7f, .top_p = 0.8f, .min_p = 0.05f, .top_k = 40},
+        {.temp = 1.0f, .top_p = 1.0f, .min_p = 0.0f, .top_k = 64},
+        {.temp = 1.0f, .top_p = 1.0f, .min_p = 0.0f, .top_k = 1},
+        {.temp = 0.0f, .top_p = 0.95f, .min_p = 0.0f, .top_k = 20},
+    };
+    magma_mt g;
+    magma_mt_seed(&g, 23u);
+    uint32_t draws = 0, differ = 0;
+    for (uint32_t set_i = 0; set_i < sizeof set / sizeof set[0]; set_i++)
+        for (uint32_t d = 0; d < DRAWS; d++) {
+            for (uint32_t i = 0; i < VOCAB; i++) {
+                // the sum of a draw's 4 bytes: near-normal, deviation about 2.3
+                const uint32_t r = magma_mt_next(&g);
+                const float l = (float)((r & 255) + (r >> 8 & 255) + (r >> 16 & 255) + (r >> 24)) / 64.0f - 8.0f;
+                logits[i] = i % 4 == 0 ? roundf(l) : l;
+            }
+            for (uint32_t p = 0; p < 5; p++) logits[magma_mt_next(&g) % VOCAB] = 10.0f + (float)p;
+            logits[magma_mt_next(&g) % VOCAB] = 12.0f;  // ties with the peaks' 12
+            logits[7] = 0.0f;
+            logits[8] = -0.0f;
+            logits[9] = -INFINITY;
+            magma_mt a, b;
+            magma_mt_seed(&a, 100u + d);
+            magma_mt_seed(&b, 100u + d);
+            const uint32_t k = set[set_i].temp <= 0.0f ? 1 : (uint32_t)set[set_i].top_k;
+            const uint32_t scanned = magma_sample(&set[set_i], &a, logits, VOCAB, NULL, NULL, cand);
+            memcpy(kept, cand, k * sizeof *cand);
+            const uint32_t copied = magma_sample(&set[set_i], &b, logits, VOCAB, allow_all, NULL, cand);
+            draws++;
+            differ += scanned != copied || memcmp(kept, cand, k * sizeof *cand) != 0 ||
+                      magma_mt_next(&a) != magma_mt_next(&b);
+        }
+    free(logits);
+    free(cand);
+    char what[128];
+    snprintf(what, sizeof what, "sampler: the scan of the logits against the copy and heap, %u of %u draws equal",
+             draws - differ, draws);
+    return report(differ == 0, what);
+}
+
+static int test_sampler(void) {
+    int failed = 0;
+    magma_mt m;
+    magma_mt_seed(&m, 5489u);
+    for (int i = 1; i < 10000; i++) magma_mt_next(&m);
+    failed |= report(magma_mt_next(&m) == 4123659995u, "mt19937: the 10000th draw of seed 5489 (C++ standard)");
+    static const double want[] = {0.79654298428784598, 0.18343478789336848, 0.77969099761266125, 0.59685016158005655};
+    magma_mt_seed(&m, 42u);
+    int same = 1;
+    for (int i = 0; i < 4; i++) same &= magma_mt_uniform(&m) == want[i];
+    failed |= report(same, "uniform_real_distribution<double>: seed 42 matches libc++");
+    magma_mt_seed(&m, 43u);
+    failed |= report(magma_mt_uniform(&m) != want[0], "uniform: planted wrong seed is caught");
+
+    // top-k 2 keeps ids 1 and 2 (softmax 0.731, 0.269); top-p 0.95 keeps both
+    const float logits[4] = {1.0f, 3.0f, 2.0f, 0.5f};
+    magma_cand cand[8];
+    magma_sampling s = {.temp = 1.0f, .top_p = 0.95f, .min_p = 0.0f, .top_k = 2};
+    int count[4] = {0};
+    magma_mt_seed(&m, 7u);
+    for (int i = 0; i < 20000; i++) count[magma_sample(&s, &m, logits, 4, NULL, NULL, cand)]++;
+    const double p1 = count[1] / 20000.0;
+    failed |= report(count[0] == 0 && count[3] == 0 && fabs(p1 - 0.7311) < 0.01, "sampler: top-k 2 at temperature 1");
+    s.top_k = 3;
+    int seen0 = 0;
+    for (int i = 0; i < 20000; i++) seen0 |= magma_sample(&s, &m, logits, 4, NULL, NULL, cand) == 0;
+    failed |= report(seen0, "sampler: planted top-k 3 lets id 0 through");
+    s.top_p = 0.7f;  // 0.665 < 0.7 after the first of three, so two stay
+    s.top_k = 3;
+    int seen2 = 0, seen0b = 0;
+    for (int i = 0; i < 20000; i++) {
+        const uint32_t id = magma_sample(&s, &m, logits, 4, NULL, NULL, cand);
+        seen2 |= id == 2;
+        seen0b |= id == 0;
+    }
+    failed |= report(seen2 && !seen0b, "sampler: top-p 0.7 keeps two of three");
+    s.temp = 0.0f;
+    failed |= report(magma_sample(&s, &m, logits, 4, NULL, NULL, cand) == 1, "sampler: temperature 0 is the argmax");
+    // top-k off: temperature 0 gives the lower id of two equal
+    // largest logits and still takes its one draw; temperature 1 draws from the softmax of all
+    // four, 0.631 for id 1
+    const float tied[4] = {0.5f, 3.0f, 3.0f, 1.0f};
+    s = (magma_sampling){.temp = 0.0f, .top_p = 0.95f, .min_p = 0.0f, .top_k = 0};
+    magma_mt_seed(&m, 42u);
+    const uint32_t tie_id = magma_sample(&s, &m, tied, 4, NULL, NULL, cand);
+    failed |= report(tie_id == 1 && magma_mt_uniform(&m) == want[1], "sampler: temperature 0 with top-k off, the lower id of a tie and one draw");
+    s = (magma_sampling){.temp = 1.0f, .top_p = 1.0f, .min_p = 0.0f, .top_k = 0};
+    memset(count, 0, sizeof count);
+    magma_mt_seed(&m, 7u);
+    for (int i = 0; i < 20000; i++) count[magma_sample(&s, &m, logits, 4, NULL, NULL, cand)]++;
+    failed |= report(count[0] && count[3] && fabs(count[1] / 20000.0 - 0.6308) < 0.01, "sampler: top-k off at temperature 1 draws from all four");
+    // the whole sort against qsort on the order written out; given descending ids it must leave
+    // the ties in that order, which the comparison has to see
+    enum { N_SORT = 70000 };
+    magma_cand *sorted = malloc(3 * N_SORT * sizeof *sorted);
+    if (!sorted) return report(0, "sampler: memory for the whole sort's check"), 1;
+    magma_cand *const ref = sorted + 2 * N_SORT;
+    for (uint32_t i = 0; i < N_SORT; i++) sorted[i] = ref[i] = (magma_cand){i, sort_logit(i)};
+    qsort(ref, N_SORT, sizeof *ref, cmp_cand_ref);
+    magma_cand_sort(sorted, N_SORT, sorted + N_SORT);
+    failed |= report(memcmp(sorted, ref, N_SORT * sizeof *sorted) == 0, "sampler: the whole sort is the top-k's order on 70,000 candidates");
+    for (uint32_t i = 0; i < N_SORT; i++) sorted[i] = (magma_cand){N_SORT - 1 - i, sort_logit(N_SORT - 1 - i)};
+    magma_cand_sort(sorted, N_SORT, sorted + N_SORT);
+    failed |= report(memcmp(sorted, ref, N_SORT * sizeof *sorted) != 0, "sampler: planted descending ids leave the ties out of order");
+    free(sorted);
+
+    // budget 3 with start 10, ends {11,12} {12} {13}, forced {11,12}; the prompt gives 10 and 20
+    magma_rb_seq ends[3] = {{{11, 12}, 2}, {{12}, 1}, {{13}, 1}};
+    magma_rbudget b;
+    for (int planted = 0; planted < 2; planted++) {
+        magma_rb_init(&b, planted ? 4 : 3, 10, ends, 3, ends[0].seq, ends[0].n);
+        magma_rb_accept(&b, 10, 1);
+        magma_rb_accept(&b, 20, 1);
+        magma_rb_accept(&b, 21, 1);
+        const int free_before = magma_rb_forced(&b) < 0;
+        magma_rb_accept(&b, 22, 1);
+        const int64_t f1 = magma_rb_forced(&b);
+        if (!planted) {
+            magma_rb_accept(&b, 11, 1);
+            const int64_t f2 = magma_rb_forced(&b);
+            magma_rb_accept(&b, 12, 1);
+            failed |= report(free_before && f1 == 11 && f2 == 12 && b.state == MAGMA_RB_DONE && magma_rb_forced(&b) < 0,
+                             "reasoning budget: 3 tokens, the prompt's newline counted, then </think> forced");
+        } else {
+            failed |= report(f1 < 0, "reasoning budget: planted budget 4 forces nothing yet");
+        }
+    }
+    magma_rb_init(&b, 3, 10, ends, 3, ends[0].seq, ends[0].n);
+    magma_rb_accept(&b, 10, 1);
+    magma_rb_accept(&b, 20, 1);
+    magma_rb_accept(&b, 21, 0);
+    magma_rb_accept(&b, 22, 0);
+    const int waits = magma_rb_forced(&b) < 0 && b.state == MAGMA_RB_WAITING_UTF8;
+    magma_rb_accept(&b, 23, 1);
+    failed |= report(waits && magma_rb_forced(&b) == 11, "reasoning budget: waits for whole UTF-8 before forcing");
+    magma_rb_init(&b, 3, 10, ends, 3, ends[0].seq, ends[0].n);
+    magma_rb_accept(&b, 10, 1);
+    magma_rb_accept(&b, 13, 1);
+    failed |= report(b.state == MAGMA_RB_DONE && b.end_match == 2, "reasoning budget: <tool_call> ends the reasoning");
+    // a message's tokens 30 and 31 before the end tag {11,12}, as llama-server's --reasoning-budget-message
+    static const uint32_t msg_forced[4] = {30, 31, 11, 12};
+    magma_rb_init(&b, 1, 10, ends, 3, msg_forced, 4);
+    magma_rb_accept(&b, 10, 1);
+    magma_rb_accept(&b, 20, 1);
+    int64_t got[5];
+    for (int i = 0; i < 4; i++) {
+        got[i] = magma_rb_forced(&b);
+        if (got[i] >= 0) magma_rb_accept(&b, (uint32_t)got[i], 1);
+    }
+    got[4] = magma_rb_forced(&b);
+    failed |= report(got[0] == 30 && got[1] == 31 && got[2] == 11 && got[3] == 12 && got[4] < 0 &&
+                         b.state == MAGMA_RB_DONE && b.end_match == 0,
+                     "reasoning budget: the message's 2 tokens forced before </think>, then done on it");
+    // budget 0 under a prompt that closes the reasoning itself: its </think> ends the forcing
+    magma_rb_init(&b, 0, 10, ends, 3, msg_forced, 4);
+    magma_rb_accept(&b, 10, 1);
+    const int64_t at_open = magma_rb_forced(&b);
+    magma_rb_accept(&b, 12, 1);
+    failed |= report(at_open == 30 && b.state == MAGMA_RB_DONE && b.end_match == 1 && magma_rb_forced(&b) < 0,
+                     "reasoning budget: budget 0 and the prompt's </think> force none of the message");
+    return failed;
+}
+
+static const char REPLY_TOOLS[] =
+    "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\",\"properties\":{"
+    "\"path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"}},"
+    "\"required\":[\"path\"]}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"parameters\":{\"type\":\"object\",\"properties\":{"
+    "\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"read\",\"parameters\":{\"type\":\"object\",\"properties\":{"
+    "\"n\":{\"type\":[\"number\",\"null\"]},\"s\":{\"type\":[\"string\",\"boolean\"]}}}}}]";
+
+// Feeds text to a fresh grammar in pieces of `step` bytes; 1 when accepted and complete, 0 when
+// accepted but incomplete, -1 when refused.
+static int tc_run(const magma_tools *t, const char *text, size_t step) {
+    magma_tc g;
+    magma_tc_start(&g, t, 0);
+    const size_t n = strlen(text);
+    for (size_t i = 0; i < n; i += step)
+        if (magma_tc_feed(&g, (const uint8_t *)text + i, i + step < n ? step : n - i, MAGMA_TAG_NONE) != 0) return -1;
+    return magma_tc_done(&g);
+}
+
+static int reply_quiet;  // a planted defect's mismatch is expected: no diagnostic
+
+// The parse of text (n bytes, tag as magma_reply_parse's) equal to the reasoning, the content and
+// the calls written as "NAME ARGS;" each.
+static int parse_is(magma_chat_kind kind, const magma_tools *t, const char *text, size_t n, const uint8_t *tag,
+                    int complete, const char *reasoning, const char *content, const char *calls) {
+    magma_reply r = {0};
+    if (magma_reply_parse(kind, text, n, tag, complete, t, &r) != 0) return 0;
+    magma_bytes c = {0};
+    for (uint32_t i = 0; i < r.n_call; i++) {
+        magma_bytes_put(&c, r.call[i].name.p, r.call[i].name.n);
+        magma_bytes_put(&c, " ", 1);
+        magma_bytes_put(&c, r.call[i].args.p, r.call[i].args.n);
+        magma_bytes_put(&c, ";", 1);
+    }
+    const int ok = r.reasoning.n == strlen(reasoning) && !memcmp(r.reasoning.p, reasoning, r.reasoning.n) &&
+                   r.content.n == strlen(content) && !memcmp(r.content.p, content, r.content.n) &&
+                   c.n == strlen(calls) && !memcmp(c.p, calls, c.n);
+    if (!ok && !reply_quiet)
+        printf("  got reasoning [%.*s] content [%.*s] calls [%.*s]\n", (int)r.reasoning.n, r.reasoning.p,
+               (int)r.content.n, r.content.p, (int)c.n, c.p);
+    magma_bytes_free(&c);
+    magma_reply_free(&r);
+    return ok;
+}
+
+static int reply_is(const magma_tools *t, const char *text, const char *reasoning, const char *content,
+                    const char *calls) {
+    return parse_is(MAGMA_CHAT_QWEN35, t, text, strlen(text), NULL, 1, reasoning, content, calls);
+}
+
+// Qwen4's text from spec, in which the bytes 1 to 4 stand for those tags' tokens (reply.h): their
+// pieces into text, their tags into tag. The length.
+static size_t q4_spell(const char *spec, char *text, uint8_t *tag, size_t cap) {
+    static const char *const piece[] = {"", "<tool_call>", "</tool_call>", "<think>", "</think>"};
+    size_t n = 0;
+    for (const char *c = spec; *c; c++) {
+        const uint8_t t = (uint8_t)*c <= MAGMA_TAG_THINK_END ? (uint8_t)*c : MAGMA_TAG_NONE;
+        const char *p = t ? piece[t] : c;
+        const size_t pn = t ? strlen(p) : 1;
+        if (n + pn > cap) return 0;
+        memcpy(text + n, p, pn);
+        memset(tag + n, MAGMA_TAG_NONE, pn);
+        tag[n] = t;
+        n += pn;
+    }
+    return n;
+}
+
+static int q4_is(const magma_tools *t, const char *spec, int complete, const char *reasoning, const char *content,
+                 const char *calls) {
+    char text[512];
+    uint8_t tag[512];
+    const size_t n = q4_spell(spec, text, tag, sizeof text);
+    return n && parse_is(MAGMA_CHAT_QWEN4, t, text, n, tag, complete, reasoning, content, calls);
+}
+
+// Feeds Qwen4's grammar spec's tokens, one tag token or one byte at a time: 1 accepted and
+// complete, 0 accepted, -1 refused.
+static int q4_tc_run(const magma_tools *t, const char *spec) {
+    char text[512];
+    uint8_t tag[512];
+    const size_t n = q4_spell(spec, text, tag, sizeof text);
+    magma_tc g;
+    magma_tc_start(&g, t, 1);
+    for (size_t i = 0; i < n;) {
+        static const uint8_t len[] = {1, 11, 12, 7, 8};
+        if (magma_tc_feed(&g, (const uint8_t *)text + i, len[tag[i]], tag[i]) != 0) return -1;
+        i += len[tag[i]];
+    }
+    return magma_tc_done(&g);
+}
+
+// Qwen4's reply parse and grammar, where the tags are tokens (upstream llama.cpp at fac2b15,
+// common/parsers/qwen3-coder.cpp), on cases worked from its source and matching what its own
+// parser gives for the same replies; each has its counterpart next to it.
+static int test_reply_qwen4(const magma_tools *t) {
+    int failed = 0;
+    failed |= report(q4_is(NULL, "\x03why\n\x04Hi", 1, "why", "Hi", ""), "qwen4 parse: one newline before </think> is left out");
+    failed |= report(q4_is(NULL, "<think>why\n</think>Hi", 1, "", "<think>why\n</think>Hi", ""),
+                     "qwen4 parse: tags spelled in ordinary tokens are text");
+    failed |= report(q4_is(NULL, "\x03long\n", 0, "long", "", "") && q4_is(NULL, "\x03long\n", 1, "long\n", "", ""),
+                     "qwen4 parse: a growing reply holds back a cut delimiter, a finished one keeps it as text");
+    failed |= report(q4_is(t, "\x03r\x04Look.\n\n\x01\n<function=read>\n</function>\n\x02", 1, "r", "Look.", "read {};") &&
+                         q4_is(t, "\x03r\x04Look.\n\n\n\x01\n<function=read>\n</function>\n\x02", 1, "r", "Look.\n", "read {};"),
+                     "qwen4 parse: content stops ahead of up to two newlines before a call");
+    failed |= report(q4_is(t, "\x03r\x04\x01\n<function=read>\n</function>\n</tool_call>", 1, "r", "", ""),
+                     "qwen4 parse: a call closed by </tool_call> as text is dropped");
+    failed |= report(q4_is(t, "\x03r\x04\x01\n<function=read_file", 0, "r", "", "") &&
+                         q4_is(t, "\x03r\x04\x01\n<function=read_file>", 0, "r", "", "read_file {;"),
+                     "qwen4 parse: a call shows only once its <function=NAME> is whole");
+    failed |= report(q4_is(t, "\x03r\x04\x01\n<function=read_file>\n<parameter=pa", 0, "r", "", "read_file {;") &&
+                         q4_is(t, "\x03r\x04\x01\n<function=read_file>\n<parameter=path", 0, "r", "", "read_file {;") &&
+                         q4_is(t, "\x03r\x04\x01\n<function=read_file>\n<parameter=path>", 0, "r", "", "read_file {\"path\":;") &&
+                         q4_is(t, "\x03r\x04\x01\n<function=read_file>\n<parameter=path>\n", 0, "r", "", "read_file {\"path\":;") &&
+                         q4_is(t, "\x03r\x04\x01\n<function=read_file>\n<parameter=path>\nx", 0, "r", "", "read_file {\"path\":\"x;"),
+                     "qwen4 parse: an argument shows once its <parameter=NAME> is whole, a string's quote once the text "
+                     "after it cannot be the argument's close");
+    failed |= report(q4_is(t, "\x03r\x04\x01\n<function=read>\n<parameter=s>\ntru", 0, "r", "", "read {\"s\":;") &&
+                         q4_is(t, "\x03r\x04\x01\n<function=read>\n<parameter=s>\ntrx", 0, "r", "", "read {\"s\":\"trx;"),
+                     "qwen4 parse: a cut string-or-boolean value waits while it could still be a boolean");
+    failed |= report(q4_is(t, "\x03r\x04\x01\n<function=read_file>\n<parameter=path>\n\xff\n</parameter>\n</function>\n\x02", 1,
+                           "r", "", "read_file {\"path\":\"\xEF\xBF\xBD\"};"),
+                     "qwen4 parse: invalid UTF-8 in a value reads as U+FFFD");
+    const char *call = "\x01\n<function=read>\n</function>\n";
+    char spec[128];
+    snprintf(spec, sizeof spec, "%s\x02", call);
+    failed |= report(q4_tc_run(t, spec) == 1, "qwen4 grammar: a call closed by the </tool_call> token");
+    snprintf(spec, sizeof spec, "%s</tool_call>", call);
+    failed |= report(q4_tc_run(t, spec) == -1, "qwen4 grammar: </tool_call> as text is refused");
+    snprintf(spec, sizeof spec, "%s\x02\n%s\x02", call, call);
+    failed |= report(q4_tc_run(t, spec) == 1, "qwen4 grammar: a second call opened by the <tool_call> token");
+    snprintf(spec, sizeof spec, "%s\x02\n<tool_call>", call);
+    failed |= report(q4_tc_run(t, spec) == -1, "qwen4 grammar: a second <tool_call> as text is refused");
+    failed |= report(q4_tc_run(t, "\x01\n<function=write_file>\n<parameter=path>\nx\n</parameter>\n<parameter=content>\na\x02"
+                                  "b\n</parameter>\n</function>\n\x02") == 1,
+                     "qwen4 grammar: a string value takes the </tool_call> token");
+
+    // UTF-8 as llama_grammar_decode_utf8 reads it, cases worked from its source and matching the masks
+    // llama.cpp's own grammar gives. Before <tool_call> the grammar steps
+    // a token at a time: it refuses a piece only where the decode cannot read on from the previous one.
+    magma_tc scan = {0};
+    const int scan_ok = magma_tc_scan_allows(&scan, (const uint8_t *)"\x80", 1) != 0 &&
+                        magma_tc_scan_allows(&scan, (const uint8_t *)"\xc0", 1) == 0 &&
+                        magma_tc_scan(&scan, (const uint8_t *)"a\xf0\x93", 3) == 0 &&
+                        magma_tc_scan_allows(&scan, (const uint8_t *)"A", 1) != 0 &&
+                        magma_tc_scan_allows(&scan, (const uint8_t *)"<tool_call>", 11) != 0 &&
+                        magma_tc_scan(&scan, (const uint8_t *)"\x80\x80", 2) == 0 &&
+                        magma_tc_scan_allows(&scan, (const uint8_t *)"\x80", 1) != 0 &&
+                        magma_tc_scan_allows(&scan, (const uint8_t *)"b\0\x80", 3) == 0;
+    failed |= report(scan_ok, "qwen4 grammar: before <tool_call> a piece is refused only where UTF-8 cannot read on, "
+                              "read up to a NUL");
+    // In a string it steps by code points (q4_tc_run feeds a byte a piece): a lead byte carried to the next
+    // piece must meet a continuation byte, and a piece may not end on 0xC0 or 0xC1, which only start
+    // overlong code points.
+#define WF "\x01\n<function=write_file>\n<parameter=path>\n"
+    failed |= report(q4_tc_run(t, WF "\xc3\xa9\xf0\x93\x80\x80\n</parameter>\n<parameter=content>\nb\n</parameter>\n"
+                                     "</function>\n\x02") == 1 &&
+                         q4_tc_run(t, WF "\xc3" "A") == -1 && q4_tc_run(t, WF "\xc2") == 0 && q4_tc_run(t, WF "\xc0") == -1,
+                     "qwen4 grammar: a string's code points split across pieces, each beside a refusal");
+#undef WF
+    // An overlong code point counts as the character it encodes: C0 BC is '<' and starts </parameter>.
+    static const char *const over[][2] = {{"\xc0\xbc", "/parameter>\nzz"}, {"\xc0\xbd", "/parameter>\nzz"}};
+    int over_got[2];
+    for (int k = 0; k < 2; k++) {
+        magma_tc g;
+        magma_tc_start(&g, t, 1);
+        static const char head[] = "\n<function=write_file>\n<parameter=path>\nx\n";
+        over_got[k] = magma_tc_feed(&g, (const uint8_t *)"<tool_call>", 11, MAGMA_TAG_TOOL_CALL) == 0 &&
+                      magma_tc_feed(&g, (const uint8_t *)head, sizeof head - 1, MAGMA_TAG_NONE) == 0 &&
+                      magma_tc_feed(&g, (const uint8_t *)over[k][0], 2, MAGMA_TAG_NONE) == 0 &&
+                      magma_tc_feed(&g, (const uint8_t *)over[k][1], strlen(over[k][1]), MAGMA_TAG_NONE) == 0;
+    }
+    failed |= report(over_got[0] == 0 && over_got[1] == 1,
+                     "qwen4 grammar: an overlong '<' in a string starts the delimiter, an overlong '=' does not");
+    return failed;
+}
+
+// Qwen4's JSON values, worked from upstream's json() parsers and matching
+// what they give for the same replies; each has its counterpart next to it.
+static int test_reply_qwen4_json(void) {
+    static const char tools[] = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\","
+                                "\"properties\":{\"a\":{\"type\":\"array\"},\"m\":{},\"o\":{\"type\":[\"string\",\"object\"]}},"
+                                "\"required\":[\"a\"]}}}]";
+    char err[256];
+    magma_json_doc *doc = magma_json_parse(tools, strlen(tools), err, sizeof err);
+    magma_tools t;
+    if (!doc || magma_tools_read(MAGMA_CHAT_QWEN4, magma_json_root(doc), &t, err, sizeof err) != 0) {
+        magma_json_free(doc);
+        return report(0, err);
+    }
+    int failed = 0;
+#define JV(a) "\x03r\x04\x01\n<function=f>\n<parameter=a>\n" a
+#define JE "\n</parameter>\n</function>\n\x02"
+    failed |= report(q4_is(&t, JV("[1, {\"k\": [true, null]}, -0.5e+2]" JE), 1, "r", "", "f {\"a\":[1, {\"k\": [true, null]}, -0.5e+2]};") &&
+                         q4_is(&t, JV(" [1]" JE), 1, "r", "", "") && q4_is(&t, JV("[1] " JE), 1, "r", "", "") &&
+                         q4_is(&t, JV("[01]" JE), 1, "r", "", ""),
+                     "qwen4 json: a JSON value is taken as written, none with a space around it or a bad number");
+    failed |= report(q4_is(&t, JV("{\"x\": \"y\"}" JE), 1, "r", "", "f {\"a\":{\"x\": \"y\"}};"),
+                     "qwen4 json: any JSON value parses whatever the schema's type");
+    failed |= report(q4_is(&t, JV("[\"x\ty\x1f\", \"\\\\t\"]" JE), 1, "r", "", "f {\"a\":[\"x\\ty\\u001f\", \"\\\\t\"]};") &&
+                         q4_is(&t, JV("[1,\n\t2]" JE), 1, "r", "", "f {\"a\":[1,\n\t2]};"),
+                     "qwen4 json: control characters are escaped inside strings, kept outside them");
+    failed |= report(q4_is(&t, JV("[\"a\n</parameter>\nb\"]" JE), 1, "r", "", "f {\"a\":[\"a\\n</parameter>\\nb\"]};"),
+                     "qwen4 json: a string holds the argument's close");
+    failed |= report(q4_is(&t, JV("[\"ab\\"), 0, "r", "", "f {\"a\":[\"ab;") &&
+                         q4_is(&t, JV("[\"\\u00"), 0, "r", "", "f {\"a\":[\";") &&
+                         q4_is(&t, JV("[1, 2 "), 0, "r", "", "f {\"a\":[1, 2 ;") &&
+                         q4_is(&t, JV("[tr"), 0, "r", "", "f {\"a\":[tr;") &&
+                         q4_is(&t, JV("[\"ab\\q\""), 0, "r", "", "") && q4_is(&t, JV("[\"\\u0g"), 0, "r", "", ""),
+                     "qwen4 json: a cut value shows up to a cut escape, a bad escape drops the call");
+    failed |= report(q4_is(&t, JV("[]\n</parameter>\n<parameter=o>\n{\"k\": 1}" JE), 1, "r", "", "f {\"a\":[],\"o\":{\"k\": 1}};") &&
+                         q4_is(&t, JV("[]\n</parameter>\n<parameter=o>\n{\"k\": 1} x" JE), 1, "r", "",
+                               "f {\"a\":[],\"o\":\"{\\\"k\\\": 1} x\"};") &&
+                         q4_is(&t, JV("[]\n</parameter>\n<parameter=o>\n{\"k\": 1}\n</par"), 0, "r", "", "f {\"a\":[],\"o\":;") &&
+                         q4_is(&t, JV("[]\n</parameter>\n<parameter=m>\n7" JE), 1, "r", "", "f {\"a\":[],\"m\":7};") &&
+                         q4_is(&t, JV("[]\n</parameter>\n<parameter=m>\n7 apples" JE), 1, "r", "", "f {\"a\":[],\"m\":\"7 apples\"};"),
+                     "qwen4 json: a string-or-object value is JSON when the close follows, else a string");
+    // RULE_RECURSIVE_LIMIT: json-value entered 64 times inside itself is the most
+    char spec[256], text[256];
+    uint8_t tag[256];
+    int rc[2];
+    for (int k = 0; k < 2; k++) {
+        int n = snprintf(spec, sizeof spec, "%s", JV(""));
+        for (int i = 0; i < 64; i++) spec[n++] = '[';
+        if (k) spec[n++] = '1';
+        for (int i = 0; i < 64; i++) spec[n++] = ']';
+        snprintf(spec + n, sizeof spec - n, "%s", JE);
+        magma_reply r = {0};
+        rc[k] = magma_reply_parse(MAGMA_CHAT_QWEN4, text, q4_spell(spec, text, tag, sizeof text), tag, 1, &t, &r);
+        if (!k) rc[k] = rc[k] == 0 && r.n_call == 1 ? 0 : -9;
+        magma_reply_free(&r);
+    }
+    failed |= report(rc[0] == 0 && rc[1] == 2, "qwen4 json: a value nested 65 deep fails the reply, 64 does not");
+#undef JV
+#undef JE
+    magma_tools_free(&t);
+    magma_json_free(doc);
+    return failed;
+}
+
+static int bytes_same(const magma_bytes *a, const magma_bytes *b) {
+    return a->n == b->n && (!a->n || !memcmp(a->p, b->p, a->n));
+}
+
+static int reply_same(const magma_reply *a, const magma_reply *b) {
+    int same = bytes_same(&a->reasoning, &b->reasoning) && bytes_same(&a->content, &b->content) &&
+               a->n_call == b->n_call;
+    for (uint32_t i = 0; same && i < a->n_call; i++)
+        same = bytes_same(&a->call[i].name, &b->call[i].name) && bytes_same(&a->call[i].args, &b->call[i].args) &&
+               a->call[i].closed == b->call[i].closed;
+    return same;
+}
+
+// The resumed parse (magma_reply_stream_parse) against the whole one with complete 0 on every
+// prefix of text but those that cut a tag's piece (the server grows a reply by whole tokens'
+// pieces); prefixes that cut a UTF-8 character included. 1 when every one is the same.
+static int stream_same(magma_chat_kind kind, const magma_tools *t, const char *text, size_t n, const uint8_t *tag) {
+    static const uint8_t len[] = {1, 11, 12, 7, 8};
+    magma_reply_stream st = {0};
+    int ok = 1;
+    for (size_t k = 0; ok && k <= n; k++) {
+        int cut = 0;
+        for (size_t j = k > 12 ? k - 12 : 0; tag && j < k; j++) cut |= tag[j] && k < j + len[tag[j]];
+        if (cut) continue;
+        magma_reply whole = {0};
+        const int a = magma_reply_parse(kind, text, k, tag, 0, t, &whole);
+        const int b = magma_reply_stream_parse(&st, kind, text, k, tag, t);
+        ok = a == b && (a != 0 || reply_same(&whole, &st.rep));
+        if (!ok && !reply_quiet)
+            printf("  prefix of %zu bytes: whole %d reasoning [%.*s] content [%.*s] %u calls; resumed %d reasoning "
+                   "[%.*s] content [%.*s] %u calls\n",
+                   k, a, (int)whole.reasoning.n, whole.reasoning.p, (int)whole.content.n, whole.content.p,
+                   whole.n_call, b, (int)st.rep.reasoning.n, st.rep.reasoning.p, (int)st.rep.content.n,
+                   st.rep.content.p, st.rep.n_call);
+        magma_reply_free(&whole);
+    }
+    magma_reply_stream_free(&st);
+    return ok;
+}
+
+// A streamed reply's parse resumed after each token is the whole parse.
+static int test_reply_stream(const magma_tools *t, const magma_tools *t4) {
+    int failed = 0;
+    magma_tools par = *t, par4 = *t4;
+    par.parallel = par4.parallel = 1;
+    static const char *const plain[] = {
+        "<think>\nlong thought, \xC3\xA9 and \xff and a cut \xE2\x82 sequence</think>\n\nHello \xC3\xA9 world\xC3",
+        "<think>\n  \n</think>\n\nafter a blank reasoning",
+        ("<think>a</\xff" "b and more"),
+        "no reasoning at all \xF0\x9F\x99\x82 then text",
+    };
+    int ok = 1;
+    for (size_t i = 0; i < sizeof plain / sizeof *plain; i++)
+        ok &= stream_same(MAGMA_CHAT_QWEN35, NULL, plain[i], strlen(plain[i]), NULL);
+    failed |= report(ok, "stream parse: Ornith's growing replies without tools as parsed whole, every prefix");
+    static const char *const called[] = {
+        "<think>\nplan \xC3\xA9</think>\n\nText before.\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/a.t\n"
+        "</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=read>\n</function>\n</tool_call>",
+        "<think>\nplan<tool_call>\n<function=read>\n</function>\n</tool_call>",
+        "content first <tool_call>\n<function=write_file>\n<parameter=path>\np\n</parameter>\n<parameter=content>\n"
+        "x \xC3\xA9 y\n</parameter>\n</function>\n</tool_call>",
+    };
+    ok = 1;
+    for (size_t i = 0; i < sizeof called / sizeof *called; i++)
+        ok &= stream_same(MAGMA_CHAT_QWEN35, t, called[i], strlen(called[i]), NULL) &&
+              stream_same(MAGMA_CHAT_QWEN35, &par, called[i], strlen(called[i]), NULL);
+    failed |= report(ok, "stream parse: Ornith's growing replies with calls as parsed whole, every prefix");
+    static const char *const q4[] = {
+        "\x03why \xC3\xA9\n\x04Hi there\n\n\x01\n<function=read>\n</function>\n\x02",
+        "\x03 r\n\nmore\n\x04\n\ncontent \xff end",
+        "\x03r\x04Look.\n\n\x01\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n\x02\n\x01\n"
+        "<function=read>\n</function>\n\x02",
+        "\x03plan\x01\n<function=write_file>\n<parameter=path>\nx\n</parameter>\n<parameter=content>\na\x02"
+        "b\n</parameter>\n</function>\n\x02",
+        "<think>why\n</think>Hi, tags as text",
+    };
+    ok = 1;
+    for (size_t i = 0; i < sizeof q4 / sizeof *q4; i++) {
+        char text[512];
+        uint8_t tag[512];
+        const size_t n = q4_spell(q4[i], text, tag, sizeof text);
+        ok &= n && stream_same(MAGMA_CHAT_QWEN4, NULL, text, n, tag) && stream_same(MAGMA_CHAT_QWEN4, t4, text, n, tag) &&
+              stream_same(MAGMA_CHAT_QWEN4, &par4, text, n, tag);
+    }
+    failed |= report(ok, "stream parse: Qwen4's growing replies, tags as tokens, as parsed whole, every prefix");
+    // planted: a text that does not extend the last one leaves the resumed scan's stale bytes
+    magma_reply_stream st = {0};
+    magma_reply whole = {0};
+    const char *before = "<think>\nabc", *after = "<think>\nxyzw";
+    const int planted = magma_reply_stream_parse(&st, MAGMA_CHAT_QWEN35, before, strlen(before), NULL, NULL) == 0 &&
+                        magma_reply_stream_parse(&st, MAGMA_CHAT_QWEN35, after, strlen(after), NULL, NULL) == 0 &&
+                        magma_reply_parse(MAGMA_CHAT_QWEN35, after, strlen(after), NULL, 0, NULL, &whole) == 0 &&
+                        !reply_same(&whole, &st.rep);
+    failed |= report(planted, "stream parse: a planted resume on a changed text differs from the whole parse");
+    magma_reply_free(&whole);
+    magma_reply_stream_free(&st);
+    return failed;
+}
+
+// The schema reader on cases worked by hand from upstream's json-schema.cpp: the value types of
+// the root, or the message of the refusal.
+static int test_schema(void) {
+    static const struct {
+        const char *schema;
+        unsigned types;
+        const char *err;
+    } cases[] = {
+        {"{}", MAGMA_TY_ALL, NULL},
+        {"true", MAGMA_TY_ALL, NULL},
+        {"{\"type\":[\"string\",\"null\"],\"maxLength\":3}", MAGMA_TY_STRING | MAGMA_TY_NULL, NULL},
+        {"{\"allOf\":[{\"type\":\"integer\"},{\"type\":\"number\"}]}", MAGMA_TY_INTEGER, NULL},
+        {"{\"type\":\"number\"}", MAGMA_TY_NUMBER | MAGMA_TY_INTEGER, NULL},
+        {"{\"enum\":[\"a\",1,1.5,null]}", MAGMA_TY_STRING | MAGMA_TY_INTEGER | MAGMA_TY_NUMBER | MAGMA_TY_NULL, NULL},
+        {"{\"const\":[1]}", MAGMA_TY_ARRAY, NULL},
+        {"{\"minLength\":1}", MAGMA_TY_STRING, NULL},
+        {"{\"additionalProperties\":false}", MAGMA_TY_OBJECT, NULL},
+        {"{\"additionalProperties\":true}", MAGMA_TY_ALL, NULL},
+        {"{\"type\":\"object\",\"allOf\":[{\"type\":\"string\"}]}", MAGMA_TY_STRING, NULL},
+        {"{\"$defs\":{\"n\":{\"type\":\"object\",\"properties\":{\"next\":{\"$ref\":\"#/$defs/n\"}}}},"
+         "\"$ref\":\"#/$defs/n\"}",
+         MAGMA_TY_OBJECT, NULL},
+        {"{\"$defs\":{\"a\":{\"$ref\":\"#/$defs/a\"}},\"$ref\":\"#/$defs/a\"}", 0, NULL},
+        {"{\"x\":[{\"type\":\"boolean\"}],\"$ref\":\"#/x/0\"}", MAGMA_TY_BOOLEAN, NULL},
+        {"{\"type\":\"\"}", MAGMA_TY_ALL, NULL},
+        {"false", 0, "JSON schema error at #: false schema is not supported"},
+        {"{\"properties\":{\"a\":1}}", 0, "JSON schema error at #/properties/a: schema must be an object"},
+        {"{\"$ref\":\"other.json#/a\"}", 0,
+         "JSON schema error at #: unsupported $ref other.json#/a, only references into the same document are supported"},
+        {"{\"$ref\":\"#/$defs/none\"}", 0, "JSON schema error at #: cannot resolve $ref #/$defs/none, $defs not found"},
+        {"{\"x\":[{}],\"$ref\":\"#/x/1\"}", 0, "JSON schema error at #: cannot resolve $ref #/x/1, 1 is out of range"},
+        {"{\"x\":[{}],\"$ref\":\"#/x/a\"}", 0, "JSON schema error at #: cannot resolve $ref #/x/a, a is out of range"},
+        {"{\"$ref\":3}", 0, "JSON schema error at #: $ref must be a string"},
+        {"{\"x\":{\"type\":\"integer\",\"minimum\":\"1\"},\"$ref\":\"#/x\"}", 0,
+         "JSON schema error at #/x: minimum must be a number"},
+        {"{\"anyOf\":[]}", 0, "JSON schema error at #/anyOf: must not be empty"},
+        {"{\"oneOf\":{}}", 0, "JSON schema error at #/oneOf: must be an array of schemas"},
+        {"{\"type\":\"string\",\"allOf\":[{},false]}", 0, "JSON schema error at #/allOf/1: false schema is not supported"},
+        {"{\"type\":[]}", 0, "JSON schema error at #: type must not be empty"},
+        {"{\"type\":[\"string\",5]}", 0, "JSON schema error at #/type/1: type must be a string or an array of strings"},
+        {"{\"type\":\"text\"}", 0, "JSON schema error at #: unrecognized type text"},
+        {"{\"enum\":[]}", 0, "JSON schema error at #: enum must be a non-empty array"},
+        {"{\"type\":\"string\",\"maxLength\":-1}", 0, "JSON schema error at #: maxLength must be a non-negative integer"},
+        {"{\"type\":\"string\",\"maxLength\":2.0}", 0, "JSON schema error at #: maxLength must be a non-negative integer"},
+        {"{\"type\":\"array\",\"items\":{\"type\":\"string\",\"pattern\":1}}", 0,
+         "JSON schema error at #/items: pattern must be a string"},
+        {"{\"pattern\":1,\"format\":1}", 0, "JSON schema error at #: pattern must be a string"},
+        {"{\"format\":1}", 0, "JSON schema error at #: format must be a string"},
+        {"{\"properties\":[]}", 0, "JSON schema error at #: properties must be an object"},
+        {"{\"additionalProperties\":1}", 0, "JSON schema error at #: additionalProperties must be a boolean or a schema"},
+    };
+    int ok = 1;
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        char err[512] = "";
+        magma_json_doc *j = magma_json_parse(cases[i].schema, strlen(cases[i].schema), err, sizeof err);
+        magma_schema_budget budget = {MAGMA_SCHEMA_NODES, MAGMA_SCHEMA_STEPS};
+        magma_schema_doc *d = j ? magma_schema_build(magma_json_root(j), &budget, err, sizeof err) : NULL;
+        unsigned types = 0;
+        const int got = d && magma_schema_types(magma_schema_root(d), &budget, &types, err, sizeof err) == 0;
+        const int one = cases[i].err ? !d && strcmp(err, cases[i].err) == 0 : got && types == cases[i].types;
+        if (!one) fprintf(stderr, "  schema %s: types %u, '%s'\n", cases[i].schema, types, err);
+        ok &= one;
+        magma_schema_free(d);
+        magma_json_free(j);
+    }
+    int failed = report(ok, "schema: value types and upstream's refusals, case by case");
+    // bounds folded as upstream's: exclusive ones moved in, fractions rounded toward the inside
+    const char *ints = "{\"properties\":{\"a\":{\"type\":\"integer\",\"exclusiveMinimum\":0.5,\"maximum\":9.7},"
+                       "\"b\":{\"type\":\"integer\",\"minimum\":-1.5,\"exclusiveMaximum\":3}},\"required\":[\"b\",\"c\"]}";
+    char err[512];
+    magma_schema_budget budget = {MAGMA_SCHEMA_NODES, MAGMA_SCHEMA_STEPS};
+    magma_json_doc *j = magma_json_parse(ints, strlen(ints), err, sizeof err);
+    magma_schema_doc *d = j ? magma_schema_build(magma_json_root(j), &budget, err, sizeof err) : NULL;
+    const magma_schema *r = d ? magma_schema_root(d) : NULL;
+    failed |= report(r && r->kind == MAGMA_SK_OBJECT && r->n_prop == 2 && !r->prop[0].required && r->prop[1].required &&
+                         r->prop[0].schema->min == 1 && r->prop[0].schema->max == 9 && r->prop[1].schema->min == -1 &&
+                         r->prop[1].schema->max == 2 && r->additional == NULL,
+                     "schema: integer bounds folded, required properties marked, no additional ones");
+    magma_schema_free(d);
+    magma_json_free(j);
+    // nodes nested through references deeper than upstream's limit are refused, 128 levels read:
+    // the root is the first level, d[k] the (k+2)th
+    for (int depth = 126; depth <= 127; depth++) {
+        magma_bytes b = {0};
+        magma_bytes_puts(&b, "{\"d\":[");
+        for (int k = 0; k < depth; k++) {
+            char one[48];
+            snprintf(one, sizeof one, "%s{\"$ref\":\"#/d/%d\"}", k ? "," : "", k + 1);
+            magma_bytes_puts(&b, one);
+        }
+        magma_bytes_puts(&b, ",{\"type\":\"null\"}],\"$ref\":\"#/d/0\"}");
+        j = magma_json_parse(b.p, b.n, err, sizeof err);
+        budget = (magma_schema_budget){MAGMA_SCHEMA_NODES, MAGMA_SCHEMA_STEPS};
+        d = j ? magma_schema_build(magma_json_root(j), &budget, err, sizeof err) : NULL;
+        const int want = depth == 126;
+        failed |= report(want ? d != NULL : !d && strcmp(err, "JSON schema is nested more than 128 levels deep") == 0,
+                         want ? "schema: 128 levels nested through references are read"
+                              : "schema: 129 levels nested through references are refused");
+        magma_schema_free(d);
+        magma_json_free(j);
+        magma_bytes_free(&b);
+    }
+    // work exponential in a small schema's depth is cut at the budget: a type array builds the
+    // object it sits in once per type, here 3 nodes doubled at each of 18 levels, about 786,000
+    // against 262,144; an anyOf of two references to the next level, 24 levels deep, walks 2^24
+    // paths for its types
+    for (int kind = 0; kind < 2; kind++) {
+        magma_bytes b = {0};
+        const int levels = kind ? 24 : 18;
+        if (!kind) {
+            for (int k = 0; k < levels; k++) magma_bytes_puts(&b, "{\"type\":[\"object\",\"object\"],\"properties\":{\"a\":");
+            magma_bytes_puts(&b, "{\"type\":\"string\"}");
+            for (int k = 0; k < levels; k++) magma_bytes_puts(&b, "}}");
+        } else {
+            magma_bytes_puts(&b, "{\"$ref\":\"#/d/0\",\"d\":[");
+            for (int k = 0; k < levels; k++) {
+                char one[96];
+                snprintf(one, sizeof one, "{\"anyOf\":[{\"$ref\":\"#/d/%d\"},{\"$ref\":\"#/d/%d\"}]},", k + 1, k + 1);
+                magma_bytes_puts(&b, one);
+            }
+            magma_bytes_puts(&b, "{\"type\":\"integer\"}]}");
+        }
+        j = magma_json_parse(b.p, b.n, err, sizeof err);
+        budget = (magma_schema_budget){MAGMA_SCHEMA_NODES, MAGMA_SCHEMA_STEPS};
+        d = j ? magma_schema_build(magma_json_root(j), &budget, err, sizeof err) : NULL;
+        unsigned types = 0;
+        const int types_ok = d && magma_schema_types(magma_schema_root(d), &budget, &types, err, sizeof err) == 0;
+        char want[160];
+        if (kind) snprintf(want, sizeof want, "more than %u steps to read one request's schemas", MAGMA_SCHEMA_STEPS);
+        else snprintf(want, sizeof want, ": more than %u schema nodes in one request", MAGMA_SCHEMA_NODES);
+        // the node budget's refusal names the path it was met at, deep in the copies
+        const size_t el = strlen(err), wl = strlen(want);
+        const int one = kind ? d && !types_ok && strcmp(err, want) == 0
+                             : !d && strncmp(err, "JSON schema error at #/type/", 28) == 0 && el > wl &&
+                                   strcmp(err + el - wl, want) == 0;
+        if (!one) fprintf(stderr, "  budget case %d: '%s'\n", kind, err);
+        failed |= report(one, kind ? "schema: a walk of 2^24 paths through references is cut at the budget's steps"
+                                   : "schema: type arrays doubling 18 levels deep are cut at the budget's nodes");
+        magma_schema_free(d);
+        magma_json_free(j);
+        magma_bytes_free(&b);
+    }
+    return failed;
+}
+
+// Feeds pieces (split at '|') to rule name of text followed by tail: 1 taken whole (an empty stack
+// at the end), 0 taken, -1 refused at some piece, -2 when the grammar does not parse.
+static int gbnf_run(const char *text, const char *name, const char *tail, const char *pieces) {
+    char err[256];
+    magma_grammar *g = magma_grammar_parse(text, err, sizeof err);
+    if (!g) return -2;
+    const int64_t r = magma_grammar_rule(g, name, strlen(name));
+    const int64_t rule = r < 0 ? -1 : magma_grammar_then(g, (uint32_t)r, tail, strlen(tail));
+    magma_grammar_pos p;
+    int rc = rule < 0 || magma_grammar_start(g, (uint32_t)rule, &p) != 0 ? -2 : 0;
+    for (const char *c = pieces; rc == 0 && *c;) {
+        magma_utf8_piece(&p.u);
+        for (; *c && *c != '|' && rc == 0; c++) {
+            const int b = magma_grammar_byte(g, &p, (uint8_t)*c);
+            if (b < 0) rc = -1;
+            if (b == 1 && c[1] && c[1] != '|') rc = -1;  // more text after the rule's end
+            if (b == 1) rc = 1;
+        }
+        if (rc >= 0 && !magma_grammar_end_ok(g, &p)) rc = -1;
+        if (rc == 0 && magma_grammar_keep(g, &p) != 0) rc = -2;
+        if (*c == '|') c++;
+        if (rc == 1 && *c) rc = -1;
+    }
+    magma_grammar_free(g);
+    return rc;
+}
+
+// The parse error of text, "" when it parses.
+static const char *gbnf_error(const char *text, char *err, size_t n) {
+    magma_grammar *g = magma_grammar_parse(text, err, n);
+    if (g) err[0] = 0;
+    magma_grammar_free(g);
+    return err;
+}
+
+// GBNF parsed and matched as llama.cpp's llama-grammar.cpp at fac2b15, on
+// cases worked from its source.
+static int test_grammar(void) {
+    int failed = 0;
+    char err[256];
+    // the limits upstream throws at
+    magma_bytes b = {0};
+    int ok = 1;
+    for (int n = 256; n <= 257; n++) {
+        b.n = 0;
+        magma_bytes_puts(&b, "a ::= ");
+        for (int i = 0; i < n; i++) magma_bytes_puts(&b, "(");
+        magma_bytes_puts(&b, "\"x\"");
+        for (int i = 0; i < n; i++) magma_bytes_puts(&b, ")");
+        magma_bytes_put(&b, "", 1);
+        gbnf_error(b.p, err, sizeof err);
+        ok &= n == 256 ? !err[0] : strstr(err, "recursion depth limit exceeded (max 256)") != NULL;
+    }
+    for (int n = 256; n <= 257; n++) {
+        b.n = 0;
+        for (int i = 0; i < n; i++) {
+            char line[64];
+            snprintf(line, sizeof line, "r%d ::= r%d \"x\"\n", i, i + 1);
+            magma_bytes_puts(&b, line);
+        }
+        char last[32];
+        snprintf(last, sizeof last, "r%d ::= \"x\"\n", n);
+        magma_bytes_puts(&b, last);
+        magma_bytes_put(&b, "", 1);
+        gbnf_error(b.p, err, sizeof err);
+        ok &= n == 256 ? !err[0] : strstr(err, "chained more than 256 levels deep") != NULL;
+    }
+    magma_bytes_free(&b);
+    static const struct {
+        const char *text, *err;
+    } bad[] = {
+        {"a ::= \"x\"{2000}", ""},
+        {"a ::= \"x\"{2001}", "number of repetitions exceeds sane defaults"},
+        {"a ::= \"x\"{0,2001}", ""},
+        {"a ::= ((\"x\") \"y\"){1000}", ""},
+        {"a ::= ((\"x\") \"y\"){1001}", "multiplied by the new repetition exceeds sane defaults"},
+        {"a ::= \"x\"{3,2}", "incorrect number of repetitions"},
+        {"a ::= \"x\"{99999999999999999999}", "stoull: out of range"},
+        {"a ::= a \"x\" | \"y\"", "left recursion detected for nonterminal at index 0"},
+        {"a ::= b? a \"x\" | \"y\"\nb ::= \"z\"", "left recursion detected"},
+        {"a ::= b", "Undefined rule identifier 'b'"},
+        {"a ::= <[5]>", "token rules are not supported by this engine"},
+        {"a ::= [\\q]", "unknown escape"},
+        {"a ::= \"\\x4\"", "expecting 2 hex chars"},
+        {"a ::= \"x\" # comment\n# more\nb ::= [^\\n\\]-]+ .", ""},
+        {"", "the grammar has no rules"},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        gbnf_error(bad[i].text, err, sizeof err);
+        const int one = bad[i].err[0] ? strstr(err, bad[i].err) != NULL : !err[0];
+        if (!one) printf("  grammar '%s': '%s'\n", bad[i].text, err);
+        ok &= one;
+    }
+    failed |= report(ok, "grammar: upstream's parse errors and limits (nesting 256, chains 256, repetitions 2000)");
+
+    // verdicts, pieces split at '|'
+#define INT_RULE "a ::= (\"-\" [1-9] [0-9]{0,15} | [0-5])\n"
+    static const struct {
+        const char *text, *pieces;
+        int want;
+    } cases[] = {
+        {INT_RULE, "3\n", 1},
+        {INT_RULE, "3", 0},
+        {INT_RULE, "6", -1},
+        {INT_RULE, "-0", -1},
+        {INT_RULE, "-1234567890123456\n", 1},
+        {INT_RULE, "-12345678901234567", -1},
+        {INT_RULE, "3\n|", 1},
+        {INT_RULE, "33", -1},
+        // left factored: four alternates sharing "a"
+        {"a ::= \"ab\" | \"ac\" | \"ad\" | \"ae\"", "a|d\n", 1},
+        {"a ::= \"ab\" | \"ac\" | \"ad\" | \"ae\"", "af", -1},
+        {"a ::= b | c | d | e\nb ::= \"xb\"\nc ::= \"xc\"\nd ::= \"xd\"\ne ::= \"xe\"", "xe\n", 1},
+        // empty alternates, optional and repeated groups
+        {"a ::= (\"x\" | ) \"y\"*", "yyy\n", 1},
+        {"a ::= (\"x\" | ) \"y\"*", "xx", -1},
+        {"a ::= \"x\"{2,3}", "xxx\n", 1},
+        {"a ::= \"x\"{2,3}", "x\n", -1},
+        {"a ::= \"x\"{2,3}", "xxxx", -1},
+        {"a ::= [^a-c]+", "dz\n", 1},
+        {"a ::= [^a-c]+", "b", -1},
+        {"a ::= . \"!\"", "\xe2\x82\xac!\n", 1},
+        // UTF-8: a piece may end inside a code point its stacks admit
+        {"a ::= [\xc3\xa0-\xc3\xbf] \"x\"", "\xc3|\xa9x\n", 1},
+        {"a ::= [\xc3\xa0-\xc3\xbf] \"x\"", "\xc2", -1},
+        {"a ::= [\\x80-\xc3\xbf] \"x\"", "\xc0", -1},
+        {"a ::= [\\x80-\xc3\xbf] \"x\"", "\xc2", 0},
+        {"a ::= [^x]", "\xe2\x82", 0},
+        // continuation bytes are checked only across pieces, as llama_grammar_decode_utf8
+        {"a ::= [\xc3\x80-\xc3\xbf]", "\xc3" "A\n", 1},
+        {"a ::= [\xc3\x80-\xc3\xbf]", "\xc3|A", -1},
+        {"a ::= [\xc3\x80-\xc3\xbf]", "\x80", -1},
+    };
+    ok = 1;
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        const int got = gbnf_run(cases[i].text, "a", "\n", cases[i].pieces);
+        if (got != cases[i].want) printf("  grammar case %zu: got %d, want %d\n", i, got, cases[i].want);
+        ok &= got == cases[i].want;
+    }
+    failed |= report(ok, "grammar: verdicts on numbers, factored and repeated rules, partial UTF-8, each beside a refusal");
+#undef INT_RULE
+
+    // Qwen4's tool calls hold such values to their parameter's rule
+    static const char tools[] =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"a\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":12},\"b\":{\"enum\":[1.5,true,null]}},"
+        "\"required\":[\"a\"]}}}]";
+    static const struct {
+        const char *spec;
+        int want;
+    } calls[] = {
+        {"\x01\n<function=f>\n<parameter=a>\n12\n</parameter>\n</function>\n\x02", 1},
+        {"\x01\n<function=f>\n<parameter=a>\n13", -1},
+        {"\x01\n<function=f>\n<parameter=a>\n0", -1},
+        {"\x01\n<function=f>\n<parameter=a>\n7\n</parameter>\n<parameter=b>\n1.5\n</parameter>\n</function>\n\x02", 1},
+        {"\x01\n<function=f>\n<parameter=a>\n7\n</parameter>\n<parameter=b>\nnull\n</parameter>\n</function>\n\x02", 1},
+        {"\x01\n<function=f>\n<parameter=a>\n7\n</parameter>\n<parameter=b>\n2", -1},
+        {"\x01\n<function=f>\n<parameter=a>\n7\n</parameter>\n<parameter=b>\n\x01", -1},
+    };
+    magma_json_doc *doc = magma_json_parse(tools, sizeof tools - 1, err, sizeof err);
+    magma_tools t = {0};
+    ok = doc && magma_tools_read(MAGMA_CHAT_QWEN4, magma_json_root(doc), &t, err, sizeof err) == 0 && t.gbnf;
+    for (size_t i = 0; ok && i < sizeof calls / sizeof *calls; i++) {
+        const int got = q4_tc_run(&t, calls[i].spec);
+        if (got != calls[i].want) printf("  grammar call %zu: got %d, want %d\n", i, got, calls[i].want);
+        ok &= got == calls[i].want;
+    }
+    magma_tools_free(&t);
+    magma_json_free(doc);
+    failed |= report(ok, "grammar: Qwen4's calls hold a bounded integer and an enum of a number, true and null");
+    return failed;
+}
+
+// The tool-call grammar and the reply parser on cases worked by hand from the reference build's
+// qwen3-coder parser; each acceptance has a refusal next to it.
+static int test_reply(void) {
+    int failed = 0;
+    char err[256];
+    magma_json_doc *doc = magma_json_parse(REPLY_TOOLS, strlen(REPLY_TOOLS), err, sizeof err);
+    magma_tools t, t4;
+    if (!doc || magma_tools_read(MAGMA_CHAT_QWEN35, magma_json_root(doc), &t, err, sizeof err) != 0) return report(0, err);
+    if (magma_tools_read(MAGMA_CHAT_QWEN4, magma_json_root(doc), &t4, err, sizeof err) != 0) return report(0, err);
+    failed |= report(t.n == 3 && t.tool[0].n_required == 1 && t.tool[0].param[1].types == MAGMA_TY_INTEGER &&
+                         t.tool[1].n_required == 2,
+                     "tools: read with types and required places");
+    const char *call = "<tool_call>\n<function=read_file>\n<parameter=path>\na \"b\".txt\n</parameter>\n"
+                       "<parameter=start_line>\n-12\n</parameter>\n</function>\n</tool_call>";
+    int ok = 1;
+    for (size_t step = 1; step <= 7; step++) ok &= tc_run(&t, call, step) == 1;
+    failed |= report(ok, "grammar: a call fed in pieces of 1 to 7 bytes is accepted and complete");
+    static const struct {
+        const char *text;
+        int want;
+        const char *what;
+    } cases[] = {
+        {"<tool_call>\n<function=read_files>\n", -1, "an unknown tool"},
+        {"<tool_call>\n<function=read>\n</function>\n</tool_call>", 1, "a name that is a prefix of another"},
+        {"<tool_call>\n<function=read_file>\n</function>\n", -1, "a missing required parameter"},
+        {"<tool_call>\n<function=read_file>\n<parameter=start_line>\n", -1, "an optional before the required"},
+        {"<tool_call>\n<function=write_file>\n<parameter=content>\nx\n</parameter>\n<parameter=path>\np\n</parameter>\n"
+         "</function>\n</tool_call>",
+         1, "required parameters in any order"},
+        {"<tool_call>\n<function=write_file>\n<parameter=path>\na\n</parameter>\n<parameter=path>\n", -1,
+         "a required parameter twice"},
+        {"<tool_call>\n<function=read_file>\n<parameter=path>\nx\n</parameter\n</parameter>\n</function>\n", 0,
+         "a string holding a cut delimiter"},
+        {"<tool_call>\n<function=read_file>\n<parameter=path>\nx\n</parameter>\n<parameter=end_line>\n012", -1,
+         "an integer with a leading zero"},
+        {"<tool_call>\n<function=read_file>\n<parameter=path>\nx\n</parameter>\n<parameter=end_line>\n1.5", -1,
+         "a fraction for an integer"},
+        {"<tool_call>\n<function=read_file>\n<parameter=path>\nx\n</parameter>\n<parameter=end_line>\n12345678901234567",
+         -1, "an integer of 17 digits"},
+        {"<tool_call>\n<function=read>\n<parameter=n>\n-0.5e+10\n</parameter>\n<parameter=n>\nnull\n</parameter>\n"
+         "</function>\n</tool_call>",
+         1, "a number, then null, an optional parameter repeated"},
+        {"<tool_call>\n<function=read>\n<parameter=n>\ntrue", -1, "a boolean where none is allowed"},
+        {"<tool_call>\n<function=read>\n</function>\n</tool_call>\n\n \t<tool_call>\n<function=read>\n</function>\n"
+         "</tool_call> ",
+         1, "two calls, spaces between and after"},
+        {"<tool_call>\n<function=read>\n</function>\n</tool_call>  ", -1, "two blanks after a call"},
+        {"<tool_call>\n<function=read>\n</function>\n</tool_call>x", -1, "text after a call"},
+        {"<tool_call>\n<function=read_file>\n<parameter=path>\n\xc3\xa8\x80\n</parameter>\n</function>\n</tool_call>",
+         -1, "a stray continuation byte in a string"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char what[160];
+        snprintf(what, sizeof what, "grammar: %s", cases[i].what);
+        failed |= report(tc_run(&t, cases[i].text, 3) == cases[i].want, what);
+    }
+    t.parallel = 0;
+    failed |= report(tc_run(&t, "<tool_call>\n<function=read>\n</function>\n</tool_call>\n<", 1) == -1,
+                     "grammar: no second call when parallel calls are off");
+    t.parallel = 1;
+
+    failed |= report(reply_is(NULL, "<think>\nwhy\n</think>\n\nHello \n", "why\n", "Hello \n", ""),
+                     "parse: reasoning keeps its last newline, content its trailing space");
+    failed |= report(reply_is(&t, "<think>\nhmm\n</think>\n\nOk.\n\n", "hmm\n", "Ok.\n\n", ""),
+                     "parse: content without calls");
+    failed |= report(reply_is(&t,
+                              "<think>\nr\n</think>\n\nLet me look.\n\n<tool_call>\n<function=read_file>\n"
+                              "<parameter=path>\na \"b\"\n\tc\n</parameter>\n<parameter=start_line>\n3\n</parameter>\n"
+                              "</function>\n</tool_call>\n<tool_call>\n<function=read>\n<parameter=s>\ntrue\n</parameter>\n"
+                              "<parameter=s>\ntrue!\n</parameter>\n</function>\n</tool_call>trailing",
+                              "r\n", "Let me look.\n\n",
+                              "read_file {\"path\":\"a \\\"b\\\"\\n\\tc\",\"start_line\":3};"
+                              "read {\"s\":true,\"s\":\"true!\"};"),
+                     "parse: two calls, raw and string values, text after them dropped");
+    // one required parameter is a plain sequence in llama.cpp's permute: it must come first
+    failed |= report(reply_is(&t,
+                              "<think>\n</think>\n\nOk <tool_call>\n<function=read_file>\n<parameter=start_line>\n3\n"
+                              "</parameter>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>",
+                              "", "Ok ", ""),
+                     "parse: an optional before the only required drops the call");
+    failed |= report(reply_is(&t, "<think>\nlong thought", "long thought", "", ""),
+                     "parse: a reasoning without its end takes the rest");
+    failed |= report(reply_is(&t, "<think>\n\n</think>\n\n<tool_call>\n<function=nope>\n</function>\n</tool_call>", "",
+                              "", ""),
+                     "parse: an unknown tool's call is dropped");
+    failed |= report(reply_is(&t, "<think>\nx</think>ab<tool_c", "x", "ab", ""),
+                     "parse: a cut <tool_call> is held back");
+    failed |= report(reply_is(&t,
+                              "<think>\nx</think><tool_call>\n<function=read_file>\n<parameter=path>\nsrc/a.t\n</param",
+                              "x", "", "read_file {\"path\":\"src/a.t;"),
+                     "parse: a call cut inside a value keeps it unterminated");
+    failed |= report(reply_is(&t, "<think>\nplan<tool_call>\n<function=read>\n</function>\n</tool_call>", "plan", "",
+                              "read {};"),
+                     "parse: <tool_call> ends a reasoning");
+    reply_quiet = 1;
+    failed |= report(!reply_is(&t, "<think>\nwhy\n</think>\n\nHello", "why", "Hello", ""),
+                     "parse: planted trimmed reasoning is caught");
+    reply_quiet = 0;
+    magma_reply r = {0};
+    const char *bad = "<tool_call>\n<function=read_file>\n<parameter=path>\n\xff\n</parameter>\n</function>\n</tool_call>";
+    failed |= report(magma_reply_parse(MAGMA_CHAT_QWEN35, bad, strlen(bad), NULL, 1, &t, &r) == 1,
+                     "parse: invalid UTF-8 in a value fails");
+    magma_reply_free(&r);
+    failed |= report(reply_is(NULL, "<think>\na\xff" "b</think>c", "a\xEF\xBF\xBD" "b", "c", ""),
+                     "parse: invalid UTF-8 in a reasoning reads as U+FFFD");
+    // common_trie::check_at reads code points: one that does not decode after a delimiter's start
+    // ends the match as a partial one, which until takes as the delimiter (PrismML's and upstream's
+    // alike); the reasoning's close then fails there, so the whole text is content
+    failed |= report(reply_is(NULL, "<think>a</\xff" "b", "", "<think>a</\xEF\xBF\xBD" "b", ""),
+                     "parse: a delimiter's start cut by invalid UTF-8 stops a reasoning");
+    failed |= test_reply_qwen4(&t4);
+    failed |= test_reply_qwen4_json();
+    failed |= test_reply_stream(&t, &t4);
+    magma_tools_free(&t);
+    magma_tools_free(&t4);
+    magma_json_free(doc);
+
+    static const char *const refused[] = {
+        "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"properties\":{\"a\":{\"type\":\"object\"}}}}}]",
+        ("[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"properties\":{\"a\":{\"type\":\"integer\","
+         "\"minimum\":1}}}}}]"),
+        "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"properties\":{\"a\":{\"anyOf\":[]}}}}}]",
+    };
+    int all = 1;
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        doc = magma_json_parse(refused[i], strlen(refused[i]), err, sizeof err);
+        all &= doc && magma_tools_read(MAGMA_CHAT_QWEN35, magma_json_root(doc), &t, err, sizeof err) != 0;
+        magma_json_free(doc);
+    }
+    failed |= report(all, "tools: object, constrained integer and anyOf parameters are refused");
+    // Qwen4 reads the schema of the whole parameters, as upstream's foreach_parameter
+    static const struct {
+        const char *params;
+        int n_param;  // -1: refused with err
+        const char *err;
+    } q4[] = {
+        {"{}", 0, NULL},
+        {"null", 0, NULL},
+        {"{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"a\":{}}}]}", 0, NULL},
+        {"{\"properties\":{\"a\":{\"enum\":[\"x\",2]},\"b\":{\"$ref\":\"#/$defs/n\"}},\"$defs\":{\"n\":"
+         "{\"type\":[\"string\",\"null\"]}}}",
+         2, NULL},
+        {"{\"properties\":{\"a\":{\"anyOf\":[]}}}", -1,
+         "tool 'f': JSON schema error at #/properties/a/anyOf: must not be empty"},
+        {"{\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":1}}}", 1, NULL},
+        {"{\"properties\":{\"a\":{\"type\":[\"array\",\"null\"]}}}", 1, NULL},
+    };
+    all = 1;
+    for (size_t i = 0; i < sizeof q4 / sizeof *q4; i++) {
+        char text[512];
+        snprintf(text, sizeof text, "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":%s}}]",
+                 q4[i].params);
+        doc = magma_json_parse(text, strlen(text), err, sizeof err);
+        const int rc = doc ? magma_tools_read(MAGMA_CHAT_QWEN4, magma_json_root(doc), &t, err, sizeof err) : -2;
+        const int one = q4[i].n_param < 0 ? rc == -1 && strcmp(err, q4[i].err) == 0
+                                          : rc == 0 && t.n == 1 && t.tool[0].n_param == (uint32_t)q4[i].n_param;
+        if (!one) fprintf(stderr, "  tools %s: rc %d, '%s'\n", q4[i].params, rc, rc ? err : "");
+        all &= one;
+        if (rc == 0) {
+            if (q4[i].n_param == 2)
+                all &= t.tool[0].param[0].types == (MAGMA_TY_STRING | MAGMA_TY_INTEGER) &&
+                       t.tool[0].param[1].types == (MAGMA_TY_STRING | MAGMA_TY_NULL) && t.tool[0].param[1].schema &&
+                       t.tool[0].param[1].schema->kind == MAGMA_SK_REF;
+            magma_tools_free(&t);
+        }
+        magma_json_free(doc);
+    }
+    failed |= report(all, "tools: Qwen4's read through the parameters' schema, upstream's refusals passed on");
+
+    // Qwen4's grammar of the values that cannot be strings, byte for byte as upstream's converter
+    // writes it
+#define SPACE_RULE "space ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\n"
+#define STRING_RULES "char ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\n"
+    static const struct {
+        const char *v, *grammar, *warnings;
+    } conv[] = {
+        {"{\"type\":\"integer\",\"minimum\":-10,\"maximum\":10}",
+         SPACE_RULE "tool-0-arg-0-schema ::= (\"-\" ([0-9] | \"10\") | [0-9] | \"10\")\n", ""},
+        {"{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"string\"}},\"required\":[\"a\"]}",
+         STRING_RULES "integer ::= (\"-\"? integral-part)\nintegral-part ::= [0] | [1-9] [0-9]{0,15}\n" SPACE_RULE
+         "string ::= \"\\\"\" char* \"\\\"\"\ntool-0-arg-0-schema ::= \"{\" space tool-0-arg-0-schema-a-kv ( \",\" space "
+         "( tool-0-arg-0-schema-b-kv ) )? space \"}\"\ntool-0-arg-0-schema-a-kv ::= \"\\\"a\\\"\" space \":\" space "
+         "integer\ntool-0-arg-0-schema-b-kv ::= \"\\\"b\\\"\" space \":\" space string\n",
+         ""},
+        {"{\"type\":\"array\",\"items\":{\"type\":\"string\",\"pattern\":\"^(?=x)a$\"}}",
+         STRING_RULES SPACE_RULE "string ::= \"\\\"\" char* \"\\\"\"\ntool-0-arg-0-schema ::= \"[\" space "
+         "(tool-0-arg-0-schema-item (\",\" space tool-0-arg-0-schema-item)*)? space \"]\"\ntool-0-arg-0-schema-item ::= "
+         "string\n",
+         "pattern ^(?=x)a$ is not supported (unsupported group syntax), accepting any string"},
+        // nlohmann's dump of a double, as the grammar quotes a constant
+        {"{\"const\":1000000000000000.0}", SPACE_RULE "tool-0-arg-0-schema ::= \"1e+15\"\n", ""},
+        {"{\"const\":-0.0}", SPACE_RULE "tool-0-arg-0-schema ::= \"-0.0\"\n", ""},
+        {"{\"const\":100.0}", SPACE_RULE "tool-0-arg-0-schema ::= \"100.0\"\n", ""},
+        {"{\"const\":1e-05}", SPACE_RULE "tool-0-arg-0-schema ::= \"1e-05\"\n", ""},
+    };
+#undef SPACE_RULE
+#undef STRING_RULES
+    all = 1;
+    for (size_t i = 0; i < sizeof conv / sizeof *conv; i++) {
+        char text[1024];
+        snprintf(text, sizeof text,
+                 "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":"
+                 "{\"v\":%s},\"required\":[\"v\"]}}}]",
+                 conv[i].v);
+        doc = magma_json_parse(text, strlen(text), err, sizeof err);
+        const int rc = doc ? magma_tools_read_unguarded(MAGMA_CHAT_QWEN4, magma_json_root(doc), &t, err, sizeof err) : -2;
+        const int one = rc == 0 && t.n == 1 && t.tool[0].n_param == 1 && t.tool[0].param[0].start &&
+                        !strcmp(t.tool[0].param[0].start, "tool-0-arg-0-schema") &&
+                        t.grammar.n == strlen(conv[i].grammar) && !memcmp(t.grammar.p, conv[i].grammar, t.grammar.n) &&
+                        t.warnings.n == strlen(conv[i].warnings) &&
+                        !memcmp(t.warnings.p, conv[i].warnings, t.warnings.n);
+        if (!one)
+            fprintf(stderr, "  grammar of %s: rc %d, '%s', '%.*s'\n", conv[i].v, rc, rc ? err : "",
+                    rc ? 0 : (int)t.grammar.n, rc ? "" : t.grammar.p);
+        all &= one;
+        if (rc == 0) magma_tools_free(&t);
+        magma_json_free(doc);
+    }
+    failed |= report(all, "tools: Qwen4's GBNF of non-string values as upstream's converter, warnings and constants too");
+
+    // Optional properties cost linear work (upstream walks every suffix of them again): 3000 of them
+    // pass; property names of 10000 characters 40 levels deep, a grammar of about 30 MB upstream, are
+    // refused by the request's step budget
+    magma_bytes big = {0};
+    int oom = magma_bytes_puts(&big, "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\","
+                                     "\"properties\":{\"v\":{\"type\":\"object\",\"properties\":{");
+    for (int k = 0; k < 3000 && !oom; k++) {
+        char prop[48];
+        snprintf(prop, sizeof prop, "%s\"p%d\":{\"type\":\"null\"}", k ? "," : "", k);
+        oom = magma_bytes_puts(&big, prop);
+    }
+    oom = oom || magma_bytes_puts(&big, "}}},\"required\":[\"v\"]}}}]");
+    doc = oom ? NULL : magma_json_parse(big.p, big.n, err, sizeof err);
+    int rc = doc ? magma_tools_read_unguarded(MAGMA_CHAT_QWEN4, magma_json_root(doc), &t, err, sizeof err) : -2;
+    int wide = rc == 0 && t.grammar.n > 3000 * 30;
+    if (rc == 0) magma_tools_free(&t);
+    magma_json_free(doc);
+    big.n = 0;
+    oom = magma_bytes_puts(&big, "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\","
+                                 "\"properties\":{\"v\":");
+    char *name = malloc(10001);
+    oom = oom || !name;
+    if (name) {
+        memset(name, 'k', 10000);
+        name[10000] = 0;
+    }
+    for (int k = 0; k < 40 && !oom; k++) {
+        name[0] = (char)('a' + k % 26);
+        oom = magma_bytes_puts(&big, "{\"type\":\"object\",\"properties\":{\"") || magma_bytes_puts(&big, name) ||
+              magma_bytes_puts(&big, "\":");
+    }
+    oom = oom || magma_bytes_puts(&big, "{\"type\":\"integer\"}");
+    for (int k = 0; k < 40 && !oom; k++) oom = magma_bytes_puts(&big, "}}");
+    oom = oom || magma_bytes_puts(&big, "},\"required\":[\"v\"]}}}]");
+    free(name);
+    doc = oom ? NULL : magma_json_parse(big.p, big.n, err, sizeof err);
+    rc = doc ? magma_tools_read_unguarded(MAGMA_CHAT_QWEN4, magma_json_root(doc), &t, err, sizeof err) : -2;
+    char want[96];
+    snprintf(want, sizeof want, "more than %u steps to read one request's schemas", MAGMA_SCHEMA_STEPS);
+    const int deep = rc == -1 && !strcmp(err, want);
+    if (rc == 0) magma_tools_free(&t);
+    magma_json_free(doc);
+    magma_bytes_free(&big);
+    if (!wide || !deep) fprintf(stderr, "  schema work: 3000 optional %d, long names deep %d ('%s')\n", wide, deep, err);
+    failed |= report(wide && deep, "tools: 3000 optional properties convert, a grammar over the step budget is refused");
+    return failed;
+}
+
+// A client for test_http on its own thread: sends msg (a byte every gap_s seconds when gap_s > 0),
+// half-closes when asked, then reads until the server closes or half a second passes.
+typedef struct {
+    int port;
+    const char *msg;
+    double gap_s;
+    int half_close;
+    int status;  // the response's status, 0 when none came
+    int closed;  // the server closed the connection within the wait
+} http_client;
+
+static void *http_client_run(void *p) {
+    http_client *c = p;
+    const int fd = socket(AF_INET, SOCK_STREAM, 0), on = 1;
+    if (fd < 0) return NULL;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)c->port)};
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) == 0) {
+        const size_t n = strlen(c->msg);
+        for (size_t i = 0; i < n;) {
+            const ssize_t w = write(fd, c->msg + i, c->gap_s > 0 ? 1 : n - i);
+            if (w <= 0) break;  // the server has closed
+            i += (size_t)w;
+            if (c->gap_s > 0) nanosleep(&(struct timespec){0, (long)(c->gap_s * 1e9)}, NULL);
+        }
+        if (c->half_close) shutdown(fd, SHUT_WR);
+        char buf[4096], sink[512];
+        size_t got = 0;
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        while (poll(&pfd, 1, 500) > 0) {
+            const ssize_t r = got < sizeof buf - 1 ? read(fd, buf + got, sizeof buf - 1 - got) : read(fd, sink, sizeof sink);
+            if (r <= 0) {  // end of stream, or a reset after the server closed with bytes unread
+                c->closed = 1;
+                break;
+            }
+            if (got < sizeof buf - 1) got += (size_t)r;
+        }
+        buf[got] = 0;
+        sscanf(buf, "HTTP/1.1 %d", &c->status);
+    }
+    close(fd);
+    return NULL;
+}
+
+// The HTTP layer's guards on a real loopback socket: only
+// loopback addresses are listened on; Host must name the server (DNS rebinding); POST bodies must
+// be JSON (cross-site posts); a failed request releases its connection and body; the read deadline
+// covers the whole request, so a client sending a byte at a time is cut, where a timeout per read
+// would wait for it. The first two cases are the controls: a held connection is seen open, a good
+// request is read whole.
+static int test_http(void) {
+    char err[256];
+    magma_http_server srv;
+    int failed = report(magma_http_listen(&srv, "0.0.0.0", 0, 1, err, sizeof err) != 0 && strstr(err, "loopback"),
+                        "http: a non-loopback address is refused");
+    if (magma_http_listen(&srv, "127.0.0.1", 0, 1, err, sizeof err) != 0) return report(0, err);
+    const int p = srv.port;
+    static const struct {
+        const char *fmt;  // %d: the port
+        int rc, status;   // status -1: not checked (a reset may swallow the answer)
+        double gap_s;
+        int half_close;
+        const char *what;
+        int docker;  // srv.docker for the case (serve --docker)
+    } cases[] = {
+        {"GET /health HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n", 1, 0, 0, 0,
+         "http: a request to the address is read, its connection held until answered", 0},
+        {"POST /tokenize HTTP/1.1\r\nHost: localhost:%d\r\nContent-Type: application/json; charset=utf-8\r\n"
+         "Content-Length: 2\r\n\r\n{}", 1, 0, 0, 0, "http: a JSON POST to localhost is read with its body", 0},
+        {"GET /v1/models HTTP/1.1\r\nHost: host.docker.internal:%d\r\n\r\n", 1, 0, 0, 0,
+         "http: with --docker, a request from a Docker container, Host host.docker.internal, is read", 1},
+        {"GET /v1/models HTTP/1.1\r\nHost: host.docker.internal:%d\r\n\r\n", -1, 400, 0, 0,
+         "http: without --docker, Host host.docker.internal is refused (a hostile network's DNS rebinding)", 0},
+        {"GET /health HTTP/1.1\r\nHost: rebound.example:%d\r\n\r\n", -1, 400, 0, 0,
+         "http: a Host of another name is refused (DNS rebinding)", 1},
+        {"GET /health HTTP/1.1\r\nHost: host.docker.internal.rebound.example:%d\r\n\r\n", -1, 400, 0, 0,
+         "http: with --docker, a name that only starts with host.docker.internal is refused", 1},
+        {"GET /health HTTP/1.1\r\nHost: 127.0.0.1:%d0\r\n\r\n", -1, 400, 0, 0, "http: a Host with another port is refused", 0},
+        {"GET /health HTTP/1.0\r\nX-Port: %d\r\n\r\n", -1, 400, 0, 0, "http: a request without Host is refused", 0},
+        {"POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}", -1,
+         415, 0, 0, "http: a text/plain POST is refused (cross-site posts)", 0},
+        {"POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Length: 2\r\n\r\n{}", -1, 415, 0, 0,
+         "http: a POST without Content-Type is refused", 0},
+        {"POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/jsonx\r\nContent-Length: 2\r\n\r\n{}",
+         -1, 415, 0, 0, "http: application/jsonx is not JSON", 0},
+        {"POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{\"a",
+         -1, 0, 0, 1, "http: a body cut short releases the connection and the body", 0},
+        {"GET /health HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUser-Agent: one byte at a time\r\n\r\n", -1, -1, 0.05, 0,
+         "http: a client sending a byte at a time is cut at the request's deadline", 0},
+    };
+    int gone_ok = 1, gone_seen = 0, gone_want = 0;  // gone_want: the cases read whole, each looked at
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) gone_want += cases[i].rc == 1;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char msg[512];
+        snprintf(msg, sizeof msg, cases[i].fmt, p);
+        http_client c = {.port = p, .msg = msg, .gap_s = cases[i].gap_s, .half_close = cases[i].half_close};
+        pthread_t th;
+        if (pthread_create(&th, NULL, http_client_run, &c) != 0) {
+            failed |= report(0, "http: client thread");
+            continue;
+        }
+        magma_http_req r;
+        srv.docker = cases[i].docker;
+        const double t0 = now();
+        const int rc = magma_http_next(&srv, &r, err, sizeof err);
+        const double took = now() - t0;
+        int ok = rc == cases[i].rc;
+        if (rc == 1) {
+            // The client waits for the answer, then closes when its wait ends (magma_http_gone).
+            // Its close reaches the server a moment later: the look waits for it.
+            gone_ok &= !magma_http_gone(&r);
+            pthread_join(th, NULL);
+            poll(&(struct pollfd){.fd = r.fd, .events = POLLIN}, 1, 1000);
+            gone_ok &= magma_http_gone(&r);
+            gone_seen++;
+            ok &= !c.closed && (i != 1 || (r.body && r.body_n == 2 && strcmp(r.body, "{}") == 0));
+            magma_http_done(&r);
+        } else {
+            ok &= r.fd == -1 && !r.body;
+            pthread_join(th, NULL);
+            ok &= c.closed && (cases[i].status < 0 || c.status == cases[i].status);
+        }
+        if (cases[i].gap_s > 0) ok &= took < 1.5;
+        failed |= report(ok, cases[i].what);
+    }
+    failed |= report(gone_ok && gone_seen == gone_want, "http: a client waiting for its answer is open, one that closed is gone");
+    magma_http_close(&srv);
+    return failed;
+}
+
+// The thermal state a check plants with the rule on it, and the power assertion as the system
+// lists it.
+static int test_thermal_awake(void) {
+    static const struct {
+        const char *text;
+        int state, cool;
+    } cases[] = {{"0", 0, 1}, {"1", 1, 1}, {"2", 2, 0}, {"3", 3, 0}, {"4", -1, 0}, {"", -1, 0}};
+    const char *dir = getenv("TMPDIR");
+    char path[1024], err[256];
+    snprintf(path, sizeof path, "%s/magma-thermal-XXXXXX", dir && *dir ? dir : "/tmp");
+    const int fd = mkstemp(path);
+    int ok = fd >= 0 && setenv("MAGMA_THERMAL_FILE", path, 1) == 0;
+    for (size_t i = 0; ok && i < sizeof cases / sizeof *cases; i++) {
+        const size_t n = strlen(cases[i].text);
+        ok = ftruncate(fd, 0) == 0 && pwrite(fd, cases[i].text, n, 0) == (ssize_t)n;
+        const int s = magma_thermal_state();
+        ok = ok && s == cases[i].state && magma_thermal_cool(s) == cases[i].cool &&
+             (magma_thermal_name(s) != NULL) == (s >= 0);
+    }
+    unsetenv("MAGMA_THERMAL_FILE");
+    if (fd >= 0) {
+        close(fd);
+        unlink(path);
+    }
+    const int real = magma_thermal_state();
+    int failed = report(ok && real >= 0 && real <= 3,
+                        "thermal: a planted state is read, nominal and fair alone are cool, the system's own without one");
+
+    const int before = magma_awake_held();
+    const int took = magma_awake_begin("magma: self test", err, sizeof err) == 0 &&
+                     magma_awake_begin("magma: self test", err, sizeof err) == 0;
+    const int during = magma_awake_held();
+    magma_awake_end();
+    const int after = magma_awake_held();
+    magma_awake_end();
+    failed |= report(!before && took && during && !after,
+                     "awake: the system lists the assertion while it is held, taken twice and released once");
+    return failed;
+}
+
+// magma_read_aligned on an uncached file of 3 blocks and 801 bytes: slices off the block grid at
+// one end or both, one on it, one ending with the file inside its last block, and one a byte past
+// the end, each against the bytes written and with the byte after the slice left alone.
+static int test_read_aligned(void) {
+    enum { SIZE = 3 * MAGMA_READ_BLOCK + 801 };
+    static const struct {
+        uint64_t off, len;
+        int err;
+    } cases[] = {{800, 8192, 0}, {4095, 2, 0},  {4096, 4096, 0},      {0, 100, 0},
+                 {12000, 1089, 0}, {0, SIZE, 0}, {12000, 1090, EIO}, {SIZE, 1, EIO}};
+    const char *dir = getenv("TMPDIR");
+    char path[1024];
+    snprintf(path, sizeof path, "%s/magma-read-XXXXXX", dir && *dir ? dir : "/tmp");
+    const int fd = mkstemp(path);
+    uint8_t *want = malloc(SIZE), *got = malloc(SIZE + 1);
+    void *bounce = NULL;
+    int ok = fd >= 0 && want && got &&
+             posix_memalign(&bounce, MAGMA_READ_PAGE, (size_t)magma_read_aligned_bytes(SIZE)) == 0;
+    if (ok) {
+        for (uint32_t i = 0; i < SIZE; i++) want[i] = (uint8_t)(i * 131 + (i >> 8));
+        ok = pwrite(fd, want, SIZE, 0) == SIZE && fcntl(fd, F_NOCACHE, 1) != -1;
+    }
+    ok = ok && magma_read_aligned_bytes(1) == 3 * MAGMA_READ_BLOCK && magma_read_aligned_bytes(4096) == 3 * MAGMA_READ_BLOCK &&
+         magma_read_aligned_bytes(4097) == 4 * MAGMA_READ_BLOCK;
+    for (size_t i = 0; ok && i < sizeof cases / sizeof *cases; i++) {
+        memset(got, 0xa5, SIZE + 1);
+        const int e = magma_read_aligned(fd, got, cases[i].len, cases[i].off, bounce);
+        ok = e == cases[i].err && (e || memcmp(got, want + cases[i].off, (size_t)cases[i].len) == 0) &&
+             got[e ? 0 : cases[i].len] == 0xa5;
+    }
+    if (fd >= 0) {
+        close(fd);
+        unlink(path);
+    }
+    free(want);
+    free(got);
+    free(bounce);
+    return report(ok, "aligned read: slices off the block grid, on it and ending with the file read back whole, "
+                      "one past the end refused, nothing written after a slice");
+}
+
+// Anthropic's Messages request as the OpenAI chat body, against bodies written out
+// from llama-server's server_chat_convert_anthropic_to_oai (llama.cpp b3f8560): the billing header's
+// stamp, the system blocks joined, a string content passed whole, thinking, text and tool_use blocks
+// as one message followed by the tool_result blocks, max_tokens' default, extra_params over the
+// converted members; and the refusals.
+static int test_anthropic(void) {
+    static const struct {
+        const char *in, *out;  // out NULL: refused, with the message
+        const char *err;
+    } cases[] = {
+        {"{\"model\":\"m\",\"max_tokens\":64,\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: "
+         "cc_version=1.0.0.abc; cc_entrypoint=cli; cch=12345;\"},{\"type\":\"text\",\"text\":\"You are Claude Code.\","
+         "\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":"
+         "\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"plan\",\"signature\":\"s\"},{\"type\":\"text\","
+         "\"text\":\"ok\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{\"path\":\"a\",\"n\":2}}]},"
+         "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"text\","
+         "\"text\":\"A\"},{\"type\":\"text\",\"text\":\"B\"}]},{\"type\":\"text\",\"text\":\"next\"}]}],\"tools\":[{\"name\":"
+         "\"Read\",\"description\":\"reads\",\"input_schema\":{\"type\":\"object\"}}],\"tool_choice\":{\"type\":\"auto\"},"
+         "\"stream\":true,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1024},\"metadata\":{\"user_id\":\"u\"}}",
+         "{\"messages\":[{\"role\":\"system\",\"content\":\"x-anthropic-billing-header: cc_version=1.0.0.abc; "
+         "cc_entrypoint=cli; cch=fffff;You are Claude Code.\"},{\"role\": \"user\", \"content\": \"hi\"},{\"role\":"
+         "\"assistant\",\"content\":\"ok\",\"tool_calls\":[{\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":"
+         "\"Read\",\"arguments\":\"{\\\"path\\\": \\\"a\\\", \\\"n\\\": 2}\"}}],\"reasoning_content\":\"plan\"},{\"role\":"
+         "\"user\",\"content\":\"next\"},{\"role\":\"tool\",\"tool_call_id\":\"t1\",\"content\":\"AB\"}],\"tools\":[{\"type\":"
+         "\"function\",\"function\":{\"name\":\"Read\",\"description\":\"reads\",\"parameters\":{\"type\": \"object\"}}}],"
+         "\"tool_choice\":\"auto\",\"max_tokens\":64,\"stream\":true,\"thinking_budget_tokens\":1024}",
+         NULL},
+        {"{\"messages\":[{\"role\":\"assistant\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},"
+         "{\"type\":\"text\",\"text\":\"b\"}]}],\"stop_sequences\":[],\"extra_params\":{\"seed\":7,\"max_tokens\":9},"
+         "\"output_config\":{\"effort\":\"high\"},\"thinking\":{\"type\":\"adaptive\"}}",
+         "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":"
+         "\"b\"}]}],\"stop\":[],\"reasoning_effort\":\"high\",\"seed\":7,\"max_tokens\":9}",
+         NULL},
+        {"{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"x\",\"name\":\"f\"}]},"
+         "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"x\"}]}],\"tool_choice\":{\"type\":"
+         "\"tool\",\"name\":\"f\"}}",
+         "{\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"x\",\"type\":\"function\","
+         "\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"x\",\"content\":\"\"}],"
+         "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}},\"max_tokens\":4096}",
+         NULL},
+        // an image whose source llama-server does not read is dropped, as there
+        {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"file\"}},{\"type\":"
+         "\"text\",\"text\":\"t\"}]}]}",
+         "{\"messages\":[{\"role\":\"user\",\"content\":\"t\"}],\"max_tokens\":4096}", NULL},
+        {"{\"model\":\"m\"}", NULL, "'messages' is required"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\","
+         "\"media_type\":\"image/png\",\"data\":\"AA==\"}}]}]}",
+         NULL, "image content is not supported by this engine"},
+        {"{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"x\",\"content\":"
+         "[{\"type\":\"tool_reference\",\"tool_name\":\"f\"}]}]}]}",
+         NULL, "tool_reference content is not supported by this engine"},
+        {"{\"messages\":[],\"tools\":[{\"name\":\"f\",\"defer_loading\":true}]}", NULL,
+         "deferred tools (defer_loading) are not supported by this engine"},
+        {"{\"messages\":[],\"tools\":[{\"name\":\"f\",\"defer_loading\":\"yes\"}]}", NULL,
+         "Expected 'defer_loading' to be a boolean"},
+    };
+    int ok = 1;
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        char err[256] = "", perr[160];
+        magma_bytes out = {0};
+        magma_json_doc *d = magma_json_parse(cases[i].in, strlen(cases[i].in), perr, sizeof perr);
+        const int rc = d ? magma_anthropic_request(magma_json_root(d), &out, err, sizeof err) : -3;
+        const int good = cases[i].out ? rc == 0 && out.n == strlen(cases[i].out) && !memcmp(out.p, cases[i].out, out.n)
+                                      : rc == -1 && !strcmp(err, cases[i].err);
+        if (!good) {
+            printf("  anthropic case %zu: rc %d, %s\n  got  %.*s\n", i, rc, err, (int)out.n, out.p ? out.p : "");
+            ok = 0;
+        }
+        magma_bytes_free(&out);
+        magma_json_free(d);
+    }
+    return report(ok, "anthropic: Messages requests as llama-server converts them, the billing header's stamp, "
+                      "the refusals");
+}
+
+int magma_selftest(void) {
+    int failed = test_sampler();
+    failed |= test_anthropic();
+    failed |= test_schema();
+    failed |= test_grammar();
+    failed |= test_reply();
+    failed |= test_http();
+    failed |= test_limit();
+    failed |= test_wired();
+    failed |= test_mem_lock();
+    failed |= test_thermal_awake();
+    failed |= test_profile();
+    failed |= test_budget();
+    failed |= test_draft();
+    failed |= test_top_scan();
+    failed |= test_sample_scan();
+    failed |= test_gguf();
+    failed |= test_tokenizer();
+    failed |= test_ranges();
+    failed |= test_cache();
+    failed |= test_cache_admit();
+    failed |= test_cache_take();
+    failed |= test_cache_prefetch();
+    failed |= test_cache_uses();
+    failed |= test_cache_lend();
+    failed |= test_cache_split();
+    failed |= test_cache_resize();
+    failed |= test_cache_empty();
+    failed |= test_read_aligned();
+    failed |= test_quant();
+    failed |= test_kld();
+    failed |= test_gpu();
+    failed |= test_mma();
+    failed |= test_timing();
+    failed |= test_commit_wait();
+    failed |= test_guess_take();
+    failed |= test_ahead_fit_header();
+    failed |= test_states_crc();
+    failed |= test_states_uses();
+    failed |= test_pause();
+    failed |= test_argmax();
+    failed |= test_causal_mask();
+    failed |= test_rms_norm_gate();
+    failed |= test_conv_l2();
+    failed |= test_gdn_scan();
+    failed |= test_mm_id_map();
+    failed |= test_mm_id_swiglu();
+    failed |= test_mm_id_h();
+    failed |= test_qsa_batch();
+    failed |= test_guards();
+    printf("selftest: %s\n", failed ? "FAILED" : "passed");
+    return failed;
+}
