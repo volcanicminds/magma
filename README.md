@@ -41,6 +41,14 @@ engine/build/magma selftest
 # Measure this Mac, about 40 seconds (required, once)
 engine/build/magma profile models/Qwen4-35B-A3B-IQ2_S.gguf
 
+# Size the expert cache for this model, about 3 minutes; removes a warning of serve (optional)
+M=models/Qwen4-35B-A3B-IQ2_S.gguf
+head -c 12000 engine/src/main.c > models/sample.txt
+engine/build/magma tokenize $M models/sample.txt models/sample.ids
+{ printf 'magma-stream 1\nturn 0 -1 %d\n' $(wc -w < models/sample.ids); cat models/sample.ids; } > models/sample.stream
+engine/build/magma replay $M models/sample.stream models/sample.trace
+engine/build/magma recommend $M models/sample.trace models/sample.ids
+
 # Start the server on http://127.0.0.1:8080, change --port if you like (required)
 engine/build/magma serve models/Qwen4-35B-A3B-IQ2_S.gguf --port 8080
 ```
