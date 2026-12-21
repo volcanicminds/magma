@@ -15,7 +15,7 @@ The engine serves an OpenAI-compatible API and an Anthropic-compatible one on th
 ## Build
 
 ```sh
-git clone <repository URL> magma
+git clone https://github.com/volcanicminds/magma.git magma
 cd magma
 make -C engine
 ```
