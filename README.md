@@ -24,16 +24,23 @@ Both engines write slightly different texts, so magma was made to decode Splash'
 ## Quick start
 
 ```sh
-# Build
+# Install with Homebrew
+brew tap volcanicminds/magma https://github.com/volcanicminds/magma
+brew install volcanicminds/magma/magma
+
+# Prepare a model
+magma setup
+
+# Start its server on http://127.0.0.1:8080
+magma serve
+```
+
+Or build it from source, and write `engine/build/magma` wherever this page says `magma`:
+
+```sh
 git clone https://github.com/volcanicminds/magma.git
 cd magma
 make -C engine
-
-# Prepare a model
-engine/build/magma setup
-
-# Start its server on http://127.0.0.1:8080
-engine/build/magma serve
 ```
 
 `setup` asks which model to use, one already on the Mac or a download (Qwen4-35B-A3B, 24.5 GB, or Ornith-1.5-35B-A3B, 11.5 GB), and where to put it. It then takes every step that makes the model faster, about 5 minutes after the download: it aligns the file, adds the drafter, measures the Mac, fits the read-ahead's matrices and sizes the expert cache. It ends with the server's memory, context, port and prompt states, which keep the last conversations on disk, 4 GB at most, so that one that comes back does not wait for its prompt. Enter takes the answer in brackets, and `setup --yes` takes them all.
@@ -54,8 +61,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 - **Where things are.** Everything magma makes is in `~/.magma` (`MAGMA_HOME` names another folder), the downloads too unless you name another place. Models are looked for in `~/.magma/models`, `models/`, `~/.lmstudio/models` and `~/.ollama/models`, or in `MAGMA_MODEL_DIRS`. A model of yours is never changed: magma works on an aligned copy, if you want one.
 - **Moving the folder.** The binary finds its files from its own place, so the clone can be moved. To install it elsewhere, copy `engine/build/magma` to `<folder>/bin`, and `engine/kernels` and `engine/text` to `<folder>/share/magma/`.
 - **Wired memory limit.** If you change `iogpu.wired_limit_mb`, which resets at reboot, set it back or run `setup` again and have the measures repeated.
-- **Checking the engine.** `engine/build/magma selftest` runs its tests on this Mac.
-- **Removing it.** `engine/build/magma uninstall` deletes what magma made in `~/.magma` and asks before deleting a model it downloaded; then delete the clone.
+- **Checking the engine.** `magma selftest` runs its tests on this Mac.
+- **Removing it.** `magma uninstall` deletes what magma made in `~/.magma`, asks before deleting a model it downloaded and removes the Homebrew program; a clone is yours to delete. `brew uninstall magma` alone leaves `~/.magma`, tens of GB with a model.
 
 ## More than one model
 
@@ -68,8 +75,6 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 | `magma add <gguf> [<name>] [options]` | adds a model as it is, with the server options given |
 | `magma rm <name>` | removes a model and the files made for it |
 | `magma serve [<name or gguf>] [options]` | starts the server on a model with its options; those given here win |
-
-`magma` stands for `engine/build/magma` here and below.
 
 ## API
 
@@ -86,7 +91,7 @@ Qwen4 thinks before it answers; `"chat_template_kwargs": {"enable_thinking": fal
 
 ## Main server options
 
-`engine/build/magma help serve` lists them all.
+`magma help serve` lists them all.
 
 | Option | Effect |
 | --- | --- |
@@ -101,7 +106,7 @@ Qwen4 thinks before it answers; `"chat_template_kwargs": {"enable_thinking": fal
 Claude Code needs a context of at least 65,536 tokens. Start the server in a terminal of its own, then Claude Code in another:
 
 ```sh
-engine/build/magma serve --port 8080 -c 65536
+magma serve --port 8080 -c 65536
 ```
 
 ```sh
