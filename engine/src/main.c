@@ -1969,8 +1969,8 @@ static int cmd_kl(const char *path, const char *base_path, uint32_t max_chunks, 
 #define PREFILL_CHECK_SPEED_RUNS 5
 
 // The token mixer state of every layer copied as f32, for magma prefillcheck: per layer the
-// convolution window, delta rule state, keys and values (magma_fwd_mixer); qwen4exp's indexer keys
-// and pooled keys (magma_fwd_qsa) and, on its layer, the n-gram convolution's history
+// convolution window, delta rule state, keys and values (magma_fwd_mixer); qwen4exp's indexer keys,
+// the last positions' it holds, and pooled keys (magma_fwd_qsa) and, on its layer, the n-gram convolution's history
 // (magma_fwd_ngram); NULL where absent. The n-gram block's token history, which must match exactly.
 enum { MIXER_KINDS = 7 };
 typedef struct {
@@ -3392,7 +3392,7 @@ static int mtp_cells_check(engine *e, const uint32_t *ids, uint32_t n, uint32_t 
         rc = -1;
     if (rc && hs && tok) fprintf(stderr, "the MTP draft's cells: the forward gave no state or no cells\n");
     const uint64_t kv = rc ? 0 : s.kv_n / pos, ik = hp->idx_head_dim, np = q4 ? pos / hp->idx_pool : 0;
-    const size_t len[4] = {(size_t)pos * kv, (size_t)pos * kv, q4 ? (size_t)pos * ik : 0, (size_t)np * ik};
+    const size_t len[4] = {(size_t)pos * kv, (size_t)pos * kv, q4 ? (size_t)q.n_raw * ik : 0, (size_t)np * ik};
     for (int t = 0; t < 4 && !rc; t++) {
         if (!len[t]) continue;
         const _Float16 *src[4] = {s.k, s.v, q.raw, q.pooled};
@@ -3432,7 +3432,7 @@ static int mtp_cells_check(engine *e, const uint32_t *ids, uint32_t n, uint32_t 
             printf("%s%s %llu of %llu halves differ", t ? ", " : "", name[t], (unsigned long long)d,
                    (unsigned long long)len[t]);
             if (d) {
-                printf(" (from %s %llu)", t == 3 ? "pool" : "position", (unsigned long long)first);
+                printf(" (from %s %llu)", t == 3 ? "pool" : t == 2 ? "ring row" : "position", (unsigned long long)first);
                 rc = 1;
             }
         }
@@ -4165,6 +4165,137 @@ static int cmd_stepcheck(const char *path, const char *ids_path) {
     free(ids);
     engine_close(&e);
     return ok && n_diff == 0 && n_pick_diff == 0 ? 0 : 1;
+}
+
+// The bytes of a state in memory, for magma_fwd_state_write and magma_fwd_state_read.
+typedef struct {
+    uint8_t *p;
+    uint64_t at, len;
+} mem_state;
+
+static int mem_put(void *ctx, void *p, uint64_t n) {
+    mem_state *s = ctx;
+    if (n > s->len - s->at) return -1;
+    memcpy(s->p + s->at, p, n);
+    s->at += n;
+    return 0;
+}
+
+static int mem_get(void *ctx, void *p, uint64_t n) {
+    mem_state *s = ctx;
+    if (n > s->len - s->at) return -1;
+    memcpy(p, s->p + s->at, n);
+    s->at += n;
+    return 0;
+}
+
+// magma restorecheck: a state taken back leaves nothing behind. From each prefix, at every place in
+// one of qwen4exp's indexer pools, a prompt of RESTORE_NEXT tokens and RESTORE_STEPS single ones run
+// three times: straight on; after a prompt of RESTORE_OVER tokens written over the raw indexer keys
+// the forward holds and a restore; and after the caches are poisoned and the state read back from the
+// bytes a state file holds. The logits, and after the prompt the pooled keys of every attention layer
+// and of the MTP draft where the model has one, must equal the first run's bit for bit. Exit 1 on any
+// difference.
+#define RESTORE_NEXT 6
+#define RESTORE_STEPS 4
+#define RESTORE_OVER 2100  // past the raw keys' ring, a micro-batch and a pool
+static int cmd_restorecheck(const char *path, const char *ids_path) {
+    static const uint32_t prefixes[] = {30, 2302, 2303, 2304, 2305};
+    enum { N_PREFIX = sizeof prefixes / sizeof prefixes[0], RUNS = 3, ROWS = 1 + RESTORE_STEPS };
+    static const char *const run_name[RUNS] = {"straight on", "restored", "read back"};
+    _Static_assert(RESTORE_OVER > MAGMA_FWD_UBATCH && RESTORE_NEXT + RESTORE_STEPS < RESTORE_OVER, "the ring is overwritten");
+    const uint32_t need = prefixes[N_PREFIX - 1] + RESTORE_OVER;
+    uint32_t n_ids;
+    uint32_t *ids = read_ids(ids_path, &n_ids);
+    if (!ids) return 1;
+    if (n_ids < need) {
+        fprintf(stderr, "%s: %u tokens, the check needs %u\n", ids_path, n_ids, need);
+        free(ids);
+        return 1;
+    }
+    engine e;
+    if (engine_open(&e, path, need + 1) != 0) {
+        free(ids);
+        return 1;
+    }
+    char err[512];
+    const uint32_t nv = e.m.hp.n_vocab, nl = e.m.hp.n_layer;
+    int ok = 1;
+    if (e.m.has_mtp && !e.m.n_skipped && magma_fwd_set_mtp(e.f, err, sizeof err) != 0) {
+        fprintf(stderr, "%s\n", err);
+        ok = 0;
+    }
+    const size_t pools = e.m.hp.arch == MAGMA_ARCH_QWEN4EXP
+                             ? (size_t)((prefixes[N_PREFIX - 1] + RESTORE_NEXT) / e.m.hp.idx_pool) * e.m.hp.idx_head_dim : 0;
+    float *ref = malloc((size_t)ROWS * nv * sizeof *ref);
+    _Float16 *ref_pool = malloc(((size_t)(nl + 1) * pools + 1) * sizeof *ref_pool);
+    magma_fwd_checkpoint *c = ok ? magma_fwd_checkpoint_new(e.f) : NULL;  // after set_mtp: it sizes the draft's row
+    if (ok && (!ref || !ref_pool || !c)) {
+        fprintf(stderr, "out of memory\n");
+        ok = 0;
+    }
+    uint64_t n_diff = 0;
+    for (uint32_t i = 0; ok && i < N_PREFIX; i++) {
+        const uint32_t n = prefixes[i];
+        mem_state st = {0};
+        magma_fwd_state_pos at;
+        magma_fwd_reset(e.f);
+        ok = engine_prompt(&e, ids, n, 0) == 0 && save_said(e.f, c);
+        if (ok && (magma_fwd_state_of(e.f, c, &at, err, sizeof err) != 0 ||
+                   !(st.p = malloc(st.len = magma_fwd_state_bytes(e.f, &at))) ||
+                   magma_fwd_state_write(e.f, c, mem_put, &st, err, sizeof err) != 0 || st.at != st.len)) {
+            fprintf(stderr, "the state at position %u: %s\n", n, !st.p ? "out of memory" : st.at != st.len ? "its size" : err);
+            ok = 0;
+        }
+        for (int r = 0; ok && r < RUNS; r++) {
+            int rc = 0;
+            if (r == 1) {  // a checkpoint is good for one restore: taken again, then written over
+                rc = magma_fwd_restore(e.f, c, err, sizeof err);
+                if (!rc) ok = save_said(e.f, c) && engine_prompt(&e, ids + n, RESTORE_OVER, n) == 0;
+                if (!rc && ok) rc = magma_fwd_restore(e.f, c, err, sizeof err);
+            } else if (r == 2) {
+                magma_fwd_reset(e.f);
+                magma_fwd_poison_caches(e.f, need);
+                st.at = 0;
+                rc = magma_fwd_state_read(e.f, &at, mem_get, &st, err, sizeof err);
+            }
+            if (rc) {
+                fprintf(stderr, "position %u, %s: %s\n", n, run_name[r], err);
+                ok = 0;
+            }
+            uint64_t diff = 0, diff_pool = 0;
+            for (uint32_t t = 0; ok && t < ROWS; t++) {
+                ok = (t == 0 ? engine_prompt(&e, ids + n, RESTORE_NEXT, n)
+                             : engine_step(&e, ids[n + RESTORE_NEXT + t - 1], n + RESTORE_NEXT + t - 1, 0)) == 0;
+                if (!ok) break;
+                const float *l = magma_fwd_logits(e.f);
+                if (r == 0) memcpy(ref + (size_t)t * nv, l, nv * sizeof *l);
+                for (uint32_t v = 0; r && v < nv; v++) diff += memcmp(&l[v], &ref[(size_t)t * nv + v], sizeof *l) != 0;
+                if (t) continue;
+                for (uint32_t il = 0; il <= nl; il++) {
+                    magma_fwd_qsa q;
+                    if (magma_fwd_qsa_state(e.f, il, &q) != 0) continue;
+                    const size_t len = (size_t)q.n_pool * e.m.hp.idx_head_dim;
+                    _Float16 *want = ref_pool + il * pools;
+                    if (r == 0) memcpy(want, q.pooled, len * sizeof *want);
+                    for (size_t v = 0; r && v < len; v++) diff_pool += memcmp(&q.pooled[v], &want[v], sizeof *want) != 0;
+                }
+            }
+            if (ok && r)
+                printf("position %u, %s: %llu of %llu logits and %llu pooled halves differ\n", n, run_name[r],
+                       (unsigned long long)diff, (unsigned long long)ROWS * nv, (unsigned long long)diff_pool);
+            n_diff += diff + diff_pool;
+        }
+        if (ok) printf("position %u: a state of %llu bytes\n", n, (unsigned long long)st.len);
+        free(st.p);
+    }
+    if (ok) printf("%s\n", n_diff ? "FAIL" : "ok");
+    if (c) magma_fwd_checkpoint_free(c);
+    free(ref_pool);
+    free(ref);
+    free(ids);
+    engine_close(&e);
+    return ok && !n_diff ? 0 : 1;
 }
 
 // Several sequences in one step: sequence s's prompt starts SEQ_SHIFT * s tokens
@@ -5922,6 +6053,8 @@ static int run_command(const magma_args *a, const char *argv0) {
         return cmd_stepcheck(P[0], P[1]);
     case MAGMA_CMD_QUEUECHECK:
         return cmd_queuecheck(P[0], P[1]);
+    case MAGMA_CMD_RESTORECHECK:
+        return cmd_restorecheck(P[0], P[1]);
     case MAGMA_CMD_SEQCHECK:
         return cmd_seqcheck(P[0], P[1]);
     case MAGMA_CMD_SEQSPEED:

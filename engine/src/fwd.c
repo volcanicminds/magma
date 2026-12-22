@@ -53,8 +53,8 @@ typedef struct {
 } dn_layer;
 
 // The tensors of a full-attention layer as kernel arguments, and its f16 KV cache. qwen4exp's
-// indexer: its tensors, its f16 caches of raw keys ([n_kv_max][idx_head_dim]) and
-// pooled keys ([n_kv_max / idx_pool][idx_head_dim]), and in qsa the last sparse token's query
+// indexer: its tensors, its f16 ring of raw keys ([raw_rows][idx_head_dim], raw_row) and its f16
+// cache of pooled keys ([n_kv_max / idx_pool][idx_head_dim]), and in qsa the last sparse token's query
 // heads, pool scores and mask, kept per layer for magma_fwd_qsa.
 typedef struct {
     magma_arg wq, wk, wv, wo, q_norm, k_norm;
@@ -265,6 +265,11 @@ struct magma_fwd {
     // bytes: each layer's window and state, then the n-gram history.
     uint32_t n_slot, pend, step_pos, step_n;
     uint64_t canon_len;
+    // qwen4exp's raw indexer keys: a pool's are read once, when its last token completes it, so each
+    // attention layer keeps the last raw_rows positions' alone, position p's in row p % raw_rows.
+    // Invariant: raw_rows is a multiple of the pool, so no pool wraps, and holds a micro-batch and
+    // the incomplete pool before it, or it is n_kv_max and nothing wraps.
+    uint32_t raw_rows;
     // qwen4exp's steps: the n-gram history and the convolution's window before the last step (ple_pre,
     // ple_bytes on the host) and the step's tokens, from which magma_fwd_step_keep rebuilds both for
     // the kept tokens.
@@ -1090,6 +1095,10 @@ static int fwd_layout(magma_fwd *f, const magma_model *m, uint32_t n_ctx, int kv
     f->canon_len += ple_bytes(f);
     uint64_t caches_len = 0, qsa_len = 0;
     const uint64_t n_pool_max = q4 ? n_kv_max / hp->idx_pool : 0, idx_n = q4 ? hp->idx_head_dim : 0;
+    if (q4) {
+        const uint64_t ring = (uint64_t)(MAGMA_FWD_UBATCH + 2 * hp->idx_pool - 2) / hp->idx_pool * hp->idx_pool;
+        f->raw_rows = (uint32_t)(ring < n_kv_max ? ring : n_kv_max);
+    }
     for (uint32_t il = 0; il < hp->n_layer; il++) {
         if (m->layers[il].kind != MAGMA_LAYER_ATTENTION) continue;
         at_layer *A = &f->at[il];
@@ -1101,7 +1110,7 @@ static int fwd_layout(magma_fwd *f, const magma_model *m, uint32_t n_ctx, int kv
             A->vq.offset = take_bytes(&caches_len, q8_bytes);
         }
         if (!q4) continue;
-        A->iraw.offset = take_bytes(&caches_len, n_kv_max * idx_n * sizeof(_Float16));
+        A->iraw.offset = take_bytes(&caches_len, (uint64_t)f->raw_rows * idx_n * sizeof(_Float16));
         A->ipool.offset = take_bytes(&caches_len, (n_pool_max ? n_pool_max : 1) * idx_n * sizeof(_Float16));
         A->iq.offset = take(&qsa_len, (uint64_t)hp->idx_n_head * idx_n);
         A->iscore.offset = take(&qsa_len, n_pool_max ? n_pool_max : 1);
@@ -1822,7 +1831,8 @@ struct magma_fwd_checkpoint {
     uint32_t mtp_done;  // the MTP cache's cells of the sequence at the save, up to n_pos
     int mtp_has_h;      // 1 when mtp_row holds the trunk's state at n_pos - 1
     float *mtp_row;     // magma_hidden_len floats after states, NULL without the MTP draft at the checkpoint's creation
-    uint8_t states[];   // the forward's canon_len bytes (pack_states), then mtp_row
+    uint8_t *raw;       // the raw indexer keys of each layer's incomplete pool (pack_raw), after mtp_row
+    uint8_t states[];   // the forward's canon_len bytes (pack_states), then mtp_row, then raw
 };
 
 static int settle(magma_fwd *f, char *err, size_t err_len);
@@ -1846,13 +1856,45 @@ static void pack_states(const magma_fwd *f, uint8_t *packed, int to_fwd) {
     if (pb) memcpy(to_fwd ? base + f->ple_state : packed, to_fwd ? packed : base + f->ple_state, pb);
 }
 
+// The raw indexer keys that attention layer il's incomplete pool holds before position n, in its
+// ring (raw_rows), and their bytes: 0 at a pool's start and without an indexer.
+static uint8_t *raw_tail(const magma_fwd *f, uint32_t il, uint32_t n, uint64_t *bytes) {
+    *bytes = 0;
+    if (!f->q4) return NULL;
+    const magma_hparams *hp = &f->m->hp;
+    const at_layer *A = &f->at[il];
+    const uint64_t hrow = (uint64_t)hp->idx_head_dim * sizeof(_Float16);
+    const uint32_t tail = n % hp->idx_pool;
+    *bytes = tail * hrow;
+    return (uint8_t *)magma_buf_ptr(A->iraw.buf) + A->iraw.offset + (n - tail) % f->raw_rows * hrow;
+}
+
+// A checkpoint's slot for one layer's raw_tail.
+static uint64_t raw_slot(const magma_fwd *f) {
+    return f->q4 ? (uint64_t)(f->m->hp.idx_pool - 1) * f->m->hp.idx_head_dim * sizeof(_Float16) : 0;
+}
+
+// Copies each attention layer's raw_tail before n_pos, and the MTP layer's before mtp_done, between
+// the rings and raw, a raw_slot for each layer il up to n_layer: into raw, or with to_fwd into the
+// rings, whose rows the positions encoded since the save may have written over.
+static void pack_raw(const magma_fwd *f, uint8_t *raw, uint32_t n_pos, uint32_t mtp_done, int to_fwd) {
+    const uint32_t nl = f->m->hp.n_layer;
+    for (uint32_t il = 0; il <= nl; il++) {
+        if (il == nl ? !f->mtp_w : f->m->layers[il].kind != MAGMA_LAYER_ATTENTION) continue;
+        uint64_t bytes;
+        uint8_t *ring = raw_tail(f, il, il == nl ? mtp_done : n_pos, &bytes), *slot = raw + il * raw_slot(f);
+        if (bytes) memcpy(to_fwd ? ring : slot, to_fwd ? slot : ring, bytes);
+    }
+}
+
 magma_fwd_checkpoint *magma_fwd_checkpoint_new(const magma_fwd *f) {
     const size_t row = f->mtp_w ? (size_t)magma_hidden_len(&f->m->hp) * sizeof(float) : 0;
     const size_t at = (f->canon_len + _Alignof(float) - 1) / _Alignof(float) * _Alignof(float);
-    magma_fwd_checkpoint *c = calloc(1, sizeof *c + at + row);
+    magma_fwd_checkpoint *c = calloc(1, sizeof *c + at + row + (f->m->hp.n_layer + 1) * raw_slot(f));
     if (!c) return NULL;
     c->f = f;
     if (row) c->mtp_row = (float *)(c->states + at);
+    c->raw = c->states + at + row;
     return c;
 }
 
@@ -1891,6 +1933,7 @@ int magma_fwd_save(magma_fwd *f, magma_fwd_checkpoint *c, char *err, size_t err_
     c->mtp_done = c->mtp_row ? (f->mtp_done < f->n_pos ? f->mtp_done : f->n_pos) : 0;
     c->mtp_has_h = h != NULL;
     if (h) memcpy(c->mtp_row, h, (size_t)magma_hidden_len(&f->m->hp) * sizeof(float));
+    pack_raw(f, c->raw, c->n_pos, c->mtp_done, 0);
     return 0;
 }
 
@@ -1916,6 +1959,7 @@ int magma_fwd_restore(magma_fwd *f, magma_fwd_checkpoint *c, char *err, size_t e
             memcpy((uint8_t *)magma_buf_ptr(f->mtp_io) + f->mtp_rows, c->mtp_row,
                    (size_t)magma_hidden_len(&f->m->hp) * sizeof(float));
     }
+    pack_raw(f, c->raw, c->n_pos, c->mtp_done, 1);
     memcpy(f->prev, c->prev, sizeof f->prev);
     _Float16 *mask = magma_buf_ptr(f->mask);
     for (uint32_t i = c->n_pos; i < f->n_pos; i++) mask[i] = MASK_HIDDEN;
@@ -1954,9 +1998,10 @@ int magma_fwd_state_of(const magma_fwd *f, const magma_fwd_checkpoint *c, magma_
     return 0;
 }
 
-// Hands io each region of state s (fwd.h's order): the checkpoint's states, tokens and MTP row from
-// c, or with c NULL those of the forward that a restore writes (the states, f->prev, the draft's row),
-// and the cache rows from the forward either way, which the writer only reads. -1 when io stops.
+// Hands io each region of state s (fwd.h's order): the checkpoint's states, tokens, MTP row and raw
+// indexer keys from c, or with c NULL those of the forward that a restore writes (the states, f->prev,
+// the draft's row, the rings), and the cache rows from the forward either way, which the writer only
+// reads. -1 when io stops.
 static int state_regions(magma_fwd *f, const magma_fwd_checkpoint *c, const magma_fwd_state_pos *s,
                          magma_fwd_state_io io, void *ctx) {
     const magma_hparams *hp = &f->m->hp;
@@ -1990,9 +2035,10 @@ static int state_regions(magma_fwd *f, const magma_fwd_checkpoint *c, const magm
             if (io(ctx, kv + A->kq.offset, q8) || io(ctx, kv + A->vq.offset, q8)) return -1;
         }
         if (!f->q4) continue;
-        uint8_t *ix = magma_buf_ptr(A->iraw.buf);
-        if (io(ctx, ix + A->iraw.offset, n * idx_n * half) ||
-            io(ctx, ix + A->ipool.offset, n / hp->idx_pool * idx_n * half))
+        uint64_t bytes;
+        uint8_t *tail = raw_tail(f, il, (uint32_t)n, &bytes);
+        if ((bytes && io(ctx, c ? c->raw + il * raw_slot(f) : tail, bytes)) ||
+            io(ctx, (uint8_t *)magma_buf_ptr(A->ipool.buf) + A->ipool.offset, n / hp->idx_pool * idx_n * half))
             return -1;
     }
     return 0;
@@ -2634,9 +2680,13 @@ static void ahead_rows(magma_fwd *f, const uint32_t *tokens, uint32_t n_tok);
 static int ahead_decode(magma_fwd *f, const uint32_t *tokens, uint32_t n_tok, uint32_t first, int parts, char *err,
                         size_t err_len);
 
-// Layer il's attention mixer for r's tokens at pos onward, from in to out ([n][n_embd] both).
+// Position pos's row in layer A's ring of raw indexer keys (raw_rows).
+static magma_arg raw_row(const magma_fwd *f, const at_layer *A, uint32_t pos) {
+    return arg_at(A->iraw, (uint64_t)(pos % f->raw_rows) * f->m->hp.idx_head_dim * sizeof(_Float16));
+}
+
 // qwen4exp's indexer key of the token at pos on attention layer il, as ref.c's qsa: the raw key
-// into the f16 cache; a pool's last token pools its keys (mean, RMSNorm, rotary at the pool's first
+// into its f16 ring; a pool's last token pools its keys (mean, RMSNorm, rotary at the pool's first
 // position, f16).
 static int index_key(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, magma_arg in, char *err, size_t err_len) {
     const magma_hparams *hp = &f->m->hp;
@@ -2644,14 +2694,14 @@ static int index_key(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, ma
     const at_layer *A = &f->at[il];
     const uint32_t n = hp->idx_head_dim, pool = hp->idx_pool, n_pool = (pos + 1) / pool;
     const uint64_t hrow = (uint64_t)n * sizeof(_Float16);
-    const magma_arg ik = {f->scratch, f->ik}, imean = {f->scratch, f->imean},
-                  iraw = {A->iraw.buf, A->iraw.offset + pos * hrow};
-    if (matvec(f, b, L->idx_k, A->idx_k, in, ik, err, err_len) || magma_k_to_f16(b, n, ik, iraw, err, err_len)) return -1;
+    const magma_arg ik = {f->scratch, f->ik}, imean = {f->scratch, f->imean};
+    if (matvec(f, b, L->idx_k, A->idx_k, in, ik, err, err_len) ||
+        magma_k_to_f16(b, n, ik, raw_row(f, A, pos), err, err_len))
+        return -1;
     if ((pos + 1) % pool) return 0;
     const uint32_t first = pos + 1 - pool;
-    const magma_arg rows = {A->iraw.buf, A->iraw.offset + first * hrow},
-                  prow = {A->ipool.buf, A->ipool.offset + (n_pool - 1) * hrow};
-    return magma_k_mean_rows_f16(b, n, pool, 1, rows, imean, err, err_len) ||
+    const magma_arg prow = {A->ipool.buf, A->ipool.offset + (n_pool - 1) * hrow};
+    return magma_k_mean_rows_f16(b, n, pool, 1, raw_row(f, A, first), imean, err, err_len) ||
                    magma_k_head_norm_rope(b, n, 1, 1, n, n, hp->rope_dims, first, (float)hp->rope_freq_base,
                                         (float)hp->rms_eps, 1, imean, A->idx_k_norm, prow, err, err_len)
                ? -1
@@ -3763,24 +3813,28 @@ static int prompt_deltanet(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t n
 // none with no buffer) and its index list in qidx keep the best and the tail, a row seeing n_top
 // or fewer pools the causal mask; every row then shows at most n_sel cells.
 // qwen4exp's indexer keys of the n_tok tokens at pos onward on attention layer il, from in, as
-// index_key writes each: the raw keys into the f16 cache through ik, and each pool they complete
-// through imean (mean, RMSNorm, rotary at the pool's first position, f16). mm: matmul's products.
+// index_key writes each: the raw keys into the f16 ring through ik, and each pool they complete
+// through imean (mean, RMSNorm, rotary at the pool's first position, f16), the launches on the ring
+// split where it wraps. mm: matmul's products.
 static int index_keys(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uint32_t n_tok, int mm, magma_arg in,
                       magma_arg ik, magma_arg imean, char *err, size_t err_len) {
     const magma_hparams *hp = &f->m->hp;
     const magma_layer *L = magma_layer_at(f->m, il);
     const at_layer *A = &f->at[il];
     const uint32_t n = hp->idx_head_dim, pool = hp->idx_pool, p0 = pos / pool, p1 = (pos + n_tok) / pool;
-    const uint64_t hrow = (uint64_t)n * sizeof(_Float16);
-    const magma_arg iraw = {A->iraw.buf, A->iraw.offset + pos * hrow};
+    const uint64_t hrow = (uint64_t)n * sizeof(_Float16), frow = (uint64_t)n * sizeof(float);
+    const uint32_t to_end = f->raw_rows - pos % f->raw_rows, t1 = n_tok < to_end ? n_tok : to_end;
     if (prod(f, b, mm, L->idx_k, A->idx_k, n_tok, in, ik, err, err_len) ||
-        magma_k_to_f16(b, n_tok * n, ik, iraw, err, err_len))
+        magma_k_to_f16(b, t1 * n, ik, raw_row(f, A, pos), err, err_len) ||
+        (t1 < n_tok && magma_k_to_f16(b, (n_tok - t1) * n, arg_at(ik, t1 * frow), A->iraw, err, err_len)))
         return -1;
     if (p1 == p0) return 0;
-    const magma_arg rows = {A->iraw.buf, A->iraw.offset + (uint64_t)p0 * pool * hrow},
-                  prow = {A->ipool.buf, A->ipool.offset + p0 * hrow};
-    return magma_k_mean_rows_f16(b, n, pool, p1 - p0, rows, imean, err, err_len) ||
-                   magma_k_head_norm_rope_step(b, n, 1, p1 - p0, n, n, hp->rope_dims, p0 * pool, pool,
+    const uint32_t np = p1 - p0, pools_end = (f->raw_rows - p0 * pool % f->raw_rows) / pool,
+                   m1 = np < pools_end ? np : pools_end;
+    const magma_arg prow = {A->ipool.buf, A->ipool.offset + p0 * hrow};
+    return magma_k_mean_rows_f16(b, n, pool, m1, raw_row(f, A, p0 * pool), imean, err, err_len) ||
+                   (m1 < np && magma_k_mean_rows_f16(b, n, pool, np - m1, A->iraw, arg_at(imean, m1 * frow), err, err_len)) ||
+                   magma_k_head_norm_rope_step(b, n, 1, np, n, n, hp->rope_dims, p0 * pool, pool,
                                              (float)hp->rope_freq_base, (float)hp->rms_eps, 1, imean, A->idx_k_norm,
                                              prow, err, err_len)
                ? -1
@@ -4959,7 +5013,8 @@ int magma_fwd_qsa_state(const magma_fwd *f, uint32_t il, magma_fwd_qsa *s) {
     const uint8_t *caches = magma_buf_ptr(A->iraw.buf);
     s->raw = (const _Float16 *)(caches + A->iraw.offset);
     s->pooled = (const _Float16 *)(caches + A->ipool.offset);
-    s->n_raw = f->n_pos;
+    s->raw_rows = f->raw_rows;
+    s->n_raw = f->n_pos < f->raw_rows ? f->n_pos : f->raw_rows;
     s->n_pool = f->n_pos / hp->idx_pool;
     if (mtp || f->qsa_pos == UINT32_MAX || f->qsa_pos + 1 != f->n_pos) return 0;
     const uint8_t *q = magma_buf_ptr(f->qsa);
@@ -4979,6 +5034,7 @@ void magma_fwd_poison_caches(magma_fwd *f, uint32_t n) {
     // times its zero weight would spoil every output.
     const uint16_t poison = 0x4400;  // 4.0 in f16, four times the normed keys' scale
     const uint32_t n16 = f->kv_q8 && n > f->kv_f16 ? f->kv_f16 : n;  // the positions the halves hold
+    const uint32_t n_raw = n < f->raw_rows ? n : f->raw_rows;
     for (uint32_t il = 0; il < hp->n_layer; il++) {
         if (f->m->layers[il].kind != MAGMA_LAYER_ATTENTION) continue;
         const at_layer *A = &f->at[il];
@@ -4986,7 +5042,7 @@ void magma_fwd_poison_caches(magma_fwd *f, uint32_t n) {
             uint64_t offset, values;
         } span[4] = {{A->kcache.offset, (uint64_t)n16 * f->kv_dim},
                      {A->vcache.offset, (uint64_t)n16 * f->kv_dim},
-                     {A->iraw.offset, f->q4 ? (uint64_t)n * hp->idx_head_dim : 0},
+                     {A->iraw.offset, (uint64_t)n_raw * hp->idx_head_dim},
                      {A->ipool.offset, f->q4 ? (uint64_t)(n / hp->idx_pool) * hp->idx_head_dim : 0}};
         for (int k = 0; k < 4; k++) {
             uint16_t *v = (uint16_t *)(base + span[k].offset);
@@ -5106,7 +5162,7 @@ static int mtp_layout(magma_fwd *f, uint64_t *w_len, uint64_t *io_len, char *err
     A->vcache.offset = take_bytes(io_len, cache_bytes);
     if (q4) {  // its indexer's caches and outputs, as a trunk layer's (magma_fwd_new)
         const uint64_t idx_n = hp->idx_head_dim, n_pool_max = n_kv / hp->idx_pool;
-        A->iraw.offset = take_bytes(io_len, n_kv * idx_n * sizeof(_Float16));
+        A->iraw.offset = take_bytes(io_len, (uint64_t)f->raw_rows * idx_n * sizeof(_Float16));
         A->ipool.offset = take_bytes(io_len, (n_pool_max ? n_pool_max : 1) * idx_n * sizeof(_Float16));
         A->iq.offset = take(io_len, (uint64_t)hp->idx_n_head * idx_n);
         A->iscore.offset = take(io_len, n_pool_max ? n_pool_max : 1);

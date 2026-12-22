@@ -189,11 +189,11 @@ int magma_fwd_restore(magma_fwd *f, magma_fwd_checkpoint *c, char *err, size_t e
 // next (MAGMA_PLE_MAX_NGRAM int32); with the MTP draft and mtp_has_h, the trunk's state the draft
 // reads (magma_hidden_len floats); then each attention layer's, by layer: key rows, then value
 // rows, below n_pos (with the 8-bit cache the halves of the first min(n_pos, kv_f16) positions,
-// then the q8_0 blocks of every position, keys then values), and qwen4exp's raw indexer keys below
-// n_pos and pooled keys of the whole pools below it; then the MTP layer's cells below mtp_done the
-// same way, in halves. Invariant: a change to this list or to a region's layout raises
-// MAGMA_FWD_STATE_VERSION, which a file carries.
-#define MAGMA_FWD_STATE_VERSION 1
+// then the q8_0 blocks of every position, keys then values), and qwen4exp's raw indexer keys of the
+// incomplete pool before n_pos (none at a pool's start) and pooled keys of the whole pools below it;
+// then the MTP layer's cells below mtp_done the same way, in halves. Invariant: a change to this
+// list or to a region's layout raises MAGMA_FWD_STATE_VERSION, which a file carries.
+#define MAGMA_FWD_STATE_VERSION 2
 typedef struct {
     uint32_t n_pos;     // the sequence's positions held
     uint32_t mtp_done;  // the MTP draft's cells of the sequence, up to n_pos; 0 without the draft
@@ -490,8 +490,9 @@ typedef struct {
 int magma_fwd_mixer_state(magma_fwd *f, uint32_t il, magma_fwd_mixer *s, char *err, size_t err_len);
 
 // qwen4exp's sparse attention as the last batch left attention layer il, for
-// checks: the indexer's raw keys below magma_fwd_position and the pooled keys of its whole pools
-// (f16, idx_head_dim values each), and, when the last position encoded was encoded sparse (pos),
+// checks: the indexer's raw keys of the last n_raw positions below magma_fwd_position, position p's
+// in row p % raw_rows of raw (so rows 0 to n_raw - 1 are filled), and the pooled keys of its whole
+// pools (f16, idx_head_dim values each), and, when the last position encoded was encoded sparse (pos),
 // that token's indexer query heads after norm and rotary (f32, idx_n_head * idx_head_dim), its
 // n_pool pool scores and its attention mask (n_kv halves, 0 visible). pos is UINT32_MAX, and the
 // last three NULL, when it was dense. il n_layer, with the MTP draft set, gives the draft's raw and
@@ -500,7 +501,7 @@ int magma_fwd_mixer_state(magma_fwd *f, uint32_t il, magma_fwd_mixer *s, char *e
 typedef struct {
     const _Float16 *raw, *pooled, *mask;
     const float *q, *score;
-    uint32_t n_raw, n_pool, n_kv, pos;
+    uint32_t raw_rows, n_raw, n_pool, n_kv, pos;
 } magma_fwd_qsa;
 int magma_fwd_qsa_state(const magma_fwd *f, uint32_t il, magma_fwd_qsa *s);
 // qwen4exp's n-gram block as the last batch left it, for checks: its convolution's history (f32,
@@ -514,7 +515,7 @@ typedef struct {
 } magma_fwd_ngram;
 int magma_fwd_ngram_state(const magma_fwd *f, magma_fwd_ngram *s);
 // For checks, after a reset and before a prompt of n tokens: 4.0 in every value of every attention
-// layer's cache rows below n (keys, values, qwen4exp's indexer raw keys and whole pools), which a
+// layer's cache rows below n (keys, values, qwen4exp's indexer raw keys held and whole pools), which a
 // reset keeps, so a prompt that leaves one unwritten shows in its states and outputs instead of
 // reading an earlier run's row. No batch of the forward may be in flight; n above the context does
 // nothing.

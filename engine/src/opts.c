@@ -18,7 +18,8 @@
 #define B(c) (1ull << MAGMA_CMD_##c)
 #define ENGINE                                                                                                     \
     (B(KL) | B(GENERATE) | B(SPEED) | B(REPLAY) | B(SERVE) | B(PREFILLCHECK) | B(OVERHEAD) | B(STEPCOST) |          \
-     B(STEPCHECK) | B(QUEUECHECK) | B(SEQCHECK) | B(SEQSPEED) | B(KERNELTIME) | B(MTPCHECK) | B(DFLASHCHECK) | B(KVKL))
+     B(STEPCHECK) | B(QUEUECHECK) | B(RESTORECHECK) | B(SEQCHECK) | B(SEQSPEED) | B(KERNELTIME) | B(MTPCHECK) |     \
+     B(DFLASHCHECK) | B(KVKL))
 // Every command but those that print or write settings themselves.
 #define ALL (((1ull << MAGMA_CMD_COUNT) - 1) & ~(B(HELP) | B(WIZARD)))
 #define PROFILED                                                                                                   \
@@ -321,6 +322,8 @@ const magma_cmd_def magma_cmds[MAGMA_CMD_COUNT] = {
                              2, 0},
     [MAGMA_CMD_QUEUECHECK] = {"queuecheck", "<gguf> <token ids file>",
                               "one-token steps with the next forward queued against plain ones", 2, 2, 0},
+    [MAGMA_CMD_RESTORECHECK] = {"restorecheck", "<gguf> <token ids file>",
+                                "a state restored and read back against the run that went on", 2, 2, 0},
     [MAGMA_CMD_SEQCHECK] = {"seqcheck", "<gguf> <token ids file>",
                             "sequences decoded together against each alone", 2, 2, 0},
     [MAGMA_CMD_SEQSPEED] = {"seqspeed", "<gguf> <token ids file> <depth> <sequences, 2 to " STR(MAGMA_FWD_MAX_SEQS) ">",
