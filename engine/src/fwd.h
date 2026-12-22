@@ -429,7 +429,9 @@ int magma_fwd_seqs_step(magma_fwd *f, magma_batch *b, const uint32_t *seqs, cons
 // together, MAGMA_FWD_UBATCH at a time, each batch of its own committed and waited for here, with
 // matrix products instead of matrix-vector ones. It leaves what n calls of magma_fwd_token would
 // leave, up to the f16 rounding of the products: the states, the cache rows, the position, and
-// the last token's logits and greedy pick (magma_fwd_logits, magma_fwd_best). pos must be
+// the last token's logits and greedy pick (magma_fwd_logits, magma_fwd_best). The model's last layer
+// writes every token's cache cells but computes the rest for the prompt's last rows alone, at most
+// MAGMA_FWD_ATTN_ROWS, unless the MTP draft or kept inputs read them all. pos must be
 // magma_fwd_position and pos + n at most n_ctx. With a cache that lacks experts, each MoE layer sends
 // its routes back to the CPU, which loads the union of the batch's experts without replacing any
 // cached one (magma_experts_admit, magma_experts_stage), so a batch waits for the GPU once per layer;
