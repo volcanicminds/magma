@@ -32,6 +32,9 @@ uint64_t magma_k_matvec_read_bytes(uint32_t type, uint32_t ncols, uint32_t nrows
 // The kernel magma_k_matvec launches for this shape, NULL for a type it does not handle.
 const char *magma_k_matvec_kernel(uint32_t type, uint32_t ncols, uint32_t nrows);
 
+// Whether routed experts of `type` have the gathered products, a step's and a prompt's.
+int magma_k_matvec_id_has(uint32_t type);
+
 // The gathered expert product over the expert cache's pool w of n_slot slots, for each of n_tok
 // tokens: for s < n_ids, y[t][s][0..nrows) = W x_ts with W the matrix in slot slots[ids[t][s]]
 // (int32 both), at w + slot * expert_bytes, and x_ts = x[t] when shared_x, else x[t][s]. Only the

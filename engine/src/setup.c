@@ -26,6 +26,7 @@
 #include "paths.h"
 #include "profile.h"
 #include "realign.h"
+#include "server.h"
 #include "wizard.h"
 
 extern char **environ;
@@ -317,7 +318,6 @@ static int choose(setup *s, const char *given) {
         snprintf(s->name, sizeof s->name, "%s", given);
         return 0;
     }
-    magma_model model;
     if (given) {
         for (int k = 0; k < N_MODELS; k++)
             if (strcmp(given, MODELS[k].name) == 0 && access(given, F_OK) != 0) return fetch_model(s, &MODELS[k]);
@@ -326,8 +326,7 @@ static int choose(setup *s, const char *given) {
                        given);
             return fail(s);
         }
-        if (magma_model_open(&model, path, s->err, sizeof s->err) != 0) return fail(s);
-        magma_model_close(&model);
+        if (magma_serve_takes(path, s->err, sizeof s->err) != 0) return fail(s);
         return take(s, path, NULL, 0);
     }
 
@@ -362,6 +361,7 @@ static int choose(setup *s, const char *given) {
     for (size_t k = 0; k < found.n; k++)
         fprintf(s->out, "  %zu) on this Mac: %s (%.1f GB)\n", ++line, found.v[k], size_of(found.v[k]) / 1e9);
     for (int k = 0; k < N_MODELS; k++) fprintf(s->out, "  %zu) download %s\n", ++line, MODELS[k].note);
+    if (skipped) fprintf(s->out, "  (%d other GGUF files magma does not take; a path answered here says why)\n", skipped);
     char d[24];
     snprintf(d, sizeof d, "%zu", def + 1);
     for (const char *a; (a = magma_ask(&s->io, "Its number, or the path of another GGUF", d));) {
@@ -380,10 +380,9 @@ static int choose(setup *s, const char *given) {
         const char *pick = number && k >= 1 && k <= line ? found.v[k - 1 - s->m.n] : a;
         if (!realpath(pick, path)) {
             fprintf(s->out, "%s: %s\n", pick, strerror(errno));
-        } else if (magma_model_open(&model, path, s->err, sizeof s->err) != 0) {
+        } else if (magma_serve_takes(path, s->err, sizeof s->err) != 0) {
             fprintf(s->out, "%s\n", s->err);
         } else {
-            magma_model_close(&model);
             rc = take(s, path, NULL, 0);
             break;
         }
@@ -398,7 +397,9 @@ static int align(setup *s) {
     magma_model model;
     if (magma_model_open(&model, e->gguf, s->err, sizeof s->err) != 0) return fail(s);
     const int done = model.gguf.alignment % MAGMA_REALIGN_GRID == 0;
+    const int taken = magma_serve_check(&model, s->err, sizeof s->err) == 0;
     magma_model_close(&model);
+    if (!taken) return fail(s);
     if (done) {
         fprintf(s->out, "The model file is aligned.\n");
         return 0;

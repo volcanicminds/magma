@@ -22,6 +22,7 @@
 #include "opts.h"
 #include "paths.h"
 #include "profile.h"
+#include "server.h"
 #include "weights.h"
 
 // A smaller file is no model magma runs, whose smallest takes GBs: the walk reads no header of a
@@ -71,8 +72,8 @@ void magma_paths_free(magma_paths *p) {
 
 static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
-// 1 for a GGUF magma runs, its header read through; 0 for another GGUF (an architecture or a
-// type it does not take); -1 for no GGUF.
+// 1 for a GGUF magma runs and its server takes (magma_serve_takes); 0 for another GGUF; -1 for no
+// GGUF.
 static int is_runnable(const char *path) {
     char magic[4];
     const int fd = open(path, O_RDONLY);
@@ -80,11 +81,8 @@ static int is_runnable(const char *path) {
     const ssize_t n = read(fd, magic, sizeof magic);
     close(fd);
     if (n != (ssize_t)sizeof magic || memcmp(magic, "GGUF", sizeof magic) != 0) return -1;
-    magma_gguf g;
     char err[256];
-    if (magma_gguf_open(&g, path, magma_arch_names, err, sizeof err) != 0) return 0;
-    magma_gguf_close(&g);
-    return 1;
+    return magma_serve_takes(path, err, sizeof err) == 0;
 }
 
 int magma_find_models(const char *dirs, magma_paths *out, int *skipped) {
@@ -525,7 +523,7 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
         fprintf(out, "  %zu) %s (%.1f GB)\n", k + 1, models.v[k], stat(models.v[k], &st) == 0 ? st.st_size / 1e9 : 0);
     }
     if (!models.n) fprintf(out, "  none: answer a model file's path\n");
-    if (skipped) fprintf(out, "  (%d other GGUF files of an architecture or a type magma does not take)\n", skipped);
+    if (skipped) fprintf(out, "  (%d other GGUF files magma does not take; a path answered here says why)\n", skipped);
     char model[PATH_MAX];
     const char *model_def = prev ? prev->pos[0] : models.n ? "1" : NULL;
     for (;;) {
@@ -537,13 +535,11 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
         char *end;
         const unsigned long k = strtoul(given, &end, 10);
         const char *pick = *given && !*end && k >= 1 && k <= models.n ? models.v[k - 1] : given;
-        magma_model m;
         if (!realpath(pick, model)) {
             fprintf(out, "%s: %s\n", pick, strerror(errno));
-        } else if (magma_model_open(&m, model, err, sizeof err) != 0) {
+        } else if (magma_serve_takes(model, err, sizeof err) != 0) {
             fprintf(out, "%s\n", err);
         } else {
-            magma_model_close(&m);
             break;
         }
     }

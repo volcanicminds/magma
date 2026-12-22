@@ -12,6 +12,7 @@
 #include "gguf.h"
 #include "model.h"
 #include "paths.h"
+#include "server.h"
 
 #define MAP_FILE "models.json"
 #define MAP_MAX_BYTES (1u << 20)
@@ -432,9 +433,7 @@ int magma_entry_from_args(magma_entry *e, const magma_args *a, char *err, size_t
 static int add_from(magma_models *m, const magma_args *a, magma_entry **added, char *err, size_t err_len) {
     char gguf[PATH_MAX], name[MAGMA_MODEL_NAME];
     if (absolute(a->pos[0], gguf, err, err_len) != 0) return -1;
-    magma_model model;
-    if (magma_model_open(&model, gguf, err, err_len) != 0) return -1;
-    magma_model_close(&model);
+    if (magma_serve_takes(gguf, err, err_len) != 0) return -1;
     if (a->n_pos == 1) magma_model_name_from(m, gguf, name);
     magma_entry *e = magma_models_add(m, a->n_pos == 1 ? name : a->pos[1], err, err_len);
     if (!e) return -1;

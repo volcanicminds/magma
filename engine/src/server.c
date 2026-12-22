@@ -23,6 +23,7 @@
 #include "http.h"
 #include "hwprobe.h"
 #include "json.h"
+#include "kernels.h"
 #include "reply.h"
 #include "states.h"
 #include "tokenizer.h"
@@ -1679,16 +1680,13 @@ static void uses_warm(server *s) {
 
 // ---------------------------------------------------------------- start and loop
 
-// The chat format of g: its kind, the vocabulary, the preserved tags and the reasoning budget's
-// tags. 0, or -1 with the reason printed; s->tok to free either way.
-static int chat_tokens(server *s, const magma_gguf *g) {
-    char err[512];
-    if (magma_chat_check(g, &s->chat_kind, err, sizeof err) != 0) {
-        fprintf(stderr, "%s\n", err);
-        return -1;
-    }
-    if (!(s->tok = magma_tok_load(g, err, sizeof err))) {
-        fprintf(stderr, "vocabulary: %s\n", err);
+// The chat format of g: its kind, the vocabulary, of at most n_logits tokens, the preserved tags and
+// the reasoning budget's tags. 0, or -1 with the reason in err; s->tok to free either way.
+static int chat_tokens(server *s, const magma_gguf *g, uint32_t n_logits, char *err, size_t err_len) {
+    char why[512];
+    if (magma_chat_check(g, &s->chat_kind, err, err_len) != 0) return -1;
+    if (!(s->tok = magma_tok_load(g, why, sizeof why))) {
+        magma_errf(err, err_len, "vocabulary: %s", why);
         return -1;
     }
     s->n_vocab = magma_tok_n_vocab(s->tok);
@@ -1703,12 +1701,39 @@ static int chat_tokens(server *s, const magma_gguf *g) {
     int ok = think >= 0 && tool_call >= 0;
     for (uint32_t i = 0; ok && i < s->n_ends; i++) ok = token_seq(s->tok, e[i], &s->ends[i]) == 0;
     if (!ok) {
-        fprintf(stderr, "the vocabulary lacks the reasoning or tool-call tags as llama.cpp tokenizes them\n");
+        magma_errf(err, err_len, "the vocabulary lacks the reasoning or tool-call tags as llama.cpp tokenizes them");
         return -1;
     }
     s->think = (uint32_t)think;
     s->tool_call = (uint32_t)tool_call;
+    if (s->n_vocab > n_logits) {
+        magma_errf(err, err_len, "the vocabulary's %u tokens exceed the model's %u logits", s->n_vocab, n_logits);
+        return -1;
+    }
     return 0;
+}
+
+int magma_serve_check(const magma_model *m, char *err, size_t err_len) {
+    for (uint32_t i = 0; i < m->hp.n_layer; i++)
+        for (int p = 0; p < MAGMA_N_PROJ; p++) {
+            const magma_tensor *t = m->layers[i].exps[p];
+            if (magma_k_matvec_id_has(t->type)) continue;
+            magma_errf(err, err_len, "%.*s is %s: magma runs routed experts of 4 bits or fewer", (int)t->name.len,
+                       t->name.ptr, magma_type_name(t->type));
+            return -1;
+        }
+    server s = {0};
+    const int rc = chat_tokens(&s, &m->gguf, m->hp.n_vocab, err, err_len);
+    magma_tok_free(s.tok);
+    return rc;
+}
+
+int magma_serve_takes(const char *path, char *err, size_t err_len) {
+    magma_model m;
+    if (magma_model_open(&m, path, err, err_len) != 0) return -1;
+    const int rc = magma_serve_check(&m, err, err_len);
+    magma_model_close(&m);
+    return rc;
 }
 
 int magma_serve(const magma_serve_opt *o, const magma_gguf *g, magma_fwd *f, const magma_serve_driver *drv) {
@@ -1720,9 +1745,8 @@ int magma_serve(const magma_serve_opt *o, const magma_gguf *g, magma_fwd *f, con
         fprintf(stderr, "%s\n", err);
         return -1;
     }
-    if (chat_tokens(&s, g) != 0) goto out;
-    if (s.n_vocab > o->n_logits) {
-        fprintf(stderr, "the vocabulary's %u tokens exceed the model's %u logits\n", s.n_vocab, o->n_logits);
+    if (chat_tokens(&s, g, o->n_logits, err, sizeof err) != 0) {
+        fprintf(stderr, "%s\n", err);
         goto out;
     }
     s.ck = magma_fwd_checkpoint_new(f);
@@ -2001,8 +2025,12 @@ done:
 
 int magma_serve_replyparse(const magma_gguf *g, const char *ref, size_t ref_n, FILE *out) {
     server s = {0};
+    char err[512];
     int rc = -1;
-    if (chat_tokens(&s, g) != 0) goto out;
+    if (chat_tokens(&s, g, UINT32_MAX, err, sizeof err) != 0) {
+        fprintf(stderr, "%s\n", err);
+        goto out;
+    }
     if (!is_qwen4(&s)) {
         fprintf(stderr, "replyparse checks against upstream llama.cpp, whose reply format is Qwen4's\n");
         goto out;

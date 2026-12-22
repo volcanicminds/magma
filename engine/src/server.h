@@ -82,6 +82,13 @@ typedef struct {
 // it could not start (the reason printed).
 int magma_serve(const magma_serve_opt *o, const magma_gguf *g, magma_fwd *f, const magma_serve_driver *drv);
 
+// Whether the server takes model m, from its file's header alone: 0, or -1 with the reason in err,
+// for a chat template or a vocabulary magma_serve refuses, or routed experts of a type with no
+// gathered product.
+int magma_serve_check(const magma_model *m, char *err, size_t err_len);
+// magma_model_open's verdict on the file at path, then magma_serve_check's.
+int magma_serve_takes(const char *path, char *err, size_t err_len);
+
 // The server's reply handling with no forward, to compare with upstream llama.cpp's: for each JSON
 // line of ref (name, tools, parallel, thinking and ids, the reply's token ids), the request it
 // describes rendered and the ids taken as the server takes generated tokens, then one JSON line

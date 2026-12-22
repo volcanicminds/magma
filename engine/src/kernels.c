@@ -162,6 +162,11 @@ uint32_t magma_k_rows_per_group(uint32_t type, uint32_t ncols) {
     return t ? launch_of(t, ncols, 0, 1).rows_per_group : 0;
 }
 
+int magma_k_matvec_id_has(uint32_t type) {
+    const mv_type *t = mv_type_of(type);
+    return t && t->kernel_id && t->kernel_mm_id;
+}
+
 const char *magma_k_matvec_kernel(uint32_t type, uint32_t ncols, uint32_t nrows) {
     const mv_type *t = mv_type_of(type);
     return t ? launch_of(t, ncols, nrows, 1).kernel : NULL;
