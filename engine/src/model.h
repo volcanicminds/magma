@@ -91,7 +91,7 @@ typedef struct {
     magma_layer layers[MAGMA_MAX_LAYERS];
     uint32_t n_bound;            // tensors used by the compute layers on the GPU
     const magma_tensor **bound;    // sorted by offset
-    uint32_t n_cpu;              // tensors the CPU decodes and the GPU never maps (qwen4exp's tok_embd, ple_embd, ple_conv1d)
+    uint32_t n_cpu;              // tensors the CPU decodes and the GPU never maps (tok_embd; qwen4exp's ple_embd, ple_conv1d)
     const magma_tensor **cpu;
     uint32_t n_skipped;          // tensors of MTP layers not bound (more than one MTP layer)
     // The MTP layer, when the file has exactly one: an attention layer at blk.<n_layer> bound as the

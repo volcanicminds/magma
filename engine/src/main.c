@@ -2899,9 +2899,8 @@ static int cmd_generate(const char *path, uint32_t ctx, uint32_t n_gen, uint32_t
 // with prefill 2 (--prefill-kinds) the GPU time by layer kind, a command buffer per segment.
 static int cmd_speed(const char *path, const char *ids_path, uint32_t split, int prefill, const uint32_t *depths,
                      int n_depths) {
-    static const char *const kind_name[MAGMA_SEG_N] = {"embedding",       "DeltaNet mixers", "attention indexer",
-                                                     "attention rest",  "flash attention", "MoE blocks",
-                                                     "output head"};
+    static const char *const kind_name[MAGMA_SEG_N] = {"DeltaNet mixers", "attention indexer", "attention rest",
+                                                     "flash attention", "MoE blocks",        "output head"};
     const uint32_t per_depth = SPEED_WINDOW + SPEED_PROFILED, end = depths[n_depths - 1] + per_depth;
     uint32_t n_ids;
     uint32_t *ids = read_ids(ids_path, &n_ids);

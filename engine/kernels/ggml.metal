@@ -20,11 +20,9 @@
 // Apple6 or Metal3 and later, so on the M1 Pro); only the instantiations this engine
 // uses are kept; the three typedefs mul_mv_t_t_4, mul_mv_disp_fn_t and kernel_mul_mv_id_t are
 // taken from kept instantiations (upstream takes them from f16 and plain f32 ones, not carried);
-// get_rows_iq3_s and get_rows_iq3_s_ids are this engine's, one row per launch or one per token id,
-// built on dequantize_iq3_s; kernel_mul_mv_id
-// takes the expert cache's slot table (src/experts.h) after ids, reads each expert id's slot from it
-// and writes zeros for an id or slot out of range (upstream: for an id of -1); its body is
-// mul_mv_id_impl, shared with this engine's kernel_mul_mv_id_pair (two products in one
+// kernel_mul_mv_id takes the expert cache's slot table (src/experts.h) after ids, reads each expert
+// id's slot from it and writes zeros for an id or slot out of range (upstream: for an id of -1); its
+// body is mul_mv_id_impl, shared with this engine's kernel_mul_mv_id_pair (two products in one
 // launch); kernel_mul_mv_iq2_xs_f32_impl applies the signs 4 bytes at a time from a byte mask per
 // sign index, 1 KB of threadgroup memory in place of ksigns_iq2xs's copy (as
 // upstream's CUDA vec_dot_iq2_xs_q8_1 does); kernel_gated_delta_net_impl takes its lanes per state
@@ -183,34 +181,6 @@ void dequantize_iq3_s(device const block_iq3_s * xb, short il, thread type4x4 & 
         reg[2][i] = dl * grid1[i] * select(1, -1, signs[1] & kmask_iq2xs[i+0]);
         reg[3][i] = dl * grid2[i] * select(1, -1, signs[1] & kmask_iq2xs[i+4]);
     }
-}
-
-// One row of an IQ3_S matrix to f32: thread i decodes values 16 i to 16 i + 15.
-kernel void get_rows_iq3_s(
-        constant magma_kargs_get_rows & args,
-        device const char * src0,
-        device       float * dst,
-        uint i [[thread_position_in_grid]]) {
-    if (i >= (uint) args.ne00/16) return;
-    device const block_iq3_s * row = (device const block_iq3_s *) (src0 + (uint64_t) args.row*args.nb01);
-    float4x4 temp;
-    dequantize_iq3_s(row + i/16, i%16, temp);
-    ((device float4x4 *) dst)[i] = temp;
-}
-
-// As get_rows_iq3_s for each token t of a batch: row ids[t] into dst[t][0..ne00).
-kernel void get_rows_iq3_s_ids(
-        constant magma_kargs_get_rows & args,
-        device const char * src0,
-        device const int32_t * ids,
-        device       float * dst,
-        uint2 gid [[thread_position_in_grid]]) {
-    const uint i = gid.x;
-    if (i >= (uint) args.ne00/16) return;
-    device const block_iq3_s * row = (device const block_iq3_s *) (src0 + (uint64_t) ids[gid.y]*args.nb01);
-    float4x4 temp;
-    dequantize_iq3_s(row + i/16, i%16, temp);
-    ((device float4x4 *) (dst + (uint64_t) gid.y*args.ne00))[i] = temp;
 }
 
 template<short NR0>

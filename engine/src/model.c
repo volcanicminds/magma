@@ -386,10 +386,10 @@ static int bind_model(magma_model *m, char *err, size_t err_len) {
     const int q4 = hp->arch == MAGMA_ARCH_QWEN4EXP;
     const uint64_t hc = hp->hc, H = hc * E, R = hp->hc_rank;
 
-    // qwen4exp's Q8_0 table is read a row a token on the CPU, as its n-gram rows are: 0.54 GB the
-    // GPU's budget keeps for experts, and no Q8_0 row gather on Metal.
-    m->tok_embd = q4 ? need_cpu(&b, -1, "token_embd.weight", 2, E, hp->n_vocab)
-                     : need(&b, -1, "token_embd.weight", 2, E, hp->n_vocab, 1);
+    // The token table is read a row a token on the CPU, as qwen4exp's n-gram rows are: the GPU's
+    // budget keeps its bytes for experts (0.54 GB of Qwen4's Q8_0, 0.22 of Ornith's IQ3_S), and no
+    // row gather on Metal.
+    m->tok_embd = need_cpu(&b, -1, "token_embd.weight", 2, E, hp->n_vocab);
     if (!q4) m->output_norm = need(&b, -1, "output_norm.weight", 1, E, 1, 1);
     m->output = need(&b, -1, "output.weight", 2, E, hp->n_vocab, 1);
     if (q4) {

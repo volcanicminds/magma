@@ -255,8 +255,8 @@ int magma_fwd_moe(magma_fwd *f, magma_batch *b, uint32_t il, magma_arg in, magma
 // reading a mixer's output. 0, or -1 with the reason in err.
 int magma_fwd_layer(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uint32_t token, magma_arg x, int predict,
                   char *err, size_t err_len);
-// Encodes the whole forward of `token` at position pos: its embedding row (qwen4exp: decoded on
-// the host into every stream, so no batch of the forward may be in flight), every layer as
+// Encodes the whole forward of `token` at position pos: its embedding row (decoded on the host,
+// qwen4exp's into every stream, so no batch of the forward may be in flight), every layer as
 // magma_fwd_layer (predict passed on), the output norm (qwen4exp: the head mixer) and head, and the
 // greedy pick. pos must be
 // magma_fwd_position: positions are encoded in order from 0, a reset or a restore. The next token's
@@ -267,13 +267,13 @@ int magma_fwd_layer(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uin
 int magma_fwd_token(magma_fwd *f, magma_batch *b, uint32_t token, uint32_t pos, int predict, char *err, size_t err_len);
 // The queue: the next one-token forward encoded and committed before its token is
 // known, so the GPU starts it the moment the host picks the token, with no wait for the host to
-// encode. A queued forward's batch begins at a pause the feed releases: qwen4exp's row is decoded
-// there into io and its n-gram rows started there, qwen35moe's id written there for the row's
-// gather on the GPU; the n-gram block waits for the rows behind a second pause. With the queue on,
-// every one-token forward's head ends with a publish, so magma_fwd_queue_wait returns once its
-// logits and pick are written, before the command buffer's end wakes anyone. The arithmetic is
-// magma_fwd_token's, bit for bit (magma queuecheck). On or off (the default) with no queued forward
-// pending; the first call creates the queue's fence. 0, or -1 with the reason in err.
+// encode. A queued forward's batch begins at a pause the feed releases: the token's row is decoded
+// there into io, and qwen4exp's n-gram rows started there; the n-gram block waits for them behind a
+// second pause. With the queue on, every one-token forward's head ends with a publish, so
+// magma_fwd_queue_wait returns once its logits and pick are written, before the command buffer's end
+// wakes anyone. The arithmetic is magma_fwd_token's, bit for bit (magma queuecheck). On or off (the
+// default) with no queued forward pending; the first call creates the queue's fence. 0, or -1 with
+// the reason in err.
 int magma_fwd_set_queue(magma_fwd *f, int on, char *err, size_t err_len);
 // Whether magma_fwd_queue may run now: the queue on and no forward pending, no draft (MTP or
 // DFlash), no router inputs, no profile, the fences' counters far from their top, and the
@@ -552,15 +552,13 @@ void magma_fwd_set_split(magma_fwd *f, uint32_t layers);
 
 // Profiling (off at creation): with it on, magma_fwd_layer closes a batch segment (magma_batch_flush)
 // after its token mixer, the attn_norm and residual sum included, and another after its MoE block,
-// post_attention_norm, residual sum and predictor included; magma_fwd_token closes one after the
-// embedding row (qwen4exp: none, the row is decoded on the host), and its output norm, head and
+// post_attention_norm, residual sum and predictor included; magma_fwd_token's output norm, head and
 // greedy pick are the segment left for the batch's end. An attention mixer is cut further: the
 // attn_norm with qwen4exp's indexer (indexer), the projections with rotary and the cache writes
 // (attention), the flash attention alone (flash), then the gate, output projection and residual
 // sum (attention again).
 // magma_fwd_segments gives the kind of each segment of the last token encoded, in batch order.
 typedef enum {
-    MAGMA_SEG_EMBED,
     MAGMA_SEG_DELTANET,
     MAGMA_SEG_INDEXER,
     MAGMA_SEG_ATTENTION,
@@ -573,7 +571,7 @@ void magma_fwd_set_profile(magma_fwd *f, int on);
 const magma_fwd_seg *magma_fwd_segments(const magma_fwd *f, uint32_t *n);
 // The batched prompts' times in seconds, summed over their micro-batches since the last
 // magma_fwd_prompt_times, which zeroes them: prep, the host's writes before a group's first layer
-// is encoded (the masks, the decoding of qwen4exp's embedding rows and their copies, and the copies
+// is encoded (the masks, the decoding of the embedding rows, and the copies
 // of the experts the cache moves to lend its slots, magma_experts_lend); encode, the rest of its
 // encoding, staging waits and reads and qwen4exp's n-gram rows included;
 // read, the part of encode spent reading experts from the file, and read_ahead, the part of read

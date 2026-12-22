@@ -467,14 +467,6 @@ uint64_t magma_k_argmax_part_bytes(uint32_t n);
 // The same pick on the CPU, for checks; 0 when n is 0.
 uint32_t magma_argmax(const float *x, uint32_t n);
 
-// Row `row` of an IQ3_S matrix of nrows rows of ncols values, decoded to f32 (the embedding lookup).
-int magma_k_get_row(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t row, magma_arg w, magma_arg y,
-                  char *err, size_t err_len);
-// The same for n_tok rows, row ids[t] (int32) into y[t]: the ids must lie in [0, nrows), which the
-// kernel does not check.
-int magma_k_get_rows(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_tok, magma_arg ids,
-                   magma_arg w, magma_arg y, char *err, size_t err_len);
-
 // The DFlash 2 drafter (dflash.metal, magma_kargs_df_*). The block's dynamic
 // convolution over n_rows rows of n channels, stage 0 (prepare) or 1 (plus res, when not NULL); d
 // holds each row's 4 n / group projected taps. y must not be x; it may be res.

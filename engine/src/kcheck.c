@@ -286,19 +286,12 @@ static int layer_mats(const magma_layer *L, const magma_tensor **out) {
     return n;
 }
 
-static int is_cpu_tensor(const magma_model *m, const magma_tensor *t) {
-    for (uint32_t i = 0; i < m->n_cpu; i++)
-        if (m->cpu[i] == t) return 1;
-    return 0;
-}
-
-// The head's matrices the GPU multiplies by: the output, qwen4exp's head mixer, and the embedding
-// as a matrix unless the CPU reads it (qwen4exp's token table).
+// The head's matrices the GPU multiplies by: the output and qwen4exp's head mixer.
 static int head_mats(const magma_model *m, const magma_tensor **out) {
-    const magma_tensor *all[] = {m->output, m->output_hc_down, m->output_hc_up, m->tok_embd};
+    const magma_tensor *all[] = {m->output, m->output_hc_down, m->output_hc_up};
     int n = 0;
     for (size_t i = 0; i < sizeof all / sizeof all[0]; i++)
-        if (all[i] && !is_cpu_tensor(m, all[i])) out[n++] = all[i];
+        if (all[i]) out[n++] = all[i];
     return n;
 }
 
@@ -1895,35 +1888,6 @@ static void check_copy_rows(kc *c) {
     report_exact(c, what, n_diff, (uint64_t)rows * ys, 0);
 }
 
-// Embedding rows decoded on the GPU against magma_dequant: first, second, middle and last row.
-static void check_get_rows(kc *c) {
-    const magma_tensor *t = c->m->tok_embd;
-    const uint32_t ncols = (uint32_t)t->ne[0], nrows = (uint32_t)t->ne[1];
-    const uint32_t rows[] = {0, 1, nrows / 2, nrows - 1};
-    const uint32_t n_rows = sizeof rows / sizeof rows[0];
-    char what[128];
-    snprintf(what, sizeof what, "get_row %-7s %.*s rows 0, 1, %u, %u", magma_type_name(t->type), (int)t->name.len,
-             t->name.ptr, rows[2], rows[3]);
-    if ((uint64_t)ncols * n_rows > OUT_LEN || (ncols * sizeof(float)) % 16) {
-        snprintf(c->err, sizeof c->err, "rows of %u values do not fit the check's buffers", ncols);
-        return fail(c, what);
-    }
-    magma_arg w;
-    if (tensor_arg(c, t, &w) != 0) return fail(c, what);
-    magma_batch *b = begin(c);
-    double ms;
-    if (!b) return fail(c, what);
-    int rc = 0;
-    for (uint32_t k = 0; k < n_rows && rc == 0; k++)
-        rc = magma_k_get_row(b, t->type, ncols, nrows, rows[k], w, at(c->out, (uint64_t)k * ncols * sizeof(float)),
-                           c->err, sizeof c->err);
-    if (finish(c, b, rc, &ms) != 0) return fail(c, what);
-    for (uint32_t k = 0; k < n_rows; k++)
-        magma_dequant(t->type, magma_tensor_data(c->m, t) + rows[k] * magma_tensor_row_bytes(t), c->ref + (size_t)k * ncols,
-                    ncols);
-    report(c, what, magma_rel_err(magma_buf_ptr(c->out), c->ref, (size_t)ncols * n_rows), ms, -1, 0);
-}
-
 // Rotary of adjacent pairs (2i, 2i + 1), the wrong layout: a planted defect, for a control only.
 static void rope_adjacent(float *x, uint32_t n_rot, double base, uint32_t pos) {
     for (uint32_t i = 0; i < n_rot / 2; i++) {
@@ -3190,7 +3154,6 @@ static void run(kc *c) {
     for (uint32_t n = 2; n <= MAGMA_MVTIME_MAX_TOK; n++) check_moe_steps(c, 0, n, n == 2, 1);
     check_add(c);
     check_copy_rows(c);
-    check_get_rows(c);
 
     // Attention: rotary at the 66-token prompt's last position and far out, where the f32 angle
     // loses the most; flash attention from one position up to each of its 1, 2 and 4 simdgroups;
@@ -4266,7 +4229,6 @@ int magma_mvtime(const char *path) {
         const int n = il < m.hp.n_layer ? layer_mats(&m.layers[il], list) : head_mats(&m, list);
         for (int i = 0; i < n; i++) {
             const magma_tensor *t = list[i];
-            if (t == m.tok_embd && t != m.output) continue;  // a decode step reads its row, not a product
             magma_arg arg;
             uint32_t type = t->type;
             uint64_t size = t->size;

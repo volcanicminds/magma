@@ -437,14 +437,6 @@ typedef struct {
     int32_t n_part;
 } magma_kargs_argmax;
 
-// Rows of a quantised matrix decoded to f32: row `row` (get_rows_iq3_s), or the row of each id
-// (get_rows_iq3_s_ids, row unused).
-typedef struct {
-    int32_t  ne00;  // row length, a multiple of 256
-    uint64_t nb01;  // row bytes
-    int32_t  row;
-} magma_kargs_get_rows;
-
 // Causal convolution of n_tok tokens in order over n_ch channels with windows of d_conv
 // (deltanet_conv): the window read from state_in, the n_snap - 1 earlier windows after the
 // state. The kernel holds a window in registers, so d_conv is at most MAGMA_CONV_MAX_DC. A

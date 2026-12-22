@@ -209,14 +209,14 @@ struct magma_fwd {
     dn_layer dn[MAGMA_MAX_LAYERS];  // by layer index, set for the DeltaNet layers
     at_layer at[MAGMA_MAX_LAYER_SLOTS];  // by layer index, set for the attention layers and the MTP layer
     ffn_layer ff[MAGMA_MAX_LAYER_SLOTS];  // the MTP layer at n_layer
-    magma_arg tok_embd, output_norm, output;
+    magma_arg output_norm, output;
     magma_dflash *df;  // the drafter fed by the forward (magma_fwd_set_dflash), or NULL
     int (*stop)(void *ctx);  // the prompt's check between micro-batches (magma_fwd_set_stop), or NULL
     void *stop_ctx;
     // qwen4exp (q4): the residual is hc streams of n_embd floats, res_len in all; each block sits
-    // between a hyper-connection mixer and a combine; the n-gram block on ple_layer. The token table,
-    // the n-gram table and its convolution stay on the host (the loader's split):
-    // the token's rows are decoded there, the taps widened to f32 into ple_w once.
+    // between a hyper-connection mixer and a combine; the n-gram block on ple_layer. The n-gram table
+    // and its convolution stay on the host, as either model's token table (the loader's split): the
+    // token's rows are decoded there, the taps widened to f32 into ple_w once.
     int q4;
     uint32_t res_len;
     hc_layer hc[MAGMA_MAX_LAYER_SLOTS];  // qwen4exp, the MTP layer at n_layer
@@ -226,9 +226,6 @@ struct magma_fwd {
     int32_t prev[MAGMA_PLE_MAX_NGRAM];  // the tokens before the next, oldest first, -1 for none (magma_ple_rows)
     // A group's n-gram rows (fetch_set), MAGMA_FWD_GROUP micro-batches' at most, ple_n_heads a token.
     uint32_t *prep_rows;
-    // A micro-batch's token and n-gram rows, 2 n_embd floats per token, decoded on the host as its
-    // group starts (ahead_decode); host memory, outside the budget's Metal figure.
-    float *ahead;
     // A prompt's next group, whose token rows' pages ahead_touch faults in and whose n-gram rows it
     // reads into ple_raw (prep_rows's order, row_bytes each) on ahead_group while the host encodes
     // the group before; waited for before prep_rows or ple_raw changes. ahead_failed and ahead_err:
@@ -278,9 +275,9 @@ struct magma_fwd {
     uint8_t *ple_pre;
     // io: magma_fwd_token's residual stream (res_len floats), its normed copy (qwen4exp: the head
     // mixer's output), the logits, the argmax's partials and its pick; qwen4exp's n-gram embedding,
-    // which the host writes; qwen35moe's token id for a queued forward's row (magma_fwd_queue_feed).
+    // which the host writes.
     magma_buf *states, *caches, *mask, *scratch, *route, *io;
-    uint64_t io_normed, io_logits, io_part, io_best, io_ple, io_qtok;
+    uint64_t io_normed, io_logits, io_part, io_best, io_ple;
     // qwen4exp: the indexer's per-layer outputs (at_layer's iq, iscore, ilist); dense keeps the
     // causal mask at every length (magma_fwd_set_dense); qsa_pos the last position encoded sparse,
     // UINT32_MAX for none since the last reset or restore. A sparse row shows at most n_sel cells,
@@ -422,12 +419,11 @@ struct magma_fwd {
     // (qwen4exp its hc streams), its normed state, logits, the argmax's partials and pick, and
     // mtp_rows: qwen35moe's prompt micro-batch's trunk states after the output norm in rows 1 to n,
     // row 0 the one before the batch's first token (qwen4exp row 0 alone, the batch's own rows
-    // read where the batch left them). qwen4exp's token table stays on the host: mtp_emb holds the
-    // embedding rows its host decodes, MAGMA_FWD_UBATCH rows, position p's in row p modulo their
-    // count, so a batch's cells (a micro-batch at most) never share one. Its routing is route's
-    // slot n_layer. Cells 0 to mtp_done - 1
-    // hold the current sequence's tokens; mtp_src says where the trunk's state at n_pos - 1 is, the
-    // h of a draft or prompt at n_pos.
+    // read where the batch left them). mtp_emb holds the embedding rows the host decodes,
+    // MAGMA_FWD_UBATCH rows, position p's in row p modulo their count, so a batch's cells (a
+    // micro-batch at most) never share one. Its routing is route's slot n_layer. Cells 0 to
+    // mtp_done - 1 hold the current sequence's tokens; mtp_src says where the trunk's state at
+    // n_pos - 1 is, the h of a draft or prompt at n_pos.
     magma_buf *mtp_w, *mtp_io;
     mtp_source mtp_src;
     uint64_t *mtp_off;
@@ -524,9 +520,54 @@ static int decode_bytes(const magma_tensor *t, const uint8_t *src, float *dst, c
     return -1;
 }
 
-// Row `row` of a table the host keeps (qwen4exp's token table) decoded from the mapping into dst.
-static int decode_row(const magma_model *m, const magma_tensor *t, uint64_t row, float *dst, char *err, size_t err_len) {
-    return decode_bytes(t, magma_tensor_data(m, t) + row * magma_tensor_row_bytes(t), dst, err, err_len);
+static float *arg_host(magma_arg a) { return (float *)((uint8_t *)magma_buf_ptr(a.buf) + a.offset); }
+
+// Token `token`'s embedding row, decoded from the table's mapping into each of the `streams` streams
+// of n_embd floats at dst. The token table stays on the host (the loader's split).
+static int embed(const magma_fwd *f, uint32_t token, uint32_t streams, float *dst, char *err, size_t err_len) {
+    const magma_model *m = f->m;
+    const magma_tensor *E = m->tok_embd;
+    const uint32_t n = m->hp.n_embd;
+    if (decode_bytes(E, magma_tensor_data(m, E) + token * magma_tensor_row_bytes(E), dst, err, err_len)) return -1;
+    for (uint32_t s = 1; s < streams; s++) memcpy(dst + (size_t)s * n, dst, n * sizeof(float));
+    return 0;
+}
+
+// Rows the host decodes for n_tok tokens, a call of row a token across the cores (dispatch_apply_f).
+typedef struct {
+    const magma_fwd *f;
+    const uint32_t *tokens;
+    uint32_t streams;  // embed_rows: the streams each token's row fills
+    uint32_t first;    // ple_decode: the tokens' first row in ple_raw, in tokens
+    float *dst;
+    atomic_int failed;
+    char err[256];  // the first failure's
+} host_job;
+
+static void host_failed(host_job *J, const char *err) {
+    if (!atomic_exchange(&J->failed, 1)) memcpy(J->err, err, sizeof J->err);
+}
+
+static int host_rows(host_job *J, uint32_t n_tok, void (*row)(void *ctx, size_t t), char *err, size_t err_len) {
+    atomic_init(&J->failed, 0);
+    dispatch_apply_f(n_tok, DISPATCH_APPLY_AUTO, J, row);
+    if (!atomic_load(&J->failed)) return 0;
+    magma_errf(err, err_len, "%s", J->err);
+    return -1;
+}
+
+static void embed_token(void *ctx, size_t t) {
+    host_job *J = ctx;
+    char err[sizeof J->err];
+    if (embed(J->f, J->tokens[t], J->streams, J->dst + t * J->streams * J->f->m->hp.n_embd, err, sizeof err))
+        host_failed(J, err);
+}
+
+// The n_tok tokens' embedding rows (embed), back to back at dst.
+static int embed_rows(const magma_fwd *f, const uint32_t *tokens, uint32_t n_tok, uint32_t streams, float *dst,
+                      char *err, size_t err_len) {
+    host_job J = {.f = f, .tokens = tokens, .streams = streams, .dst = dst};
+    return host_rows(&J, n_tok, embed_token, err, err_len);
 }
 
 // The n-gram table's rows are read from its file, uncached, and never through the mapping: a
@@ -1194,7 +1235,6 @@ static int fwd_layout(magma_fwd *f, const magma_model *m, uint32_t n_ctx, int kv
     f->io_part = take_bytes(&io_len, magma_k_argmax_part_bytes(hp->n_vocab));
     f->io_best = take_bytes(&io_len, sizeof(int32_t));
     if (q4) f->io_ple = take(&io_len, n);
-    else f->io_qtok = take_bytes(&io_len, sizeof(int32_t));
     const uint64_t ub = MAGMA_FWD_UBATCH;
     if (q4) {
         uint64_t u_len = 0, r_len = 0;
@@ -1249,7 +1289,6 @@ magma_fwd *magma_fwd_new(magma_gpu *gpu, const magma_model *m, const magma_weigh
     f->n_seqs = 1;
     f->group = 1;
     const int q4 = f->q4;
-    const uint32_t n = hp->n_embd;
     f->states = l.states ? magma_buf_new(gpu, l.states) : NULL;
     f->caches = l.caches ? magma_buf_new(gpu, l.caches) : NULL;
     f->mask = magma_buf_new(gpu, l.mask);
@@ -1259,12 +1298,11 @@ magma_fwd *magma_fwd_new(magma_gpu *gpu, const magma_model *m, const magma_weigh
     f->pscratch = f->pcur = magma_buf_new(gpu, l.p);
     f->pmask = magma_buf_new(gpu, l.pmask);
     f->qsa = l.qsa ? magma_buf_new(gpu, l.qsa) : NULL;
-    f->ahead = q4 ? malloc((uint64_t)MAGMA_FWD_UBATCH * 2 * n * sizeof(float)) : NULL;
     f->ple_pre = ple_bytes(f) ? malloc(ple_bytes(f)) : NULL;
     f->ple_group = q4 && hp->ple_layer >= 0 ? dispatch_group_create() : NULL;
-    f->ahead_group = q4 ? dispatch_group_create() : NULL;
+    f->ahead_group = dispatch_group_create();
     if ((l.states && !f->states) || (l.caches && !f->caches) || !f->mask || !f->scratch || !f->route || !f->io ||
-        !f->pscratch || !f->pmask || (l.qsa && !f->qsa) || (q4 && (!f->ahead || !f->ahead_group)) ||
+        !f->pscratch || !f->pmask || (l.qsa && !f->qsa) || !f->ahead_group ||
         (q4 && hp->ple_layer >= 0 && (!f->ple_group || !f->ple_pre))) {
         magma_errf(err, err_len,
                  "cannot allocate %llu bytes of states, %llu of KV caches, %llu of mask, %llu of scratch, %llu of "
@@ -1286,8 +1324,7 @@ magma_fwd *magma_fwd_new(magma_gpu *gpu, const magma_model *m, const magma_weigh
                   bind(f, w, m->output_hc_down, 0, &f->output_hc_down, err, err_len) ||
                   bind(f, w, m->output_hc_up, 0, &f->output_hc_up, err, err_len) ||
                   (hp->ple_layer >= 0 && (ple_taps(f, err, err_len) || ple_reads(f, err, err_len)))
-            : bind(f, w, m->tok_embd, 0, &f->tok_embd, err, err_len) ||
-                  bind(f, w, m->output_norm, 1, &f->output_norm, err, err_len))) {
+            : bind(f, w, m->output_norm, 1, &f->output_norm, err, err_len))) {
         magma_fwd_free(f);
         return NULL;
     }
@@ -2200,7 +2237,6 @@ void magma_fwd_free(magma_fwd *f) {
     if (f->states) magma_buf_free(f->states);
     for (uint32_t i = 0; i < f->n_seqs; i++)
         if (i != f->cur) seq_free(&f->seqs[i]);
-    free(f->ahead);
     free(f->ple_pre);
     if (f->ple_group) {
         dispatch_group_wait(f->ple_group, DISPATCH_TIME_FOREVER);
@@ -2312,7 +2348,6 @@ typedef struct {
     magma_arg qkv, conv, z, beta, alpha, core;
     magma_arg qfull, k, v, attn, tmp;
     magma_arg rlogits, eg, eu, ed, sg, su, sd;
-    magma_arg tok;
     magma_arg xn, lo, bot, inj, hgate;
     magma_arg pemb, pkey, pval, pgated, pconv;
 } fwd_rows;
@@ -2397,7 +2432,6 @@ static fwd_rows rows_step(const magma_fwd *f, uint32_t n) {
         .sg = {p, f->p.sg},
         .su = {p, f->p.su},
         .sd = {p, f->p.sd},
-        .tok = {p, f->p.ids},
         .xn = {p, f->p.xn},
         .lo = {p, f->p.lo},
         .bot = {p, f->p.bot},
@@ -2541,7 +2575,7 @@ static int ple_wait(magma_fwd *f, char *err, size_t err_len) {
 // step's table rows, one per hash head and token, are decoded on the host into pemb (ple_launch:
 // here unless the step started it, for one token) and waited for here; one token then joins the
 // n-gram history, more had it advanced through them (ahead_rows). A prompt's rows are in pemb
-// already (prep_unit). The GPU takes the keys and values, each stream's gate, the grouped norm
+// already (ple_decode). The GPU takes the keys and values, each stream's gate, the grouped norm
 // and the convolution, through the tokens in order, into res.
 static int ple(magma_fwd *f, magma_batch *b, uint32_t il, const fwd_rows *r, uint32_t token, magma_arg res, char *err,
                size_t err_len) {
@@ -2725,11 +2759,6 @@ static int index_select(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t row,
 static int index_keys(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uint32_t n_tok, int mm, magma_arg in,
                       magma_arg ik, magma_arg imean, char *err, size_t err_len);
 static void ahead_rows(magma_fwd *f, const uint32_t *tokens, uint32_t n_tok);
-// The host rows ahead_decode and prep_unit write: the embedding rows, the n-gram rows, or both.
-#define AHEAD_TOKEN 1
-#define AHEAD_PLE 2
-static int ahead_decode(magma_fwd *f, const uint32_t *tokens, uint32_t n_tok, uint32_t first, int parts, char *err,
-                        size_t err_len);
 
 // Position pos's row in layer A's ring of raw indexer keys (raw_rows).
 static magma_arg raw_row(const magma_fwd *f, const at_layer *A, uint32_t pos) {
@@ -3286,47 +3315,26 @@ static int encode(magma_fwd *f, magma_batch *b, const uint32_t *tokens, uint32_t
                   char *err, size_t err_len) {
     const magma_model *m = f->m;
     const magma_hparams *hp = &m->hp;
-    const magma_tensor *E = m->tok_embd, *O = m->output;
-    const uint32_t nt = r->n;
+    const magma_tensor *O = m->output;
+    const uint32_t nt = r->n, streams = f->res_len / hp->n_embd;
     const magma_arg x = r->x, normed = r->onorm, logits = r->ologits;
     f->n_seg = 0;
-    // A queued forward (magma_fwd_queue) starts at a pause: the feed writes the token's row, or
-    // qwen35moe's id for the row's gather, then releases it.
+    // A queued forward (magma_fwd_queue) starts at a pause: the feed writes the token's row, then
+    // releases it.
     const int queued = f->q.encoding;
     if (queued && magma_batch_await(b, f->q.fence, f->q.start, err, err_len)) return -1;
-    if (f->q4 && nt > 1) {
-        // A step's n-gram rows start first, into pemb, the history advanced through its tokens, read
-        // while the host encodes the layers before theirs; its token rows, decoded across the cores,
-        // start each token's streams. No batch in flight reads x or pemb (a step's batch ends before
-        // the next call). A failure leaves the n-gram rows in flight: the caller waits for them.
+    // The host decodes the tokens' embedding rows into x, each into its token's every stream, and no
+    // batch in flight reads x or pemb: a step's batch ends before the next call. The n-gram rows
+    // start first, read while the host encodes the layers before theirs.
+    if (nt > 1) {
+        // A step's n-gram rows go into pemb, the history advanced through its tokens. A failure
+        // leaves them in flight: the caller waits for them.
         ahead_rows(f, tokens, nt);
-        if (hp->ple_layer >= 0)
-            ple_launch(f, f->prep_rows, nt * hp->ple_n_heads,
-                       (float *)((uint8_t *)magma_buf_ptr(r->pemb.buf) + r->pemb.offset), tokens[0]);
-        if (ahead_decode(f, tokens, nt, 0, AHEAD_TOKEN, err, err_len)) return -1;
-        uint8_t *ps = magma_buf_ptr(x.buf);
-        for (uint32_t t = 0; t < nt; t++) {
-            const float *row = f->ahead + t * 2 * (size_t)hp->n_embd;
-            float *xt = (float *)(ps + x.offset) + t * f->res_len;
-            for (uint32_t s = 0; s < hp->hc; s++) memcpy(xt + (size_t)s * hp->n_embd, row, hp->n_embd * sizeof(float));
-        }
-    } else if (f->q4 && queued) {
-        // The row and the n-gram rows are the feed's.
-    } else if (f->q4) {
-        // The token table stays on the host (magma_fwd_new): its row, decoded there, starts every
-        // stream; no batch in flight may read io. The n-gram rows start first, read while the
-        // host encodes the layers before theirs.
+        if (hp->ple_layer >= 0) ple_launch(f, f->prep_rows, nt * hp->ple_n_heads, arg_host(r->pemb), tokens[0]);
+        if (embed_rows(f, tokens, nt, streams, arg_host(x), err, err_len)) return -1;
+    } else if (!queued) {  // a queued forward's rows are the feed's
         if (hp->ple_layer >= 0) ple_start(f, tokens[0]);
-        float *xs = magma_buf_ptr(f->io);
-        if (decode_row(m, E, tokens[0], xs, err, err_len)) return -1;
-        for (uint32_t s = 1; s < hp->hc; s++) memcpy(xs + (size_t)s * hp->n_embd, xs, hp->n_embd * sizeof(float));
-    } else if ((nt == 1 && !queued ? magma_k_get_row(b, E->type, (uint32_t)E->ne[0], (uint32_t)E->ne[1], tokens[0],
-                                                   f->tok_embd, x, err, err_len)
-                                   : magma_k_get_rows(b, E->type, (uint32_t)E->ne[0], (uint32_t)E->ne[1], nt,
-                                                    queued ? (magma_arg){f->io, f->io_qtok} : r->tok, f->tok_embd, x,
-                                                    err, err_len)) ||
-               segment(f, b, MAGMA_SEG_EMBED, 1, err, err_len)) {
-        return -1;
+        if (embed(f, tokens[0], streams, arg_host(x), err, err_len)) return -1;
     }
     // Segments of 1, 2, 4 layers, doubling up to f->split: the GPU starts after the first layer and
     // the host encodes each next segment while the GPU runs the one before, half as long. No flush
@@ -3550,16 +3558,9 @@ int magma_fwd_queue_feed(magma_fwd *f, uint32_t token, char *err, size_t err_len
     }
     if (!rc) {
         ((_Float16 *)magma_buf_ptr(f->mask))[q->pos] = 0;
-        if (f->q4) {
-            // As encode's: the n-gram rows start first, the token's row starts every stream.
-            if (hp->ple_layer >= 0) ple_start(f, token);
-            float *xs = magma_buf_ptr(f->io);
-            rc = decode_row(m, m->tok_embd, token, xs, err, err_len);
-            for (uint32_t s = 1; !rc && s < hp->hc; s++)
-                memcpy(xs + (size_t)s * hp->n_embd, xs, hp->n_embd * sizeof(float));
-        } else {
-            *(int32_t *)((uint8_t *)magma_buf_ptr(f->io) + f->io_qtok) = (int32_t)token;
-        }
+        // As encode's: the n-gram rows start first, the token's row starts every stream.
+        if (hp->ple_layer >= 0) ple_start(f, token);
+        rc = embed(f, token, f->res_len / hp->n_embd, magma_buf_ptr(f->io), err, err_len);
     }
     // Released even after a failure: the GPU must not spin for ever, and the caller then resets.
     stream_open(f);
@@ -4479,7 +4480,7 @@ static int prompt_moe(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_un
 }
 
 // As magma_fwd_layer's qwen4exp layer for each of the n_units micro-batches at u, their hc streams in
-// their x (unit_make): the n-gram block on its layer, their n-gram embeddings in pemb (prep_unit),
+// their x (unit_make): the n-gram block on its layer, their n-gram embeddings in pemb (ple_decode),
 // then the mixer and the MoE block each between a hyper-connection mixer and a combine, whose
 // injections in inj sit out of the regions the block between uses. The micro-batches take the mixer
 // block and their routes in order, a DeltaNet layer's states passing from one to the next and an
@@ -4593,37 +4594,28 @@ static int prompt_layer(magma_fwd *f, magma_batch **b_io, uint32_t il, const pro
                : 0;
 }
 
-// qwen4exp's host rows of a micro-batch, a token per call of ahead_token across the cores
-// (dispatch_apply_f), into f->ahead: its embedding row from the mapping, its n-gram rows from
-// ple_raw (fetch_ple), as parts asks; a step reads its n-gram rows on its own (encode). The token
-// and n-gram tables stay on the host (magma_fwd_new); their rows come from the SSD unless the file
-// cache holds the token row (another process, or a longer prompt, evicts it), and fetched in order
-// took 0.52 s per 512 tokens with the GPU idle, so magma_fwd_prompt fetches them on threads
-// (ahead_touch): a group's embedding rows decoded as it starts, its n-gram rows at the n-gram
-// layer (prompt_ple_rows), whose wait the GPU's layers before it cover.
-typedef struct {
-    magma_fwd *f;
-    const uint32_t *tokens;
-    uint32_t first;  // the tokens' first row in ple_raw, in tokens
-    int parts;       // AHEAD_TOKEN, AHEAD_PLE or both
-    atomic_int failed;
-    char err[256];  // the first failure's
-} ahead_job;
-
-static void ahead_token(void *ctx, size_t t) {
-    ahead_job *J = ctx;
+// A prompt's host rows: the embedding rows, decoded from the mapping into a group's units as it
+// starts (embed_rows), and qwen4exp's n-gram rows, from ple_raw (fetch_ple) into the units' pemb at
+// the n-gram layer (prompt_host_rows), whose wait the GPU's layers before it cover; a step reads its
+// n-gram rows on its own (encode). They come from the SSD unless the file cache holds the token row
+// (another process, or a longer prompt, evicts it), and fetched in order took 0.52 s per 512 tokens
+// with the GPU idle, so magma_fwd_prompt fetches them on threads (ahead_touch).
+static void ple_decode_token(void *ctx, size_t t) {
+    host_job *J = ctx;
     const magma_model *m = J->f->m;
-    const magma_hparams *hp = &m->hp;
-    const uint32_t n = hp->n_embd, nh = hp->ple_n_heads;
-    const int ple = J->parts & AHEAD_PLE;
-    float *row = J->f->ahead + t * 2 * (size_t)n;
+    const uint32_t nh = m->hp.ple_n_heads, hd = m->hp.ple_head_dim;
+    const uint64_t len = magma_tensor_row_bytes(m->ple_embd);
     char err[sizeof J->err];
-    int rc = J->parts & AHEAD_TOKEN ? decode_row(m, m->tok_embd, J->tokens[t], row, err, sizeof err) : 0;
-    const uint64_t len = ple ? magma_tensor_row_bytes(m->ple_embd) : 0;
-    for (uint32_t h = 0; !rc && ple && h < nh; h++)
-        rc = decode_bytes(m->ple_embd, J->f->ple_raw + ((J->first + t) * (size_t)nh + h) * len,
-                          row + n + (size_t)h * hp->ple_head_dim, err, sizeof err);
-    if (rc && !atomic_exchange(&J->failed, 1)) memcpy(J->err, err, sizeof err);
+    for (uint32_t h = 0; h < nh; h++)
+        if (decode_bytes(m->ple_embd, J->f->ple_raw + ((J->first + t) * (size_t)nh + h) * len,
+                         J->dst + t * m->hp.n_embd + (size_t)h * hd, err, sizeof err))
+            return host_failed(J, err);
+}
+
+// The n-gram rows of n_tok tokens, ple_raw's from token first's on, into pemb, n_embd floats a token.
+static int ple_decode(const magma_fwd *f, uint32_t n_tok, uint32_t first, float *pemb, char *err, size_t err_len) {
+    host_job J = {.f = f, .first = first, .dst = pemb};
+    return host_rows(&J, n_tok, ple_decode_token, err, err_len);
 }
 
 // The n-gram history advances token by token as ple's, so the rows' indices come first, in order,
@@ -4648,7 +4640,7 @@ static void touch_row(const magma_model *m, const magma_tensor *t, uint64_t row)
     for (uintptr_t p = a; p < a + len; p = (p | (page - 1)) + 1) (void)*(const volatile uint8_t *)p;
 }
 
-// Token t's n-gram rows ready for ahead_token, read into ple_raw in prep_rows's order; the first
+// Token t's n-gram rows ready for ple_decode, read into ple_raw in prep_rows's order; the first
 // failure into ahead_err.
 static void fetch_ple(magma_fwd *f, uint32_t t) {
     const magma_model *m = f->m;
@@ -4712,20 +4704,6 @@ static void ahead_touch(magma_fwd *f, const uint32_t *tokens, uint32_t n_tok, qo
     dispatch_group_async_f(f->ahead_group, dispatch_get_global_queue(qos, 0), f, fetch_tokens);
 }
 
-// The rows' decoding into f->ahead as parts asks, the n-gram rows from ple_raw's from token
-// first's on (a fetch's).
-static int ahead_decode(magma_fwd *f, const uint32_t *tokens, uint32_t n_tok, uint32_t first, int parts, char *err,
-                        size_t err_len) {
-    ahead_job J = {.f = f, .tokens = tokens, .first = first, .parts = parts};
-    atomic_init(&J.failed, 0);
-    dispatch_apply_f(n_tok, DISPATCH_APPLY_AUTO, &J, ahead_token);
-    if (atomic_load(&J.failed)) {
-        magma_errf(err, err_len, "%s", J.err);
-        return -1;
-    }
-    return 0;
-}
-
 // The fetch on ahead_group ended, or its failure.
 static int fetch_wait(magma_fwd *f, char *err, size_t err_len) {
     dispatch_group_wait(f->ahead_group, DISPATCH_TIME_FOREVER);
@@ -4734,92 +4712,53 @@ static int fetch_wait(magma_fwd *f, char *err, size_t err_len) {
     return -1;
 }
 
-static float *arg_host(magma_arg a) { return (float *)((uint8_t *)magma_buf_ptr(a.buf) + a.offset); }
-
-typedef struct {
-    const magma_fwd *f;
-    float *x, *pemb;
-    int parts;
-} prep_job;
-
-static void prep_token(void *ctx, size_t t) {
-    const prep_job *J = ctx;
-    const magma_hparams *hp = &J->f->m->hp;
-    const uint32_t n = hp->n_embd;
-    const float *ahead = J->f->ahead + t * 2 * (size_t)n;
-    float *xt = J->x + t * J->f->res_len;
-    if (J->parts & AHEAD_TOKEN)
-        for (uint32_t s = 0; s < hp->hc; s++) memcpy(xt + (size_t)s * n, ahead, n * sizeof(float));
-    if (J->parts & AHEAD_PLE) memcpy(J->pemb + t * n, ahead + n, n * sizeof(float));
-}
-
-// qwen4exp's host writes of micro-batch u as parts asks, its tokens at tokens, their n-gram rows
-// ple_raw's from token first's on: the rows decoded into f->ahead (ahead_decode), then a token per
-// call of prep_token across the cores, token t's embedding row into each of its hc streams in u's x
-// and its n-gram rows into u's pemb. The causal masks are the GPU's (prompt_attention).
-static int prep_unit(magma_fwd *f, const prompt_unit *u, const uint32_t *tokens, uint32_t first, int parts,
-                     char *err, size_t err_len) {
-    if (f->m->hp.ple_layer < 0) parts &= ~AHEAD_PLE;
-    if (!parts) return 0;
-    if (ahead_decode(f, tokens, u->n_tok, first, parts, err, err_len)) return -1;
-    prep_job J = {.f = f, .x = arg_host(u->r.x), .pemb = arg_host(u->r.pemb), .parts = parts};
-    dispatch_apply_f(u->n_tok, DISPATCH_APPLY_AUTO, &J, prep_token);
-    return 0;
-}
-
-// qwen4exp's n-gram rows of the n_units micro-batches at u, tokens theirs from the first, into
-// their pemb before layer il, the n-gram layer, is encoded (prompt_layer_q4's ple): the open
-// command buffer committed, so the GPU runs the layers before while the host waits for the group's
-// fetch (ahead_touch), then decoded (prep_unit); then the next group's fetch, n_next tokens at next,
-// begun under the rest of this group's GPU work, ple_raw and prep_rows free again. No command
-// buffer reads pemb before the n-gram layer, so the writes need not wait for the GPU.
-static int prompt_ple_rows(magma_fwd *f, magma_batch *b, uint32_t il, const uint32_t *tokens, const prompt_unit *u,
-                           uint32_t n_units, const uint32_t *next, uint32_t n_next, char *err, size_t err_len) {
+// The host rows' turn before layer il of a group of n_units micro-batches at u: qwen4exp's n-gram
+// layer, whose rows go into the units' pemb before it is encoded (prompt_layer_q4's ple), layer 0
+// without one. The open command buffer committed, so the GPU runs the layers before while the host
+// waits for the group's fetch (ahead_touch), the n-gram rows decoded (ple_decode); then the next
+// group's fetch, n_next tokens at next, begun under the rest of this group's GPU work, ple_raw and
+// prep_rows free again. No command buffer reads pemb before the n-gram layer, so the writes need not
+// wait for the GPU.
+static int prompt_host_rows(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_unit *u, uint32_t n_units,
+                            const uint32_t *next, uint32_t n_next, char *err, size_t err_len) {
     // Profiling closes each segment as it ends (segment), and before layer 0 nothing is encoded.
     if (!f->profile && il > 0 && magma_batch_flush(b, err, err_len)) return -1;
     const double w0 = now();
     if (fetch_wait(f, err, err_len)) return -1;
     f->pt.ahead += now() - w0;
-    for (uint32_t k = 0; k < n_units; k++) {
-        const uint32_t at = u[k].pos - u->pos;
-        if (prep_unit(f, &u[k], tokens + at, at, AHEAD_PLE, err, err_len)) return -1;
-    }
+    if (f->m->hp.ple_layer >= 0)
+        for (uint32_t k = 0; k < n_units; k++)
+            if (ple_decode(f, u[k].n_tok, u[k].pos - u->pos, arg_host(u[k].r.pemb), err, err_len)) return -1;
     if (n_next) ahead_touch(f, next, n_next, QOS_CLASS_UTILITY);
     return 0;
 }
 
-// A group of n_units micro-batches at u, tokens theirs from the first: the embedding rows, every
-// layer, and with head the last token's output norm, logits and greedy pick into io. With qwen4exp
-// the rows are in the units' x (prep_unit) and, at the n-gram layer, pemb (prompt_ple_rows), which
-// begins the fetch of the next group's n_next tokens at next. The ids and the masks are written
-// now, so the batch must end before another is encoded. With staging slots *b_io is ended and
-// replaced at each MoE layer (prompt_sync), NULL after a failed one.
+// A group of n_units micro-batches at u, tokens theirs from the first, their embedding rows in the
+// units' x (prompt_run): every layer, and with head the last token's output norm, logits and greedy
+// pick into io. The fetch of the next group's n_next tokens at next begins in prompt_host_rows. The
+// ids and the masks are written now, so the batch must end before another is encoded. With staging
+// slots *b_io is ended and replaced at each MoE layer (prompt_sync), NULL after a failed one.
 static int mtp_prompt(magma_fwd *f, magma_batch *b, uint32_t n_tok, uint32_t pos, char *err, size_t err_len);
 
 static int encode_prompt(magma_fwd *f, magma_batch **b_io, const uint32_t *tokens, const prompt_unit *u,
                          uint32_t n_units, const uint32_t *next, uint32_t n_next, int head, char *err,
                          size_t err_len) {
     const magma_hparams *hp = &f->m->hp;
-    const magma_tensor *E = f->m->tok_embd, *O = f->m->output;
+    const magma_tensor *O = f->m->output;
     const prompt_unit *end = &u[n_units - 1];
     const uint32_t pos = u->pos, n_tok = end->pos + end->n_tok - pos;
     int32_t *ids = (int32_t *)((uint8_t *)magma_buf_ptr(f->pcur) + f->p.ids);
     const double t0 = now();
     f->n_seg = 0;
-    // The first unit's ids: the embedding rows' of a model without groups, the MTP draft's cells'.
+    // The first unit's ids, the MTP draft's cells'.
     for (uint32_t t = 0; t < u->n_tok; t++) ids[t] = (int32_t)tokens[t];
     _Float16 *mask = magma_buf_ptr(f->mask);
     for (uint32_t t = 0; t < n_tok; t++) mask[pos + t] = 0;  // visible to the tokens that follow, as magma_fwd_attention does
-    const magma_arg x = p_arg(f, f->p.x);
-    if (!f->q4 && (magma_k_get_rows(*b_io, E->type, (uint32_t)E->ne[0], (uint32_t)E->ne[1], u->n_tok,
-                                  p_arg(f, f->p.ids), f->tok_embd, x, err, err_len) ||
-                   segment(f, *b_io, MAGMA_SEG_EMBED, 1, err, err_len)))
-        return -1;
     const double t1 = now();
     f->pt.prep += t1 - t0;
     const uint32_t ple_at = hp->ple_layer > 0 ? (uint32_t)hp->ple_layer : 0;
     for (uint32_t il = 0; il < hp->n_layer; il++) {
-        if ((f->q4 && il == ple_at && prompt_ple_rows(f, *b_io, il, tokens, u, n_units, next, n_next, err, err_len)) ||
+        if ((il == ple_at && prompt_host_rows(f, *b_io, il, u, n_units, next, n_next, err, err_len)) ||
             prompt_layer(f, b_io, il, u, n_units, err, err_len))
             return -1;
         const int split_here = !f->profile && f->split && (il + 1) % f->split == 0 && il + 1 < hp->n_layer;
@@ -4919,8 +4858,8 @@ static int prompt_run(magma_fwd *f, const uint32_t *tokens, uint32_t n, uint32_t
     }
     const uint32_t per = f->group * MAGMA_FWD_UBATCH;  // a group's tokens at most
     // The first group's rows fetched while the cache moves experts to lend its slots and the GPU
-    // runs the layers before the n-gram one (prompt_ple_rows).
-    if (f->q4) ahead_touch(f, tokens, n < per ? n : per, QOS_CLASS_USER_INITIATED);
+    // runs the layers before the n-gram one (prompt_host_rows).
+    ahead_touch(f, tokens, n < per ? n : per, QOS_CLASS_USER_INITIATED);
     // The staging sets are the cache's slots, lent for the prompt; no batch runs
     // yet. A group's layers read their missing experts once for all its micro-batches when a round
     // holds them (prompt_experts_of), so the sets take their larger size from the start.
@@ -4940,7 +4879,7 @@ static int prompt_run(magma_fwd *f, const uint32_t *tokens, uint32_t n, uint32_t
         for (uint32_t k = 0; k < n_u; k++) {
             const uint32_t at = k * MAGMA_FWD_UBATCH, n_tok = n_here - at < MAGMA_FWD_UBATCH ? n_here - at : MAGMA_FWD_UBATCH;
             units[k] = unit_make(f, k, pos + done + at, n_tok);
-            if (f->q4 && prep_unit(f, &units[k], tokens + done + at, at, AHEAD_TOKEN, err, err_len)) {
+            if (embed_rows(f, tokens + done + at, n_tok, f->res_len / hp->n_embd, arg_host(units[k].r.x), err, err_len)) {
                 magma_fwd_reset(f);
                 return -1;
             }
@@ -4955,14 +4894,14 @@ static int prompt_run(magma_fwd *f, const uint32_t *tokens, uint32_t n, uint32_t
             return -1;
         }
         f->stage_busy = 0;  // the batch before has ended
-        // The next group's rows, fetched from this one's n-gram layer on (prompt_ple_rows).
+        // The next group's rows, fetched from this one's n-gram layer on (prompt_host_rows).
         const uint32_t next = done + n_here, n_next = n - next < per ? n - next : per;
         // The n-gram history as this group leaves it, for a stop: the read-ahead advances it
         // through the next one's tokens.
         int32_t prev_here[MAGMA_PLE_MAX_NGRAM];
         memcpy(prev_here, f->prev, sizeof f->prev);
         f->take = next == n;
-        const int rc = encode_prompt(f, &b, tokens + done, units, n_u, tokens + next, f->q4 ? n_next : 0, next == n,
+        const int rc = encode_prompt(f, &b, tokens + done, units, n_u, tokens + next, n_next, next == n,
                                      err, err_len);
         f->take = 0;
         // Ending frees the batch even after a failure; a failed prompt_sync left none.
@@ -5242,8 +5181,8 @@ static int mtp_layout(magma_fwd *f, uint64_t *w_len, uint64_t *io_len, char *err
         A->iq.offset = take(io_len, (uint64_t)hp->idx_n_head * idx_n);
         A->iscore.offset = take(io_len, n_pool_max ? n_pool_max : 1);
         A->ilist.offset = take_bytes(io_len, magma_k_flash_attn_idx_bytes(1, f->n_sel));
-        f->mtp_emb = take(io_len, (uint64_t)MAGMA_FWD_UBATCH * n);
     }
+    f->mtp_emb = take(io_len, (uint64_t)MAGMA_FWD_UBATCH * n);
     f->mtp_mask = take_bytes(io_len, n_kv * sizeof(_Float16));
     f->mtp_table = take_bytes(io_len, (uint64_t)hp->n_expert * sizeof(int32_t));
     f->mtp_h = take(io_len, hw);
@@ -5447,8 +5386,8 @@ static int mtp_in(magma_fwd *f, magma_batch *b, const fwd_rows *r, magma_arg emb
 // layer, and the trunk's head after shared_head_norm; qwen4exp's as ref.c's mtp_qwen4, its hc streams
 // in the residual, its blocks between mixers and combines, its head mixer before the head. The
 // trunk's scratch rows serve the blocks, the stream and outputs are the draft's own. hin is h's
-// location on the GPU. qwen4exp's embedding row is decoded now into mtp_emb's row of pos, which no
-// batch in flight may read.
+// location on the GPU. The embedding row is decoded now into mtp_emb's row of pos, which no batch in
+// flight may read.
 static int mtp_encode(magma_fwd *f, magma_batch *b, magma_arg hin, uint32_t token, uint32_t pos, char *err,
                       size_t err_len) {
     const magma_model *m = f->m;
@@ -5463,15 +5402,8 @@ static int mtp_encode(magma_fwd *f, magma_batch *b, magma_arg hin, uint32_t toke
     const ffn_layer *F = &f->ff[il];
     const hc_layer *C = &f->hc[il];
     const magma_layer *W = &m->mtp;
-    const magma_tensor *E = m->tok_embd;
-    magma_arg emb = x;  // the embedding row, until eh_proj writes x
-    if (f->q4) {
-        emb = (magma_arg){f->mtp_io, f->mtp_emb + (uint64_t)(pos % MAGMA_FWD_UBATCH) * nb};
-        if (decode_row(m, E, token, (float *)((uint8_t *)magma_buf_ptr(f->mtp_io) + emb.offset), err, err_len))
-            return -1;
-    } else if (magma_k_get_row(b, E->type, (uint32_t)E->ne[0], (uint32_t)E->ne[1], token, f->tok_embd, x, err,
-                               err_len))
-        return -1;
+    const magma_arg emb = {f->mtp_io, f->mtp_emb + (uint64_t)(pos % MAGMA_FWD_UBATCH) * nb};
+    if (embed(f, token, 1, arg_host(emb), err, err_len)) return -1;
     int rc;
     if (mtp_in(f, b, &r, emb, hin, cat, err, err_len) || attention(f, b, il, pos, &r, r.h, r.mix, err, err_len))
         return -1;
@@ -5548,45 +5480,22 @@ int magma_fwd_mtp(magma_fwd *f, magma_batch *b, const float *h, uint32_t token, 
 // their drafts (magma_fwd_mtp) write them bit for bit, MAGMA_MATVEC_MAX_TOK tokens at a time through
 // mtp_in and cache_cells, the rest of the draft not computed: so a cell shown after them may hold
 // anything when a draft runs. The trunk's state before token 0 is at h0, before token t > 0 at h1's
-// row t - 1, magma_hidden_len floats each. qwen4exp's embedding rows go into mtp_emb's rows of their
-// positions, which no batch in flight may read, from ahead (ahead_decode's rows, 2 n_embd floats
-// apart) or else decoded from the ids now; a chunk stops where those rows wrap.
+// row t - 1, magma_hidden_len floats each. The embedding rows are decoded now into mtp_emb's rows of
+// their positions, which no batch in flight may read; a chunk stops where those rows wrap.
 static int mtp_cells(magma_fwd *f, magma_batch *b, magma_arg h0, magma_arg h1, uint32_t first, uint32_t pos, uint32_t n,
-                     const float *ahead, char *err, size_t err_len) {
-    const magma_model *m = f->m;
-    const magma_hparams *hp = &m->hp;
-    const magma_tensor *E = m->tok_embd;
-    const uint32_t ne = hp->n_embd;
-    const uint64_t nb = (uint64_t)ne * sizeof(float), hrow = (uint64_t)magma_hidden_len(hp) * sizeof(float);
-    const int32_t *ids = (const int32_t *)((const uint8_t *)magma_buf_ptr(f->pcur) + f->p.ids) + first;
-    uint8_t *io = magma_buf_ptr(f->mtp_io);
+                     char *err, size_t err_len) {
+    const magma_hparams *hp = &f->m->hp;
+    const uint64_t nb = (uint64_t)hp->n_embd * sizeof(float), hrow = (uint64_t)magma_hidden_len(hp) * sizeof(float);
+    const uint32_t *ids = (const uint32_t *)((const uint8_t *)magma_buf_ptr(f->pcur) + f->p.ids) + first;
     const int joined = h1.buf == h0.buf && h1.offset == h0.offset + hrow;  // token 0's state the rows' first
     for (uint32_t t = 0, c; t < n; t += c) {
         c = n - t < MAGMA_MATVEC_MAX_TOK ? n - t : MAGMA_MATVEC_MAX_TOK;
         if (t == 0 && !joined) c = 1;
         const uint32_t row = (pos + t) % MAGMA_FWD_UBATCH;
-        if (f->q4 && row + c > MAGMA_FWD_UBATCH) c = MAGMA_FWD_UBATCH - row;
+        if (row + c > MAGMA_FWD_UBATCH) c = MAGMA_FWD_UBATCH - row;
         const fwd_rows r = rows_mtp(f, c);
-        magma_arg emb = r.x;  // until eh_proj writes x
-        if (f->q4) {
-            emb = (magma_arg){f->mtp_io, f->mtp_emb + row * nb};
-            for (uint32_t u = 0; u < c; u++) {
-                float *dst = (float *)(io + emb.offset + u * nb);
-                if (ahead) memcpy(dst, ahead + (size_t)(t + u) * 2 * ne, nb);
-                else if (decode_row(m, E, (uint32_t)ids[t + u], dst, err, err_len)) return -1;
-            }
-        } else {  // one launch for the chunk where its ids' offset is a valid argument (the prompt's), else one a row
-            const uint64_t ids_off = f->p.ids + (uint64_t)(first + t) * sizeof(int32_t);
-            const uint32_t nrows = (uint32_t)E->ne[1];
-            if (ids_off % MAGMA_ARG_ALIGN == 0) {
-                if (magma_k_get_rows(b, E->type, ne, nrows, c, p_arg(f, ids_off), f->tok_embd, emb, err, err_len))
-                    return -1;
-            } else
-                for (uint32_t u = 0; u < c; u++)
-                    if (magma_k_get_row(b, E->type, ne, nrows, (uint32_t)ids[t + u], f->tok_embd, arg_at(emb, u * nb),
-                                        err, err_len))
-                        return -1;
-        }
+        const magma_arg emb = {f->mtp_io, f->mtp_emb + row * nb};
+        if (embed_rows(f, ids + t, c, 1, arg_host(emb), err, err_len)) return -1;
         const magma_arg hin = t ? arg_at(h1, (t - 1) * hrow) : h0;
         if (mtp_in(f, b, &r, emb, hin, p_arg(f, f->p.mcat), err, err_len) ||
             cache_cells(f, b, hp->n_layer, pos + t, &r, r.h, p_arg(f, f->p.mik), p_arg(f, f->p.mimean), err, err_len))
@@ -5610,8 +5519,8 @@ static int mtp_fill(magma_fwd *f, magma_batch *b, char *err, size_t err_len) {
         return -1;
     }
     const uint32_t k = f->mtp_done - f->step_pos;  // the step's row of token mtp_done, at least 1
-    if (mtp_cells(f, b, p_arg(f, step_h(f, k - 1)), p_arg(f, step_h(f, k)), k, f->mtp_done, f->n_pos - f->mtp_done, NULL,
-                  err, err_len))
+    if (mtp_cells(f, b, p_arg(f, step_h(f, k - 1)), p_arg(f, step_h(f, k)), k, f->mtp_done, f->n_pos - f->mtp_done, err,
+                  err_len))
         return -1;
     f->mtp_done = f->n_pos;
     return 0;
@@ -5679,8 +5588,7 @@ int magma_fwd_mtp_next(magma_fwd *f, magma_batch *b, uint32_t token, char *err, 
 // The MTP draft's cache cells of a prompt micro-batch (magma_fwd_prompt), whose ids are pscratch's:
 // each token's cell from its embedding and the trunk's state before it (mtp_cells); the state before
 // the batch's first token in row 0 of mtp_rows. qwen35moe's states after the output norm go into
-// mtp_rows from row 1; qwen4exp's hc streams are read where the batch's layers left them, its
-// embedding rows from ahead_decode's.
+// mtp_rows from row 1; qwen4exp's hc streams are read where the batch's layers left them.
 static int mtp_prompt(magma_fwd *f, magma_batch *b, uint32_t n_tok, uint32_t pos, char *err, size_t err_len) {
     const magma_hparams *hp = &f->m->hp;
     const uint64_t row = (uint64_t)hp->n_embd * sizeof(float);
@@ -5691,8 +5599,7 @@ static int mtp_prompt(magma_fwd *f, magma_batch *b, uint32_t n_tok, uint32_t pos
     if (!f->q4 && magma_k_rms_norm(b, hp->n_embd, n_tok, (float)hp->rms_eps, p_arg(f, f->p.x), f->output_norm,
                                  arg_at(rows, row), err, err_len))
         return -1;
-    return mtp_cells(f, b, rows, f->q4 ? p_arg(f, step_h(f, 0)) : arg_at(rows, row), 0, pos, n_tok,
-                     f->q4 ? f->ahead : NULL, err, err_len);
+    return mtp_cells(f, b, rows, f->q4 ? p_arg(f, step_h(f, 0)) : arg_at(rows, row), 0, pos, n_tok, err, err_len);
 }
 
 const float *magma_fwd_mtp_logits(const magma_fwd *f) {
