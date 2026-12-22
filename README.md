@@ -23,18 +23,18 @@ The server handles one request at a time and reads text only. Images, `response_
 
 ## Performance
 
-Against [Splash](https://github.com/paperniuk/splash) at commit 4e1b206, on 21 December 2026: M1 Pro 16 GB, Qwen4-35B-A3B at IQ2_S with a DFlash 2 drafter, memory budgets of 10.4 to 10.5 GB, code prompts of 7,936 (8K) and 130,816 (128K) tokens, 256 tokens decoded greedily.
+magma 0.1.2 against [Splash](https://github.com/paperniuk/splash) 1.9.1-m1, on 22 December 2026: M1 Pro 16 GB, Qwen4-35B-A3B at IQ2_S with a DFlash 2 drafter, memory budgets of 10.4 to 10.5 GB for magma and 11.1 GB for Splash, code prompts of 7,936 (8K) and 130,816 (128K) tokens, 256 tokens decoded greedily.
 
 | | magma, 8K | Splash, 8K | magma, 128K | Splash, 128K |
 | --- | --- | --- | --- | --- |
-| Prompt read, tokens a second | 509 | 479 | 490 | 450 |
-| Decode of Splash's text, ms a token | 14.9 | 16.4 | 16.5 | 23.5 |
-| Decode of Splash's text, tokens a second | 67 | 61 | 61 | 43 |
-| Rise in wired memory, GB | 10.27 | 10.83 | 10.37 | 11.28 |
+| Prompt read, tokens a second | 520 | 490 | 507 | 472 |
+| Decode of Splash's text, ms a token | 14.8 | 15.4 | 15.8 | 24.7 |
+| Decode of Splash's text, tokens a second | 68 | 65 | 63 | 40 |
+| Rise in wired memory, GB | 10.24 | 10.72 | 10.44 | 11.38 |
 
 Each figure is the middle of the range over repeated runs, which differ by less than 3%.
 
-Both engines write slightly different texts, so magma was made to decode Splash's; on its own text it took 18.5 ms a token (54 tokens a second) at 8K and 15.5 ms (64) at 128K. These runs used a GPU wired limit raised to 13,312 MiB, the realigned model and read-ahead matrices fitted on other texts than the one `magma ahead` uses. Other prompts, Macs and macOS's default limit have not been measured.
+Both engines write slightly different texts, so magma was made to decode Splash's; on its own text it took 18.4 ms a token (54 tokens a second) at 8K and 15.2 ms (66) at 128K. These runs used a GPU wired limit raised to 13,312 MiB, the realigned model and read-ahead matrices fitted on other texts than the one `magma ahead` uses. Other prompts, Macs and macOS's default limit have not been measured.
 
 ## Quick start
 
