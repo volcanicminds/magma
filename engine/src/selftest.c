@@ -35,6 +35,8 @@
 #include "kernels.h"
 #include "kld.h"
 #include "model.h"
+#include "models.h"
+#include "opts.h"
 #include "profile.h"
 #include "quant.h"
 #include "ref.h"
@@ -42,6 +44,7 @@
 #include "dflash.h"
 #include "draft.h"
 #include "experts.h"
+#include "fileio.h"
 #include "fwd.h"
 #include "sampler.h"
 #include "states.h"
@@ -3243,10 +3246,10 @@ static int test_profile(void) {
         r.ram_bytes = p.ram_bytes / 2;
         struct stat st;
         whole = magma_profile_write(&p, fpath, err, sizeof err) == 0 && chmod(fpath, 0640) == 0 &&
-                chmod(dpath, 0555) == 0 && magma_profile_writable(fpath, err, sizeof err) != 0 &&
+                chmod(dpath, 0555) == 0 && magma_file_writable(fpath, err, sizeof err) != 0 &&
                 magma_profile_write(&r, fpath, err, sizeof err) != 0 &&
                 magma_profile_load(&q, fpath, err, sizeof err) == 0 && q.ram_bytes == p.ram_bytes;
-        whole = chmod(dpath, 0700) == 0 && whole && magma_profile_writable(fpath, err, sizeof err) == 0 &&
+        whole = chmod(dpath, 0700) == 0 && whole && magma_file_writable(fpath, err, sizeof err) == 0 &&
                 magma_profile_write(&r, fpath, err, sizeof err) == 0 &&
                 magma_profile_load(&q, fpath, err, sizeof err) == 0 && q.ram_bytes == r.ram_bytes &&
                 stat(fpath, &st) == 0 && (st.st_mode & 0777) == 0640;
@@ -3255,7 +3258,7 @@ static int test_profile(void) {
         for (struct dirent *de; d && (de = readdir(d));) n_files += de->d_name[0] != '.';
         if (d) closedir(d);
         whole = whole && n_files == 1 && symlink(fpath, lpath) == 0 &&
-                magma_profile_writable(lpath, err, sizeof err) != 0 && strstr(err, "not a regular file") &&
+                magma_file_writable(lpath, err, sizeof err) != 0 && strstr(err, "not a regular file") &&
                 magma_profile_write(&p, lpath, err, sizeof err) != 0 && lstat(lpath, &st) == 0 && S_ISLNK(st.st_mode);
         unlink(lpath);
         unlink(fpath);
@@ -3264,6 +3267,167 @@ static int test_profile(void) {
     failed |= report(whole, "profile: a write into a read-only directory refused, its check too, the old profile "
                             "read back unchanged; once writable replaced, its mode kept, no file left beside it; a "
                             "link in its place refused and left a link");
+    return failed;
+}
+
+// A command line read, given its model from the map at path and checked; magma_args_check's return, or 3
+// when the map refuses it.
+static int with_map(magma_models *m, const char *path, int argc, const char *const *argv, magma_args *a, char *err,
+                    size_t err_len) {
+    memset(m, 0, sizeof *m);
+    const int rc = magma_args_read(argc, (char **)argv, a);
+    if (rc != 0) return rc;
+    return magma_models_apply(m, path, a, err, err_len) != 0 ? 3 : magma_args_check(a);
+}
+
+static int text_is(const magma_args *a, magma_opt o, const char *want) {
+    const char *s = magma_args_text(a, o);
+    return s && strcmp(s, want) == 0;
+}
+
+// The map of the user's models (models.h) and the command lines it completes.
+static int test_models(void) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[1024], path[1100], err[1024] = "";
+    snprintf(dir, sizeof dir, "%s/magma-models-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) return report(0, "models: a temporary directory");
+    snprintf(path, sizeof path, "%s/models.json", dir);
+
+    // Names taken from file names; a taken one gets a number.
+    static const char *const files[][2] = {
+        {"/m/Qwen4-35B-A3B-IQ2_S.gguf", "qwen4"},      {"/m/Ornith-1.5-IQ2_S-split.gguf", "ornith-1.5"},
+        {"/m/My Model (new)-Q4_K_M.GGUF", "my-model--new"}, {"/m/35B-F16.gguf", "35b-f16"},
+        {"/m/Qwen4-Coder-30B.gguf", "qwen4-coder"},    {"/m/---.gguf", "model"},
+        {"/m/Big-Fish-BF16.gguf", "big-fish"}};
+    magma_models m = {0}, q;
+    int names = 1;
+    char name[MAGMA_MODEL_NAME];
+    for (size_t k = 0; k < sizeof files / sizeof files[0]; k++) {
+        magma_model_name_from(&m, files[k][0], name);
+        names = names && strcmp(name, files[k][1]) == 0 && magma_model_name_ok(name);
+    }
+    names = names && !magma_model_name_ok("Qwen4") && !magma_model_name_ok("") && !magma_model_name_ok("./qwen4") &&
+            !magma_model_name_ok("qwen4.gguf") && !magma_model_name_ok("-c") && !magma_model_name_ok("a b");
+
+    // Two models written and read back, the first the default.
+    magma_entry *e = magma_models_add(&m, "qwen4", err, sizeof err);
+    int same = e != NULL;
+    if (e) {
+        snprintf(e->gguf, sizeof e->gguf, "/m/Qwen4 \"a\" 35B.gguf");
+        snprintf(e->drafter, sizeof e->drafter, "/m/q.dflash");
+        snprintf(e->ahead, sizeof e->ahead, "/m/q.ahead");
+        e->own = MAGMA_OWN_DRAFTER | MAGMA_OWN_AHEAD;
+        same = magma_entry_set(e, MAGMA_OPT_CTX, "65536") == 0 && magma_entry_set(e, MAGMA_OPT_MEMORY, "8.5") == 0 &&
+               magma_entry_set(e, MAGMA_OPT_KV_Q8, "true") == 0 && magma_entry_set(e, MAGMA_OPT_PORT, "9001") == 0;
+    }
+    magma_model_name_from(&m, "/other/qwen4-9B.gguf", name);
+    names = names && strcmp(name, "qwen4-2") == 0 && !magma_models_add(&m, "qwen4", err, sizeof err);
+    e = magma_models_add(&m, "ornith", err, sizeof err);
+    same = same && e != NULL;
+    if (e) snprintf(e->gguf, sizeof e->gguf, "/m/ornith.gguf");
+    same = same && magma_models_save(&m, path, err, sizeof err) == 0 &&
+           magma_models_load(&q, path, err, sizeof err) == 0 && q.n == 2 && strcmp(q.def, "qwen4") == 0;
+    if (same) {
+        const magma_entry *a = &m.v[0], *b = &q.v[0];
+        same = strcmp(a->gguf, b->gguf) == 0 && strcmp(a->drafter, b->drafter) == 0 &&
+               strcmp(a->ahead, b->ahead) == 0 && a->own == b->own && !*q.v[1].drafter && !q.v[1].own;
+        for (int o = 0; o < MAGMA_OPT_COUNT; o++)
+            same = same && !a->opt[o] == !b->opt[o] && (!a->opt[o] || strcmp(a->opt[o], b->opt[o]) == 0) &&
+                   !q.v[1].opt[o];
+        // The default removed: the first left takes its place.
+        magma_models_remove(&q, &q.v[0]);
+        same = same && q.n == 1 && strcmp(q.def, "ornith") == 0;
+        magma_models_free(&q);
+    }
+    int failed = report(names, "models: short names from file names, a taken one numbered, those that read as a path or "
+                               "an option refused");
+    failed |= report(same, "models: a map written reads back the same; the default removed, the next takes its place");
+
+    // Command lines: the kept options yield to the typed ones and to what those exclude.
+    magma_args a;
+    int by_name = 1;
+    static const char *const plain[] = {"magma", "serve", "qwen4"};
+    by_name = by_name && with_map(&q, path, 3, plain, &a, err, sizeof err) == 0 &&
+              strcmp(a.pos[0], "/m/Qwen4 \"a\" 35B.gguf") == 0 && magma_args_num(&a, MAGMA_OPT_CTX) == 65536 &&
+              magma_args_num(&a, MAGMA_OPT_MEMORY) == 8.5 && magma_args_kv(&a) == 1 &&
+              text_is(&a, MAGMA_OPT_DFLASH, "/m/q.dflash") && text_is(&a, MAGMA_OPT_AHEAD_FIT, "/m/q.ahead");
+    magma_args_free(&a);
+    magma_models_free(&q);
+    static const char *const typed[] = {"magma", "--keep-free", "6", "serve", "qwen4", "-c", "4096",
+                                        "--kv-f16", "--mtp", "--no-ahead-fit"};
+    by_name = by_name && with_map(&q, path, 10, typed, &a, err, sizeof err) == 0 &&
+              magma_args_num(&a, MAGMA_OPT_CTX) == 4096 && magma_args_num(&a, MAGMA_OPT_PORT) == 9001 &&
+              !magma_args_has(&a, MAGMA_OPT_MEMORY) && magma_args_num(&a, MAGMA_OPT_KEEP_FREE) == 6 &&
+              magma_args_kv(&a) == 0 && !magma_args_has(&a, MAGMA_OPT_DFLASH) &&
+              !magma_args_has(&a, MAGMA_OPT_AHEAD_FIT);
+    magma_args_free(&a);
+    magma_models_free(&q);
+    // No model: the default. Another command: the model and its files, not the server's options.
+    static const char *const none[] = {"magma", "serve", "--port", "9002"};
+    by_name = by_name && with_map(&q, path, 4, none, &a, err, sizeof err) == 0 && a.n_pos == 1 &&
+              strcmp(a.pos[0], "/m/Qwen4 \"a\" 35B.gguf") == 0 && magma_args_num(&a, MAGMA_OPT_PORT) == 9002;
+    magma_args_free(&a);
+    magma_models_free(&q);
+    static const char *const other[] = {"magma", "generate", "qwen4", "8", "p.ids"};
+    by_name = by_name && with_map(&q, path, 5, other, &a, err, sizeof err) == 0 &&
+              text_is(&a, MAGMA_OPT_DFLASH, "/m/q.dflash") && !magma_args_has(&a, MAGMA_OPT_MEMORY) &&
+              magma_args_kv(&a) == -1;
+    magma_args_free(&a);
+    magma_models_free(&q);
+    // A path as before, the map not read; a name of no model refused.
+    static const char *const file[] = {"magma", "serve", "./qwen4"}, *const unknown[] = {"magma", "serve", "qwen5"};
+    by_name = by_name && with_map(&q, path, 3, file, &a, err, sizeof err) == 0 && strcmp(a.pos[0], "./qwen4") == 0 &&
+              !magma_args_has(&a, MAGMA_OPT_CTX) && q.n == 0;
+    magma_args_free(&a);
+    magma_models_free(&q);
+    by_name = by_name && with_map(&q, path, 3, unknown, &a, err, sizeof err) == 3 && strstr(err, "no model of that name");
+    magma_args_free(&a);
+    magma_models_free(&q);
+    failed |= report(by_name, "models: serve by name takes the kept options but where the command line sets them or "
+                              "excludes them, serve alone the default model, other commands the model and its files, a "
+                              "path nothing");
+
+    // Damaged maps, each refused with its reason.
+    static const char *const bad[][2] = {
+        {"{", ""},
+        {"{\"magma\": \"settings\", \"version\": 1, \"models\": {}}", "version 1"},
+        {"{\"magma\": \"models\", \"version\": 2, \"models\": {}}", "version 1"},
+        {"{\"magma\": \"models\", \"version\": 1, \"models\": {}, \"more\": 1}", "unknown key more"},
+        {"{\"magma\": \"models\", \"version\": 1, \"default\": \"b\", \"models\": {\"a\": {\"gguf\": \"/a\"}}}", "default"},
+        {"{\"magma\": \"models\", \"version\": 1, \"models\": {\"a\": {}}}", "no gguf"},
+        {"{\"magma\": \"models\", \"version\": 1, \"models\": {\"a\": {\"gguf\": \"a.gguf\"}}}", "absolute"},
+        {"{\"magma\": \"models\", \"version\": 1, \"models\": {\"A\": {\"gguf\": \"/a\"}}}", "lower case"},
+        {"{\"magma\": \"models\", \"version\": 1, \"models\": {\"a\": {\"gguf\": \"/a\", \"options\": {\"ctx\": 1}}}}",
+         "ctx"},
+        {"{\"magma\": \"models\", \"version\": 1, \"models\": {\"a\": {\"gguf\": \"/a\", \"options\": {\"no\": 1}}}}",
+         "no option no"},
+        {"{\"magma\": \"models\", \"version\": 1, \"models\": {\"a\": {\"gguf\": \"/a\", \"own\": [\"b\"]}}}", "own"}};
+    int refused = 1;
+    for (size_t k = 0; k < sizeof bad / sizeof bad[0]; k++) {
+        err[0] = '\0';
+        refused = refused && magma_file_replace(path, bad[k][0], strlen(bad[k][0]), err, sizeof err) == 0 &&
+                  magma_models_load(&q, path, err, sizeof err) != 0 && q.n == 0 && strstr(err, path) &&
+                  strstr(err, bad[k][1]);
+    }
+    unlink(path);
+    refused = refused && magma_models_load(&q, path, err, sizeof err) == 0 && q.n == 0;
+    failed |= report(refused, "models: a map damaged, of another version, or with a key, a name, a path or an option it "
+                              "cannot hold refused with its reason; none there is an empty one");
+    magma_models_free(&m);
+    rmdir(dir);
+
+    // An option given before the command is taken after it too (magma_args_read), so no command may take
+    // two of one name.
+    int clash = 0;
+    for (int c = 0; c < MAGMA_CMD_COUNT; c++)
+        for (int x = 1; x < MAGMA_OPT_COUNT; x++)
+            for (int y = x + 1; y < MAGMA_OPT_COUNT; y++)
+                clash |= magma_cmd_takes((magma_cmd)c, (magma_opt)x) && magma_cmd_takes((magma_cmd)c, (magma_opt)y) &&
+                         strcmp(magma_opts[x].name, magma_opts[y].name) == 0;
+    static const char *const after[] = {"magma", "serve", "./x", "--memory", "8"};
+    const int moved = magma_args_parse(5, (char **)after, &a) == 0 && magma_args_num(&a, MAGMA_OPT_MEMORY) == 8;
+    magma_args_free(&a);
+    failed |= report(!clash && moved, "options: those of before the command read after it too, no two of one name");
     return failed;
 }
 
@@ -4968,6 +5132,7 @@ int magma_selftest(void) {
     failed |= test_mem_lock();
     failed |= test_thermal_awake();
     failed |= test_profile();
+    failed |= test_models();
     failed |= test_budget();
     failed |= test_draft();
     failed |= test_top_scan();

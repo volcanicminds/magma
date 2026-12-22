@@ -19,7 +19,8 @@ OBJS := build/main.o build/selftest.o build/syscheck.o build/gguf.o build/model.
         build/unicode_data.o build/tokenizer.o build/json.o build/chat.o build/sampler.o build/reply.o \
         build/http.o build/server.o build/states.o build/ple.o build/qsacheck.o build/draft.o build/opts.o \
         build/wizard.o build/dflash.o build/dfref.o build/anthropic.o build/schema.o \
-        build/schemagbnf.o build/grammar.o build/paths.o
+        build/schemagbnf.o build/grammar.o build/paths.o build/fileio.o \
+        build/ask.o build/models.o
 HDRS := $(wildcard src/*.h) $(wildcard kernels/*.h)
 export CLANG_MODULE_CACHE_PATH := $(CURDIR)/build/module-cache
 

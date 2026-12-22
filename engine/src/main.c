@@ -19,6 +19,7 @@
 #include "experts.h"
 #include "dfref.h"
 #include "draft.h"
+#include "fileio.h"
 #include "fwd.h"
 #include "gpu.h"
 #include "hwprobe.h"
@@ -26,6 +27,7 @@
 #include "kernels.h"
 #include "kld.h"
 #include "model.h"
+#include "models.h"
 #include "opts.h"
 #include "paths.h"
 #include "ple.h"
@@ -4990,7 +4992,7 @@ static int cmd_load(const char *path) {
 static int cmd_profile(const char *path, const char *out) {
     if (!thermal_allows_run("at the start")) return 1;
     char err[512];
-    if (magma_profile_writable(out, err, sizeof err) != 0) {
+    if (magma_file_writable(out, err, sizeof err) != 0) {
         fprintf(stderr, "%s\n", err);
         return 1;
     }
@@ -5379,7 +5381,7 @@ static int spawn_overhead(const char *path, const char *ids_path, uint64_t cache
 static int cmd_recommend(const char *path, const char *trace_path, const char *ids_path) {
     char err[512];
     if (!thermal_allows_run("at the start")) return 1;
-    if (magma_profile_writable(profile_path, err, sizeof err) != 0) {
+    if (magma_file_writable(profile_path, err, sizeof err) != 0) {
         fprintf(stderr, "%s\n", err);
         return 1;
     }
@@ -5990,6 +5992,18 @@ static int run_command(const magma_args *a, const char *argv0) {
     switch (a->cmd) {
     case MAGMA_CMD_SERVE:
         return cmd_serve(P[0], a);
+    case MAGMA_CMD_LS:
+    case MAGMA_CMD_ADD:
+    case MAGMA_CMD_RM: {
+        char err[512], map[PATH_MAX];
+        if (magma_models_path(map, err, sizeof err) != 0) {
+            fprintf(stderr, "%s\n", err);
+            return 1;
+        }
+        return a->cmd == MAGMA_CMD_LS    ? magma_models_ls(map, stdout)
+               : a->cmd == MAGMA_CMD_ADD ? magma_models_add_cmd(map, a, stdout)
+                                         : magma_models_rm_cmd(map, P[0], stdin, stdout);
+    }
     case MAGMA_CMD_RUN:
         return cmd_run(P[0], magma_args_has(a, MAGMA_OPT_PRINT_SETTINGS), argv0);
     case MAGMA_CMD_WIZARD:
@@ -6147,7 +6161,19 @@ static int run_command(const magma_args *a, const char *argv0) {
 
 static int dispatch(int argc, char **argv) {
     magma_args a;
-    const int parsed = magma_args_parse(argc, argv, &a);
+    magma_models models = {0};
+    char err[1024], map[PATH_MAX];
+    int parsed = magma_args_read(argc, argv, &a);
+    if (parsed == 0) {
+        // Without a folder for the map a name finds no model; a path needs none.
+        if (magma_models_path(map, err, sizeof err) == 0 &&
+            magma_models_apply(&models, map, &a, err, sizeof err) != 0) {
+            fprintf(stderr, "%s\n", err);
+            parsed = 2;
+        } else {
+            parsed = magma_args_check(&a);
+        }
+    }
     int rc = 2;
     if (parsed == 1) {
         fprintf(stderr, MAGMA_ABOUT "\n");
@@ -6156,6 +6182,7 @@ static int dispatch(int argc, char **argv) {
         rc = run_command(&a, argv[0]);
     }
     magma_args_free(&a);
+    magma_models_free(&models);
     return rc;
 }
 

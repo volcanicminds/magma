@@ -66,13 +66,9 @@ typedef struct {
 int magma_profile_parse(magma_profile *p, const char *text, char *err, size_t err_len);
 // Reads and parses the file at path.
 int magma_profile_load(magma_profile *p, const char *path, char *err, size_t err_len);
-// Writes p to path in the format magma_profile_parse reads, through a temporary file beside it renamed
-// over it, so a failure or a kill part way leaves the old file whole; the old file's mode is kept. Needs
-// room for both copies. A path that is a link or a directory is refused.
+// Writes p to path in the format magma_profile_parse reads, the old file replaced whole
+// (magma_file_replace); magma_file_writable says so before a measurement of minutes.
 int magma_profile_write(const magma_profile *p, const char *path, char *err, size_t err_len);
-// Whether magma_profile_write could write path: a regular file or none there, and a file creatable beside
-// it. Checked before a measurement of minutes; a full disk can still fail the write itself.
-int magma_profile_writable(const char *path, char *err, size_t err_len);
 
 // Refuses a profile that claims more memory or a larger buffer than this Mac has (the live values):
 // one measured on another Mac. Less is allowed: a profile lowered by hand stands for a smaller Mac.

@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "ask.h"
 #include "budget.h"
 #include "experts.h"
 #include "fwd.h"
@@ -41,85 +42,6 @@ static const magma_opt asked[] = {MAGMA_OPT_MEMORY,   MAGMA_OPT_KEEP_FREE,   MAG
                                   MAGMA_OPT_KV_F16,   MAGMA_OPT_EXPERTS,     MAGMA_OPT_CTX,      MAGMA_OPT_MTP,
                                   MAGMA_OPT_PORT,     MAGMA_OPT_STATE_DIR,   MAGMA_OPT_STATE_CONVS,
                                   MAGMA_OPT_STATE_GB, MAGMA_OPT_STATE_IDLE,  MAGMA_OPT_PRINT_SETTINGS};
-
-typedef struct {
-    FILE *in, *out;
-    int echo;  // the input is no terminal: the answers are written after their questions
-    char line[4096];
-} wio;
-
-// The answer to question, trimmed; def (shown in brackets when not empty) for an empty line; NULL
-// at the end of the input.
-static const char *ask(wio *io, const char *question, const char *def) {
-    for (;;) {
-        if (def && *def) fprintf(io->out, "%s [%s]: ", question, def);
-        else fprintf(io->out, "%s: ", question);
-        fflush(io->out);
-        if (!fgets(io->line, sizeof io->line, io->in)) {
-            fputc('\n', io->out);
-            return NULL;
-        }
-        size_t n = strlen(io->line);
-        if (n == sizeof io->line - 1 && io->line[n - 1] != '\n') {
-            int ch;
-            while ((ch = fgetc(io->in)) != EOF && ch != '\n') {
-            }
-            fprintf(io->out, "%sthe answer is too long\n", io->echo ? "\n" : "");
-            continue;
-        }
-        while (n && isspace((unsigned char)io->line[n - 1])) io->line[--n] = '\0';
-        const char *s = io->line;
-        while (isspace((unsigned char)*s)) s++;
-        if (!*s && def) s = def;
-        if (io->echo) fprintf(io->out, "%s\n", s);
-        return s;
-    }
-}
-
-// The index of the answer among n words, each listed with its note, given by its number (from 1)
-// or its word; -1 at the end of the input.
-static int ask_choice(wio *io, const char *question, const char *const *words, const char *const *notes, int n,
-                      int def) {
-    for (int k = 0; k < n; k++) fprintf(io->out, "  %d) %s: %s\n", k + 1, words[k], notes[k]);
-    char d[16];
-    snprintf(d, sizeof d, "%d", def + 1);
-    for (;;) {
-        const char *s = ask(io, question, d);
-        if (!s) return -1;
-        for (int k = 0; k < n; k++)
-            if (strcmp(s, words[k]) == 0) return k;
-        char *end;
-        const long k = strtol(s, &end, 10);
-        if (*s && !*end && k >= 1 && k <= n) return (int)k - 1;
-        fprintf(io->out, "answer a number from 1 to %d or a word of the list\n", n);
-    }
-}
-
-// 1 yes, 0 no, -1 at the end of the input.
-static int ask_yes(wio *io, const char *question, int def) {
-    for (;;) {
-        const char *s = ask(io, question, def ? "yes" : "no");
-        if (!s) return -1;
-        if (strcmp(s, "yes") == 0 || strcmp(s, "y") == 0) return 1;
-        if (strcmp(s, "no") == 0 || strcmp(s, "n") == 0) return 0;
-        fprintf(io->out, "answer yes or no\n");
-    }
-}
-
-// A value of option o into buf, checked as a typed one is; 0, or -1 at the end of the input.
-static int ask_opt(wio *io, magma_opt o, const char *question, const char *def, char *buf, size_t len) {
-    const magma_opt_def *d = &magma_opts[o];
-    for (;;) {
-        const char *s = ask(io, question, def);
-        if (!s) return -1;
-        if (magma_opt_valid(o, s) && strlen(s) < len) {
-            memcpy(buf, s, strlen(s) + 1);
-            return 0;
-        }
-        if (d->type == MAGMA_T_TEXT) fprintf(io->out, "%s takes %s: %s\n", d->name, d->value, d->help);
-        else fprintf(io->out, "%s takes %s from %g to %g: %s\n", d->name, d->value, d->min, d->max, d->help);
-    }
-}
 
 // Option o's value in prev, else its default, as text ("" with neither).
 static void opt_text(const magma_args *prev, magma_opt o, char *buf, size_t len) {
@@ -229,7 +151,7 @@ static const char *const budget_words[] = {"auto", "memory", "keep-free", "cache
 static const magma_opt budget_opts[] = {MAGMA_OPT_NONE, MAGMA_OPT_MEMORY, MAGMA_OPT_KEEP_FREE, MAGMA_OPT_CACHE};
 
 // Asks the budget's mode into *mode and its value into val; 0, or -1 at the end of the input.
-static int ask_budget(wio *io, const wplan *p, const magma_args *prev, int *mode, char *val, size_t len) {
+static int ask_budget(magma_ask_io *io, const wplan *p, const magma_args *prev, int *mode, char *val, size_t len) {
     char auto_note[256];
     snprintf(auto_note, sizeof auto_note,
              "macOS counts %.1f GB of %.1f GB free now; the budget is that less %.1f GB, and the expert cache "
@@ -242,13 +164,13 @@ static int ask_budget(wio *io, const wplan *p, const magma_args *prev, int *mode
     for (int k = 1; k < 4; k++)
         if (prev && magma_args_has(prev, budget_opts[k])) def = k;
     fprintf(io->out, "\n");
-    if ((*mode = ask_choice(io, magma_opts[MAGMA_OPT_MEMORY].question, budget_words, notes, 4, def)) < 0) return -1;
-    if (*mode == 0) return 0;
+    *mode = magma_ask_choice(io, magma_opts[MAGMA_OPT_MEMORY].question, budget_words, notes, 4, def);
+    if (*mode <= 0) return *mode;
     const magma_opt o = budget_opts[*mode];
     char q[128], d[64];
     snprintf(q, sizeof q, "%s %s", magma_opts[o].name, magma_opts[o].value);
     opt_text(prev, o, d, sizeof d);
-    return ask_opt(io, o, q, d, val, len);
+    return magma_ask_opt(io, o, q, d, val, len);
 }
 
 // The budget option the answer stands for, through the options' own units.
@@ -274,7 +196,7 @@ static int push(char **argv, int *argc, const char *s) {
 }
 
 int magma_wizard(const char *path, const char *argv0, const char *profile_path, FILE *in, FILE *out) {
-    wio io = {.in = in, .out = out, .echo = !isatty(fileno(in))};
+    magma_ask_io io = magma_ask_open(in, out);
     char err[512];
     int rc = 1, prev_argc = 0, model_open = 0, parsed = 0, prev_parsed = 0, argc = 0;
     char **prev_argv = NULL, *argv[MAX_ARGS];
@@ -297,8 +219,8 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
         static const char *const notes[] = {"ask again with its values as the defaults",
                                             "ask again from the defaults", "leave it as it is"};
         fprintf(out, "%s holds settings already.\n", path);
-        int k = valid ? ask_choice(&io, "Edit, reset or quit", words, notes, 3, 0)
-                      : ask_choice(&io, "Reset or quit", words + 1, notes + 1, 2, 0);
+        int k = valid ? magma_ask_choice(&io, "Edit, reset or quit", words, notes, 3, 0)
+                      : magma_ask_choice(&io, "Reset or quit", words + 1, notes + 1, 2, 0);
         if (k >= 0 && !valid) k++;
         if (k < 0 || k == 2) {
             rc = 2;
@@ -307,7 +229,7 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
         if (k == 1) {
             char q[PATH_MAX + 64];
             snprintf(q, sizeof q, "Reset to the defaults? The file is kept as %s.bak", path);
-            if (ask_yes(&io, q, 0) != 1) {
+            if (magma_ask_yes(&io, q, 0) != 1) {
                 rc = 2;
                 goto done;
             }
@@ -344,7 +266,7 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
     char model[PATH_MAX];
     const char *model_def = prev ? prev->pos[0] : models.n ? "1" : NULL;
     for (;;) {
-        const char *s = ask(&io, "Model: its number or its path", model_def);
+        const char *s = magma_ask(&io, "Model: its number or its path", model_def);
         if (!s) {
             rc = 2;
             goto done;
@@ -394,7 +316,8 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
     if (m.has_mtp) {
         fprintf(out, "\nThis model has an MTP layer: it drafts a token a step, checked with the next, for a faster "
                      "decode; it needs the KV cache at f16, which takes more memory at long contexts.\n");
-        if ((mtp = ask_yes(&io, magma_opts[MAGMA_OPT_MTP].question, prev && magma_args_has(prev, MAGMA_OPT_MTP))) < 0) {
+        mtp = magma_ask_yes(&io, magma_opts[MAGMA_OPT_MTP].question, prev && magma_args_has(prev, MAGMA_OPT_MTP));
+        if (mtp < 0) {
             rc = 2;
             goto done;
         }
@@ -413,7 +336,7 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
         const char *const notes[] = {auto_note, "8 bits (q8_0 blocks): about half the KV memory", "f16"};
         const int def = prev ? magma_args_kv(prev) == 1 ? 1 : magma_args_kv(prev) == 0 ? 2 : 0 : 0;
         fprintf(out, "\n");
-        const int k = ask_choice(&io, magma_opts[MAGMA_OPT_KV_Q8].question, words, notes, 3, def);
+        const int k = magma_ask_choice(&io, magma_opts[MAGMA_OPT_KV_Q8].question, words, notes, 3, def);
         if (k < 0) {
             rc = 2;
             goto done;
@@ -428,8 +351,8 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
     fprintf(out, "\n");
     uint32_t n_experts;
     for (;;) {
-        if (ask_opt(&io, MAGMA_OPT_EXPERTS, magma_opts[MAGMA_OPT_EXPERTS].question, experts_def, experts,
-                    sizeof experts) != 0) {
+        if (magma_ask_opt(&io, MAGMA_OPT_EXPERTS, magma_opts[MAGMA_OPT_EXPERTS].question, experts_def, experts,
+                          sizeof experts) != 0) {
             rc = 2;
             goto done;
         }
@@ -489,7 +412,7 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
         for (int k = 0; k < n_fit; k++) def_fits |= fit[k] == strtoul(def, NULL, 10);
         if (!def_fits) snprintf(def, sizeof def, "%u", fit[n_fit - 1]);
         for (;;) {
-            const char *s = ask(&io, "Context: a number of the list, or the positions", def);
+            const char *s = magma_ask(&io, "Context: a number of the list, or the positions", def);
             if (!s) {
                 rc = 2;
                 goto done;
@@ -518,7 +441,7 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
     char port[16], def[PATH_MAX];
     opt_text(prev, MAGMA_OPT_PORT, def, sizeof def);
     fprintf(out, "\n");
-    if (ask_opt(&io, MAGMA_OPT_PORT, magma_opts[MAGMA_OPT_PORT].question, def, port, sizeof port) != 0) {
+    if (magma_ask_opt(&io, MAGMA_OPT_PORT, magma_opts[MAGMA_OPT_PORT].question, def, port, sizeof port) != 0) {
         rc = 2;
         goto done;
     }
@@ -527,7 +450,7 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
     fprintf(out, "\nPrompt states on disk let a conversation that comes back, after another or a restart, skip its "
                  "prompt.\n");
     for (;;) {
-        const char *s = ask(&io, magma_opts[MAGMA_OPT_STATE_DIR].question, *def ? def : "none");
+        const char *s = magma_ask(&io, magma_opts[MAGMA_OPT_STATE_DIR].question, *def ? def : "none");
         if (!s) {
             rc = 2;
             goto done;
@@ -545,7 +468,7 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
         const size_t sl[] = {sizeof convs, sizeof gb, sizeof idle};
         for (int k = 0; k < 3; k++) {
             opt_text(prev, so[k], def, sizeof def);
-            if (ask_opt(&io, so[k], magma_opts[so[k]].question, def, sv[k], sl[k]) != 0) {
+            if (magma_ask_opt(&io, so[k], magma_opts[so[k]].question, def, sv[k], sl[k]) != 0) {
                 rc = 2;
                 goto done;
             }

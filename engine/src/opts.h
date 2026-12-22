@@ -8,6 +8,8 @@
 #include <stdio.h>
 
 #include "budget.h"
+#include "bytes.h"
+#include "json.h"
 
 typedef enum {
     // The commands that open the engine.
@@ -29,6 +31,9 @@ typedef enum {
     MAGMA_CMD_DFLASHCHECK,
     MAGMA_CMD_KVKL,
     // The others.
+    MAGMA_CMD_LS,
+    MAGMA_CMD_ADD,
+    MAGMA_CMD_RM,
     MAGMA_CMD_RUN,
     MAGMA_CMD_WIZARD,
     MAGMA_CMD_HELP,
@@ -155,6 +160,7 @@ typedef enum {
 #define MAGMA_OF_MIN_OPEN 2u  // the value must be above min, not equal to it
 #define MAGMA_OF_MAX_OPEN 4u  // below max, not equal to it
 #define MAGMA_OF_ALONE 8u     // takes no option before the command
+#define MAGMA_OF_PATH 16u     // a file or a folder: the map of models keeps it absolute
 
 typedef struct {
     const char *name;   // "--memory"; the settings file's key is the name without its dashes
@@ -226,8 +232,18 @@ typedef struct {
 // prints the overview); 2 with the reason on stderr for an unknown option, a value out of its
 // range, an option given twice, one the command does not take, two that conflict, one without
 // the option it needs. A deprecated option gets a warning on stderr. a->pos is allocated.
+// Those before the command are taken after it too, where the command has them.
 int magma_args_parse(int argc, char **argv, magma_args *a);
 void magma_args_free(magma_args *a);
+// Its two halves, for a caller that adds options between them (magma_models_apply): the command line
+// read, each value checked alone; then the arguments' count, the conflicts and the needs. Same returns.
+int magma_args_read(int argc, char **argv, magma_args *a);
+int magma_args_check(const magma_args *a);
+// Sets option o as the command line would (a flag's text is not read); text must outlive a. 0, or -1
+// when it is no value of o.
+int magma_args_put(magma_args *a, magma_opt o, const char *text);
+// Whether an option already in a excludes o.
+int magma_args_bars(const magma_args *a, magma_opt o);
 // An option's value: as given, else its default. A number's or a flag's (0 when off or unset);
 // a text's, NULL when unset with no default.
 double magma_args_num(const magma_args *a, magma_opt o);
@@ -235,6 +251,8 @@ const char *magma_args_text(const magma_args *a, magma_opt o);
 int magma_args_has(const magma_args *a, magma_opt o);
 // Whether the command takes option o (before it or among its arguments).
 int magma_cmd_takes(magma_cmd c, magma_opt o);
+// The option o needs given with it, MAGMA_OPT_NONE for none.
+magma_opt magma_opt_needed(magma_opt o);
 // Whether s is a value the parser takes for option o (a wizard's answer, checked as a typed one).
 int magma_opt_valid(magma_opt o, const char *s);
 // The budget the options give (--memory and --keep-free in GiB, the unit of the Mac's memory, so
@@ -261,5 +279,11 @@ int magma_settings_write(const char *path, const magma_args *a, char *err, size_
 // 0, or -1 with the reason in err (not a settings file, an unknown key, a command run or wizard,
 // a value of the wrong JSON type). *argv and its strings are allocated.
 int magma_settings_argv(const char *path, const char *argv0, int *argc, char ***argv, char *err, size_t err_len);
+// The option of command c a JSON key names (its name without the dashes), or MAGMA_OPT_NONE.
+magma_opt magma_opt_by_key(magma_cmd c, const char *key);
+// An option's value as JSON, from its text; and back: *text is the value ("true" for a flag on), NULL
+// for null or false, held by j or by num. 0, or -1 (out of memory; a wrong JSON type, the reason in err).
+int magma_opt_to_json(magma_bytes *b, magma_opt o, const char *text);
+int magma_opt_from_json(magma_opt o, const magma_json *j, char num[64], const char **text, char *err, size_t err_len);
 // Prints argv as one shell command line, quoting what the shell would split or expand.
 void magma_print_command(FILE *out, int argc, char **argv);
