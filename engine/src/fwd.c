@@ -3872,12 +3872,16 @@ static int prompt_attention(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t 
         const uint32_t rows = (n_tok - row) / (n_chunk - c), at = pos + row,
                        blocks = (at + rows - 1 + KV_BLOCK_BATCH) / KV_BLOCK_BATCH * KV_BLOCK_BATCH,
                        kv = blocks < n_kv ? blocks : n_kv;
+        // The batch is sparse from its last position, but a chunk whose blocks hold fewer cells
+        // than a selection would select every visible one: its rows are dense (a prompt from a
+        // position past 0 puts such chunks in a sparse batch).
+        const int sp = sparse && kv >= f->n_sel;
         const magma_arg q_c = {qfull.buf, qfull.offset + (uint64_t)row * nh * 2 * hd * sizeof(float)},
                       attn_c = {attn.buf, attn.offset + (uint64_t)row * nh * hd * sizeof(float)};
         // Two or more sparse queries read their index lists alone (fa_gqa_sparse_p): no mask is
         // written for them, a lone query's split read still takes one.
         const magma_arg smask = rows > 1 ? (magma_arg){NULL, 0} : mask;
-        rc = !sparse ? magma_k_causal_mask(b, at, rows, kv, mask, err, err_len) || dense_rows_held(f, A, kv, err, err_len) ||
+        rc = !sp ? magma_k_causal_mask(b, at, rows, kv, mask, err, err_len) || dense_rows_held(f, A, kv, err, err_len) ||
                            magma_k_flash_attn(b, hd, nh, nkv, 2 * hd, rows, kv, scale, q_c, A->kcache, A->vcache, mask,
                                               tmp, attn_c, err, err_len)
                      : index_select(f, b, il, row, at, rows, kv, smask, err, err_len) ||
@@ -3888,6 +3892,11 @@ static int prompt_attention(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t 
                                   : magma_k_flash_attn_sparse(b, hd, nh, nkv, 2 * hd, rows, kv, f->n_sel, scale, q_c,
                                                               A->kcache, A->vcache, smask, qidx, tmp, attn_c, gated,
                                                               err, err_len));
+        // The sparse chunks' write applies the gate; a dense chunk among them takes it here.
+        if (!rc && gated && !sp) {
+            const magma_arg gate_c = {gate.buf, gate.offset + (uint64_t)row * nh * 2 * hd * sizeof(float)};
+            rc = magma_k_sigmoid_mul(b, hd, rows * nh, 2 * hd, attn_c, gate_c, attn_c, err, err_len);
+        }
         if (rc || segment(f, b, MAGMA_SEG_FLASH, 1, err, err_len)) return -1;
         row += rows;
     }
