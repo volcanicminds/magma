@@ -6,6 +6,21 @@ magma has been tested only on a MacBook Pro with M1 Pro and 16 GB of memory, on 
 
 You need a Mac with Apple silicon, macOS 15 or later, the Xcode Command Line Tools (`xcode-select --install`) and about 50 GB of free SSD space for the setup below, which keeps 26 GB of them.
 
+## Features
+
+- Mixture-of-experts models larger than the Mac's memory, from GGUF files: the experts the text uses stay in a cache, the others are read from the SSD.
+- Read-ahead of the experts: magma guesses which ones the next layer will use and reads them early, with matrices fitted to the model on your Mac.
+- Speculative decoding for Qwen4 models: a DFlash 2 drafter proposes 7 tokens at a time and the model checks them. The text may differ slightly from the one written without the drafter; `--exact` keeps the two equal.
+- Memory that adapts: the cache grows and shrinks with what macOS leaves free, `--memory` sets a ceiling, and after 15 minutes without requests the cache goes back to the system.
+- Long contexts, measured up to 128K tokens, with Qwen4's KV cache at 8 bits from 32K up.
+- Conversations that resume: a prompt that continues the last one is read only in its new part, and prompt states on disk do the same after another conversation or a restart.
+- OpenAI-compatible and Anthropic-compatible chat APIs, with streaming.
+- Tool calls held to the declared tools and their parameters while the model writes them.
+- A limit on thinking, 8,192 tokens unless `--reasoning-budget` says otherwise.
+- Local by design: the server answers only on the Mac's loopback address, and only `setup` uses the network, to download the model and its drafter.
+
+The server handles one request at a time and reads text only. Images, `response_format` other than text, stop strings and a `tool_choice` other than `auto` are refused with an error, and so is a request sent while the Mac is too hot.
+
 ## Performance
 
 Against [Splash](https://github.com/paperniuk/splash) at commit 4e1b206, on 21 December 2026: M1 Pro 16 GB, Qwen4-35B-A3B at IQ2_S with a DFlash 2 drafter, memory budgets of 10.4 to 10.5 GB, code prompts of 7,936 (8K) and 130,816 (128K) tokens, 256 tokens decoded greedily.
