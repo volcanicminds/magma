@@ -19,6 +19,7 @@
 #include "hwprobe.h"
 #include "model.h"
 #include "opts.h"
+#include "paths.h"
 #include "profile.h"
 #include "weights.h"
 
@@ -327,8 +328,7 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
     }
 
     // The model.
-    const char *dirs = getenv("MAGMA_MODEL_DIRS");
-    if (!dirs || !*dirs) dirs = MAGMA_MODEL_DIRS;
+    const char *dirs = magma_model_dirs();
     int skipped;
     if (find_models(dirs, &models, &skipped) != 0) {
         fprintf(out, "out of memory\n");

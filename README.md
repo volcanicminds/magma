@@ -79,8 +79,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 ## Good to know
 
 - **Models.** magma runs Qwen4-35B-A3B at IQ2_S (above) and Ornith-1.5-35B-A3B at IQ2_S (11.5 GB), both as bartowski's GGUF. `models/` is ignored by git, but deleting the clone or running `git clean -fdx` deletes the downloads.
-- **Settings.** `engine/build/magma wizard` asks for model, memory, context and port, then `engine/build/magma run magma-settings.json` starts the server with them. The wizard looks in `models/`, `~/.lmstudio/models` and `~/.ollama/models`, or in `MAGMA_MODEL_DIRS`.
-- **Moving the folder.** The binary uses absolute paths: after a move, run `make -C engine clean && make -C engine`.
+- **Settings.** `engine/build/magma wizard` asks for model, memory, context and port, then `engine/build/magma run magma-settings.json` starts the server with them. The wizard looks in `~/.magma/models`, `models/`, `~/.lmstudio/models` and `~/.ollama/models`, or in `MAGMA_MODEL_DIRS`.
+- **Moving the folder.** The binary finds its kernels from its own place, so the clone can be moved. To install it elsewhere, copy `engine/build/magma` to `<folder>/bin` and `engine/kernels` to `<folder>/share/magma/kernels`; the hardware profile is then `~/.magma/profile.txt` (`MAGMA_HOME` names another folder).
 - **Wired memory limit.** If you change `iogpu.wired_limit_mb`, which resets at reboot, set it back or run `profile` again.
 
 ## API

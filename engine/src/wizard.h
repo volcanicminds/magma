@@ -9,11 +9,6 @@
 
 // The settings file magma wizard writes when given none.
 #define MAGMA_WIZARD_FILE "magma-settings.json"
-// The folders searched for models, separated by ':', when the environment's MAGMA_MODEL_DIRS is
-// unset; the build sets it (Makefile).
-#ifndef MAGMA_MODEL_DIRS
-#define MAGMA_MODEL_DIRS ""
-#endif
 
 // Asks on in and out (one answer a line; an empty line takes the default shown in brackets), with
 // the hardware profile at profile_path, and writes path: an existing file is offered for editing,

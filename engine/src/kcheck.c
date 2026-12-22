@@ -10,13 +10,10 @@
 #include "kargs.h"
 #include "kernels.h"
 #include "model.h"
+#include "paths.h"
 #include "quant.h"
 #include "ref.h"
 #include "weights.h"
-
-#ifndef MAGMA_KERNEL_DIR
-#error "MAGMA_KERNEL_DIR must be defined by the Makefile"
-#endif
 
 #define TOL MAGMA_CHECK_TOL
 #define IN_LEN 8192          // floats per input buffer: 8 slots of 512, or one row of 4096
@@ -3908,7 +3905,7 @@ int magma_exptime(const char *path) {
         fprintf(stderr, "%s\n", err);
         goto done;
     }
-    if (!(gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err))) {
+    if (!(gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err))) {
         fprintf(stderr, "gpu: %s\n", err);
         goto done;
     }
@@ -4209,7 +4206,7 @@ done:
 
 int magma_codetime(void) {
     char err[512];
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         fprintf(stderr, "gpu: %s\n", err);
         return 1;
@@ -4242,7 +4239,7 @@ int magma_mvtime(const char *path) {
         fprintf(stderr, "%s\n", err);
         return 1;
     }
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         fprintf(stderr, "gpu: %s\n", err);
         magma_model_close(&m);
@@ -4342,7 +4339,7 @@ int magma_kcheck(const char *path) {
         magma_model_close(&m);
         return 1;
     }
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         fprintf(stderr, "gpu: %s\n", err);
         magma_model_close(&m);

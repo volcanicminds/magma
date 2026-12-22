@@ -10,11 +10,8 @@
 #include "gguf.h"
 #include "hwprobe.h"
 #include "kcheck.h"
+#include "paths.h"
 #include "weights.h"
-
-#ifndef MAGMA_KERNEL_DIR
-#error "MAGMA_KERNEL_DIR must be defined by the Makefile"
-#endif
 
 #define MAX_USED 16  // experts per token the comparisons hold, as the reference (magma_ref_new)
 
@@ -342,7 +339,7 @@ magma_refgpu *magma_refgpu_new(magma_ref *r, const magma_model *m, const magma_r
     g->res_len = g->q4 ? m->hp.hc * m->hp.n_embd : m->hp.n_embd;
     const size_t bytes = (size_t)m->hp.n_embd * sizeof(float);
     char gerr[512];
-    g->gpu = magma_gpu_open(MAGMA_KERNEL_DIR, gerr, sizeof gerr);
+    g->gpu = magma_gpu_open(magma_kernel_dir(), gerr, sizeof gerr);
     if (!g->gpu) {
         magma_errf(err, err_len, "gpu: %s", gerr);
         goto fail;

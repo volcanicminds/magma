@@ -27,6 +27,7 @@
 #include "kld.h"
 #include "model.h"
 #include "opts.h"
+#include "paths.h"
 #include "ple.h"
 #include "qsacheck.h"
 #include "quant.h"
@@ -41,16 +42,9 @@
 #include "weights.h"
 #include "wizard.h"
 
-#ifndef MAGMA_KERNEL_DIR
-#error "MAGMA_KERNEL_DIR must be defined by the Makefile"
-#endif
-#ifndef MAGMA_PROFILE_PATH
-#error "MAGMA_PROFILE_PATH must be defined by the Makefile"
-#endif
-
-// The hardware profile the engine reads at start, MAGMA_PROFILE_PATH unless the
-// option --profile names another.
-static const char *profile_path = MAGMA_PROFILE_PATH;
+// The hardware profile the engine reads at start, magma_profile_default() unless the option --profile
+// names another; set by use_engine_options, before any command runs.
+static const char *profile_path;
 
 extern char **environ;  // passed to the child of recommend's streaming measure
 
@@ -118,7 +112,7 @@ static int cmd_info(void) {
     const char *thermal = magma_thermal_name(magma_thermal_state());
     printf("thermal state: %s\n", thermal ? thermal : "unknown");
     char err[512];
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         fprintf(stderr, "gpu: %s\n", err);
         return 1;
@@ -1169,7 +1163,7 @@ static int engine_open(engine *e, const char *path, uint32_t n_ctx) {
     // buffers, then the budget with the expert cache's buffers.
     const double t_model = now();
     double t_gpu = 0, t_weights = 0, t_fwd = 0;
-    if (!(e->gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err))) {
+    if (!(e->gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err))) {
         fprintf(stderr, "gpu: %s\n", err);
     } else if ((t_gpu = now(), magma_profile_use(e->gpu, profile_path, MAGMA_FILL_CHUNK, &prof, &fill_threads, err,
                                                  sizeof err)) != 0 ||
@@ -4927,7 +4921,7 @@ static int cmd_load(const char *path) {
         return 1;
     }
     double t1 = now();
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         fprintf(stderr, "gpu: %s\n", err);
         magma_model_close(&m);
@@ -5000,7 +4994,7 @@ static int cmd_profile(const char *path, const char *out) {
         fprintf(stderr, "%s\n", err);
         return 1;
     }
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         fprintf(stderr, "gpu: %s\n", err);
         return 1;
@@ -5924,7 +5918,7 @@ static int cmd_serve(const char *path, const magma_args *a) {
 // The options before the command, from the registry's parse (opts.h), into the globals the engine
 // reads.
 static void use_engine_options(const magma_args *a) {
-    if (magma_args_has(a, MAGMA_OPT_PROFILE)) profile_path = magma_args_text(a, MAGMA_OPT_PROFILE);
+    profile_path = magma_args_has(a, MAGMA_OPT_PROFILE) ? magma_args_text(a, MAGMA_OPT_PROFILE) : magma_profile_default();
     budget_opt = magma_args_budget(a);
     cache_pauses = magma_args_has(a, MAGMA_OPT_PAUSES);
     token_prefill = magma_args_has(a, MAGMA_OPT_TOKEN_PREFILL);
@@ -6012,7 +6006,14 @@ static int run_command(const magma_args *a, const char *argv0) {
             }
         break;
     case MAGMA_CMD_PROFILE:
-        return cmd_profile(P[0], n == 2 ? P[1] : MAGMA_PROFILE_PATH);
+        if (n == 1 && access(magma_profile_default(), F_OK) != 0) {
+            char err[512];
+            if (magma_home_make(NULL, err, sizeof err) != 0) {
+                fprintf(stderr, "%s\n", err);
+                return 1;
+            }
+        }
+        return cmd_profile(P[0], n == 2 ? P[1] : magma_profile_default());
     case MAGMA_CMD_KL:
         if (n == 2 || parse_count(P[2], 1 << 16, &count))
             return cmd_kl(P[0], P[1], n == 3 ? count : 0, magma_args_has(a, MAGMA_OPT_REFERENCE));

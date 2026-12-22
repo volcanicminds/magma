@@ -46,11 +46,8 @@
 #include "sampler.h"
 #include "states.h"
 #include "syscheck.h"
+#include "paths.h"
 #include "tokenizer.h"
-
-#ifndef MAGMA_KERNEL_DIR
-#error "MAGMA_KERNEL_DIR must be defined by the Makefile"
-#endif
 
 static int report(int ok, const char *what) {
     printf("%s %s\n", ok ? "ok" : "FAIL", what);
@@ -1343,7 +1340,7 @@ static float mma_val(uint64_t *s) {
 }
 static int test_mma(void) {
     char err[512];
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         printf("FAIL simdgroup product: %s\n", err);
         return 1;
@@ -1413,7 +1410,7 @@ static size_t mismatches(const float *got, const float *a, const float *b, size_
 // One kernel on the GPU against the CPU, bit for bit; a planted wrong reference must differ.
 static int test_gpu(void) {
     char err[512];
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         printf("FAIL gpu: %s\n", err);
         return 1;
@@ -1465,7 +1462,7 @@ static int test_gpu(void) {
 // entries' times swapped, must fail the ratio.
 static int test_timing(void) {
     char err[512];
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         printf("FAIL timing: %s\n", err);
         return 1;
@@ -1677,7 +1674,7 @@ static int test_states_uses(void) {
 // must differ everywhere.
 static int test_commit_wait(void) {
     char err[512];
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         printf("FAIL commit and wait: %s\n", err);
         return 1;
@@ -1833,7 +1830,7 @@ static int pause_run(magma_gpu *gpu, magma_fence *fence, magma_buf *const buf[4]
 // taken.
 static int test_pause(void) {
     char err[512];
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         printf("FAIL pause: %s\n", err);
         return 1;
@@ -1900,7 +1897,7 @@ static int test_pause(void) {
 // launcher refuses no values, partials one int short and a misaligned offset.
 static int test_argmax(void) {
     char err[512];
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         printf("FAIL argmax gpu: %s\n", err);
         return 1;
@@ -1994,7 +1991,7 @@ static int test_argmax(void) {
 // a micro-batch at the first sparse position, and a row whose position ends a group of four cells.
 static int test_causal_mask(void) {
     char err[512];
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         printf("FAIL causal mask gpu: %s\n", err);
         return 1;
@@ -2051,7 +2048,7 @@ static int test_causal_mask(void) {
 // shorter than a simdgroup's run and the longest.
 static int test_rms_norm_gate(void) {
     char err[512];
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         printf("FAIL rms_norm_gate gpu: %s\n", err);
         return 1;
@@ -2130,7 +2127,7 @@ static int test_rms_norm_gate(void) {
 // batches shorter than the window, the longest window, heads of 32 and 256, none or all normed.
 static int test_conv_l2(void) {
     char err[512];
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         printf("FAIL conv_l2 gpu: %s\n", err);
         return 1;
@@ -2274,7 +2271,7 @@ static double rms_of(const float *a, uint64_t n) {
 #define GDN_TOL 1e-4
 static int test_gdn_scan(void) {
     char err[512];
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         printf("FAIL gdn_scan gpu: %s\n", err);
         return 1;
@@ -2418,7 +2415,7 @@ static int test_gdn_scan(void) {
 // step, one token, a count off the kernel's chunks, and 20 and 1,024 experts.
 static int test_mm_id_map(void) {
     char err[512];
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         printf("FAIL matmul_id map gpu: %s\n", err);
         return 1;
@@ -2565,7 +2562,7 @@ static _Float16 mm_h16(uint32_t bits) {
 
 static int test_mm_id_swiglu(void) {
     char err[512];
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         printf("FAIL matmul_id swiglu gpu: %s\n", err);
         return 1;
@@ -2687,7 +2684,7 @@ static int test_mm_id_swiglu(void) {
 // the down kernel does not tile), over shapes whose tiles hold 1 to 32 entries.
 static int test_mm_id_h(void) {
     char err[512];
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         printf("FAIL matmul_id_h gpu: %s\n", err);
         return 1;
@@ -2786,7 +2783,7 @@ static int test_mm_id_h(void) {
 // dispatches and the small batch run qsa_score_1, Qwen4's batch of 250 qsa_score.
 static int test_qsa_batch(void) {
     char err[512];
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         printf("FAIL qsa batch gpu: %s\n", err);
         return 1;
@@ -2935,7 +2932,7 @@ static int test_qsa_batch(void) {
 // 128, no heads, a window under 2, an argument 16 bytes short; Ornith's shapes are accepted.
 static int test_guards(void) {
     char err[512];
-    magma_gpu *gpu = magma_gpu_open(MAGMA_KERNEL_DIR, err, sizeof err);
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
     if (!gpu) {
         printf("FAIL gpu: %s\n", err);
         return 1;
