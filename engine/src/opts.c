@@ -201,7 +201,7 @@ const magma_opt_def magma_opts[MAGMA_OPT_COUNT] = {
                              "writes the draft's outcomes at a range of floors", NULL},
     [MAGMA_OPT_DFLASH] = {"--dflash", NULL, MAGMA_T_TEXT, 0, SERVED | B(GENERATE), 0, 0, MAGMA_OF_PATH, 0, NULL, NULL,
                           MAGMA_OPT_CURRENT, "<gguf>",
-                          "each cycle checks the 7 tokens a DFlash 2 drafter (tools/dflash_convert.py) proposes; "
+                          "each cycle checks the 7 tokens a DFlash 2 drafter (magma drafter) proposes; "
                           "unset, the file named as the model with .dflash added when it sits beside it (a link to "
                           "the drafter does), unless --no-draft, --mtp or --draft",
                           NULL},
@@ -326,6 +326,11 @@ const magma_cmd_def magma_cmds[MAGMA_CMD_COUNT] = {
     [MAGMA_CMD_RM] = {"rm", "<name>",
                       "removes a model and the files magma made for it; a GGUF magma downloaded only after asking",
                       1, 1, 0},
+    [MAGMA_CMD_REALIGN] = {"realign", "<gguf> <out gguf>",
+                           "a copy of a model aligned to 4 KiB, checked against it: less CPU work while decoding", 2, 2, 0},
+    [MAGMA_CMD_DRAFTER] = {"drafter", "<checkpoint folder> <out gguf>",
+                           "converts a DFlash 2 drafter's config.json and model.safetensors to the GGUF magma reads", 2, 2,
+                           0},
     [MAGMA_CMD_PREFILLCHECK] = {"prefillcheck", "<gguf> <llama-perplexity base file> <prompt tokens> [first call tokens]",
                                 "the batched prompt's logits against the base file's", 3, 4, 0},
     [MAGMA_CMD_OVERHEAD] = {"overhead", "<gguf> <token ids file>", "the GPU overhead the budget counts", 2, 2, 0},

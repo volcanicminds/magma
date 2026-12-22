@@ -2,6 +2,7 @@
 // and replaced whole.
 #pragma once
 #include <stddef.h>
+#include <stdio.h>
 
 // The file's bytes, allocated and with a 0 after them, their count in *len; NULL with the reason in
 // err, a file larger than max bytes included.
@@ -15,3 +16,11 @@ int magma_file_writable(const char *path, char *err, size_t err_len);
 // before the rename leaves the old file as it was. The mode stays the old file's. A path that is not
 // a regular file (a link, a directory) is refused. 0, or -1 with the reason in err.
 int magma_file_replace(const char *path, const void *data, size_t len, char *err, size_t err_len);
+
+// A large file written in one pass: <out>.part, begun anew (its name goes to part, PATH_MAX bytes),
+// becomes out only when whole and synced, so a file named out is never a cut one. An existing out is
+// refused, before the first byte and again at the rename. NULL, or -1, with the reason in err.
+FILE *magma_part_open(const char *out, char *part, char *err, size_t err_len);
+// Closes f in either case; on a failure the part is removed.
+int magma_part_keep(FILE *f, const char *part, const char *out, char *err, size_t err_len);
+void magma_part_drop(FILE *f, const char *part);

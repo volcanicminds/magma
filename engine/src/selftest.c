@@ -27,6 +27,7 @@
 #include "bytes.h"
 #include "json.h"
 #include "chat.h"
+#include "dfconvert.h"
 #include "gguf.h"
 #include "gpu.h"
 #include "http.h"
@@ -39,6 +40,7 @@
 #include "opts.h"
 #include "profile.h"
 #include "quant.h"
+#include "realign.h"
 #include "ref.h"
 #include "reply.h"
 #include "dflash.h"
@@ -3285,6 +3287,57 @@ static int text_is(const magma_args *a, magma_opt o, const char *want) {
     return s && strcmp(s, want) == 0;
 }
 
+// The files magma prepares: a drafter's Q4_K blocks (dfconvert.h) and the realigned copy (realign.h).
+static int test_convert(void) {
+    int failed = 0;
+    // 256 values of a fixed sequence, 256 a sixty-fourth as large, 256 zeros, 256 equal and negative.
+    float x[1024] = {0};
+    uint32_t u = 1;
+    for (int i = 0; i < 512; i++) {
+        u = u * 1103515245u + 12345u;
+        x[i] = (float)((int)(u >> 16 & 0x7fff) - 16384) / 8192.0f * (i < 256 ? 1.0f : 1.0f / 64.0f);
+    }
+    for (int i = 768; i < 1024; i++) x[i] = -0.5f;
+    uint8_t q[4 * 144];
+    for (int b = 0; b < 4; b++) magma_quant_q4_k(x + 256 * b, q + 144 * b);
+    // The hash is of the blocks a numpy port of llama.cpp's quantize_row_q4_K_ref writes for these values.
+    failed |= report(magma_fnv64(q, sizeof q) == 0x2e79bf8972305d8full, "Q4_K blocks equal to the numpy reference's");
+
+    const char *tmp = getenv("TMPDIR");
+    char dir[1024], in[1100], out[1100], part[1110], err[1024] = "";
+    snprintf(dir, sizeof dir, "%s/magma-convert-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) return report(0, "realign: a temporary directory");
+    snprintf(in, sizeof in, "%s/in.gguf", dir);
+    snprintf(out, sizeof out, "%s/out.gguf", dir);
+    snprintf(part, sizeof part, "%s.part", out);
+    blob b;
+    make_gguf(&b, MAGMA_T_F32, 256, 2, 2048, "test");
+    for (int i = 0; i < 2048; i++) b.data[b.len - 2048 + (size_t)i] = (uint8_t)(i * 7);
+    FILE *null = fopen("/dev/null", "w");
+    uint64_t slices, on_grid;
+    magma_gguf g;
+    int ok = null && magma_file_replace(in, b.data, b.len, err, sizeof err) == 0 &&
+             magma_realign(in, out, null, err, sizeof err) == 0 && magma_gguf_open(&g, out, NULL, err, sizeof err) == 0;
+    if (ok) {
+        ok = g.alignment == 4096 && g.data_start % 4096 == 0 && access(part, F_OK) != 0;
+        magma_gguf_close(&g);
+    }
+    if (!ok) printf("  %s\n", err);
+    failed |= report(ok, "a GGUF realigned to 4 KiB, its bytes the original's");
+    // One byte changed in the copy's data is found, and a copy there already is not written over.
+    const int fd = open(out, O_RDWR);
+    const uint8_t wrong = 0xA5;
+    int found = fd >= 0 && pwrite(fd, &wrong, 1, 4096 + 1000) == 1 && close(fd) == 0 &&
+                magma_realign_check(in, out, &slices, &on_grid, err, sizeof err) != 0 && strstr(err, "bytes differ") &&
+                magma_realign(in, out, null, err, sizeof err) != 0 && strstr(err, "there already");
+    failed |= report(found, "a changed byte in the copy found, an existing file not written over");
+    if (null) fclose(null);
+    unlink(in);
+    unlink(out);
+    rmdir(dir);
+    return failed;
+}
+
 // The map of the user's models (models.h) and the command lines it completes.
 static int test_models(void) {
     const char *tmp = getenv("TMPDIR");
@@ -5132,6 +5185,7 @@ int magma_selftest(void) {
     failed |= test_mem_lock();
     failed |= test_thermal_awake();
     failed |= test_profile();
+    failed |= test_convert();
     failed |= test_models();
     failed |= test_budget();
     failed |= test_draft();

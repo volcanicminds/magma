@@ -428,7 +428,7 @@ static void load_slice(void *arg, size_t j) {
     const uint64_t off = magma_expert_offset(x->m, L->il, p, (uint32_t)ms->expert);
     uint32_t held = 0;
     // A slice on the read grid, as every expert slice of a file realigned to 4 KiB is
-    // (tools/realign_gguf.c), goes straight into its slot: no bounce buffer is taken.
+    // (realign.h), goes straight into its slot: no bounce buffer is taken.
     uint8_t *bounce = ((off | bytes) & (MAGMA_READ_BLOCK - 1)) == 0 ? NULL : bounce_take(x, &held);
     const int e = bounce ? magma_read_aligned(x->m->gguf.fd, dst, bytes, off, bounce)
                          : read_all(x->m->gguf.fd, dst, bytes, off);

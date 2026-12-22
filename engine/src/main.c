@@ -16,6 +16,7 @@
 
 #include "budget.h"
 #include "chat.h"
+#include "dfconvert.h"
 #include "experts.h"
 #include "dfref.h"
 #include "draft.h"
@@ -33,6 +34,7 @@
 #include "ple.h"
 #include "qsacheck.h"
 #include "quant.h"
+#include "realign.h"
 #include "ref.h"
 #include "refgpu.h"
 #include "reply.h"
@@ -5992,6 +5994,14 @@ static int run_command(const magma_args *a, const char *argv0) {
     switch (a->cmd) {
     case MAGMA_CMD_SERVE:
         return cmd_serve(P[0], a);
+    case MAGMA_CMD_REALIGN:
+    case MAGMA_CMD_DRAFTER: {
+        char err[1024];
+        if ((a->cmd == MAGMA_CMD_REALIGN ? magma_realign : magma_dfconvert)(P[0], P[1], stdout, err, sizeof err) == 0)
+            return 0;
+        fprintf(stderr, "%s\n", err);
+        return 1;
+    }
     case MAGMA_CMD_LS:
     case MAGMA_CMD_ADD:
     case MAGMA_CMD_RM: {

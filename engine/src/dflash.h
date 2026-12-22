@@ -12,8 +12,8 @@
 #include "kargs.h"  // MAGMA_DF_BLOCK, MAGMA_DF_HEAD
 #include "model.h"
 
-// The DFlash 2 block drafter, a GGUF of architecture "dflash2" that
-// engine/tools/dflash_convert.py writes from a release's checkpoint. It drafts MAGMA_DF_BLOCK - 1
+// The DFlash 2 block drafter, a GGUF of architecture "dflash2" that dfconvert.h
+// writes from a release's checkpoint. It drafts MAGMA_DF_BLOCK - 1
 // tokens at once from the target's own states: the mixer input of a few target layers (the
 // hyper-connections' mix before the attention or DeltaNet block) at every position the target
 // computes, projected (fc) and normed into one context row a position, whose keys and values each of

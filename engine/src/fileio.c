@@ -1,6 +1,7 @@
 #include "fileio.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -106,4 +107,44 @@ int magma_file_replace(const char *path, const void *data, size_t len, char *err
         return -1;
     }
     return 0;
+}
+
+static int refuse_existing(const char *out, char *err, size_t err_len) {
+    struct stat st;
+    if (lstat(out, &st) != 0 && errno == ENOENT) return 0;
+    magma_errf(err, err_len, "%s is there already; it is not written over", out);
+    return -1;
+}
+
+FILE *magma_part_open(const char *out, char *part, char *err, size_t err_len) {
+    if (refuse_existing(out, err, err_len) != 0) return NULL;
+    if (snprintf(part, PATH_MAX, "%s.part", out) >= PATH_MAX) {
+        magma_errf(err, err_len, "%s: path too long", out);
+        return NULL;
+    }
+    // Not through a link: what it names is not magma's to cut.
+    const int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    FILE *f = fd < 0 ? NULL : fdopen(fd, "wb");
+    if (!f) {
+        magma_errf(err, err_len, "%s: %s", part, strerror(errno));
+        if (fd >= 0) close(fd);
+    }
+    return f;
+}
+
+void magma_part_drop(FILE *f, const char *part) {
+    fclose(f);
+    unlink(part);
+}
+
+int magma_part_keep(FILE *f, const char *part, const char *out, char *err, size_t err_len) {
+    const int written = fflush(f) == 0 && !ferror(f) && fsync(fileno(f)) == 0;
+    if (written && renamex_np(part, out, RENAME_EXCL) == 0) {
+        fclose(f);
+        return 0;
+    }
+    const int e = errno;
+    magma_part_drop(f, part);
+    magma_errf(err, err_len, "%s: %s", written ? out : part, strerror(e));
+    return -1;
 }

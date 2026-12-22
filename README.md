@@ -35,19 +35,16 @@ curl -L -o models/Qwen4-35B-A3B-IQ2_S.gguf \
   https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/resolve/main/Qwen4-35B-A3B-IQ2_S.gguf
 
 # Realign the model file: less CPU work while decoding, needs 25 GB more while it runs (optional)
-make -C engine build/realign_gguf
 M=models/Qwen4-35B-A3B-IQ2_S.gguf
-engine/build/realign_gguf copy "$M" "$M.4k"
-engine/build/realign_gguf check "$M" "$M.4k" && mv "$M.4k" "$M"
+engine/build/magma realign "$M" "$M.4k" && mv "$M.4k" "$M"
 
-# Add the drafter: faster decode, needs Python 3 and 1.2 GB (optional)
+# Add the drafter: faster decode, needs 1.2 GB (optional)
 D=models/Qwen4-35B-A3B-DFlash2
 U=https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2/resolve/main
 mkdir -p $D
 curl -L -o $D/config.json $U/config.json
 curl -L -o $D/model.safetensors $U/model.safetensors
-python3 -m pip install numpy
-python3 -I engine/tools/dflash_convert.py $D $D/dflash2-q4_k.gguf q4_k
+engine/build/magma drafter $D $D/dflash2-q4_k.gguf
 ln -s Qwen4-35B-A3B-DFlash2/dflash2-q4_k.gguf models/Qwen4-35B-A3B-IQ2_S.gguf.dflash
 
 # Check the engine on this Mac (optional)

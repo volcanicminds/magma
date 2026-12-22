@@ -29,6 +29,7 @@ Run the binary where the Metal GPU is visible: a sandbox that hides the device m
 | `chat.c`, `reply.c`, `tokenizer.c`, `unicode.c`, `json.c`, `sampler.c` | chat prompts, replies and tool calls, tokens, sampling |
 | `schema.c`, `schemagbnf.c`, `grammar.c` | tool schemas turned into grammars, and the grammars' matcher |
 | `ref.c`, `refgpu.c`, `quant.c`, `dfref.c` | the CPU reference the kernels are checked against |
+| `realign.c`, `dfconvert.c` | a model's copy aligned to 4 KiB, a DFlash 2 drafter's checkpoint converted to the GGUF magma reads |
 | `selftest.c`, `kcheck.c`, `kld.c`, `qsacheck.c` | the checks |
 
 In `kernels/`, the files named `ggml*` hold kernels taken from llama.cpp, `rtile.metal` holds the register tile of the fast mode, `dflash.metal` the drafter's kernels and `ops.metal` the smaller kernels of the engine's own. The headers are shared between the C code and the kernels.
@@ -43,8 +44,6 @@ In `kernels/`, the files named `ggml*` hold kernels taken from llama.cpp, `rtile
 
 | File | What it does |
 |---|---|
-| `tools/dflash_convert.py` | converts a DFlash 2 drafter's checkpoint to the GGUF magma reads |
-| `tools/realign_gguf.c` | writes a copy of a model file aligned to 4 KiB (`make -C engine build/realign_gguf`) |
 | `tools/gen_unicode.py` | writes `src/unicode_data.c` from llama.cpp's Unicode tables |
 | `tools/msl_floor.m` | tells which Metal language versions compile the kernels |
 

@@ -20,17 +20,13 @@ OBJS := build/main.o build/selftest.o build/syscheck.o build/gguf.o build/model.
         build/http.o build/server.o build/states.o build/ple.o build/qsacheck.o build/draft.o build/opts.o \
         build/wizard.o build/dflash.o build/dfref.o build/anthropic.o build/schema.o \
         build/schemagbnf.o build/grammar.o build/paths.o build/fileio.o \
-        build/ask.o build/models.o
+        build/ask.o build/models.o build/realign.o build/dfconvert.o
 HDRS := $(wildcard src/*.h) $(wildcard kernels/*.h)
 export CLANG_MODULE_CACHE_PATH := $(CURDIR)/build/module-cache
 
 build/magma: $(OBJS) check_opts.sh
 	sh check_opts.sh src
 	$(CC) $(MIN) -o $@ $(OBJS) -framework Metal -framework Foundation -framework IOKit -framework Accelerate
-
-# The copy of a GGUF file realigned to 4 KiB, apart from the engine: make build/realign_gguf.
-build/realign_gguf: tools/realign_gguf.c build/gguf.o $(HDRS) | build
-	$(CC) $(CFLAGS) -Isrc -o $@ tools/realign_gguf.c build/gguf.o
 
 build/%.o: src/%.c $(HDRS) | build
 	$(CC) $(CFLAGS) -c -o $@ $<

@@ -268,7 +268,7 @@ static int bind_tensors(magma_dflash *d, char *err, size_t err_len) {
         const magma_tensor *t = &d->g.tensors[i];
         if (t == pred || t == succ) continue;
         if (t->offset + t->size > cb) {
-            magma_errf(err, err_len, "drafter: a tensor lies after the codebooks; rewrite the file with dflash_convert.py");
+            magma_errf(err, err_len, "drafter: a tensor lies after the codebooks; convert it again with magma drafter");
             return -1;
         }
         if (t->offset < lo) lo = t->offset;
