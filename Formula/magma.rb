@@ -31,6 +31,7 @@ class Magma < Formula
   test do
     assert_match "usage: magma", shell_output("#{bin}/magma help serve")
     ENV["MAGMA_HOME"] = testpath/"home"
-    assert_match "nothing to delete", shell_output("#{bin}/magma uninstall --yes")
+    # Not magma uninstall: it ends by running brew uninstall magma.
+    assert_match "no models", shell_output("#{bin}/magma ls")
   end
 end
