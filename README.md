@@ -43,6 +43,9 @@ Both engines write slightly different texts, so magma was made to decode Splash'
 brew tap volcanicminds/magma https://github.com/volcanicminds/magma
 brew install volcanicminds/magma/magma
 
+# Optional, on a Mac with 16 GB: let the GPU use up to 13 GiB, until the next reboot
+sudo sysctl iogpu.wired_limit_mb=13312
+
 # Prepare a model
 magma setup
 
@@ -77,7 +80,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 - **Models.** magma was tried with Qwen4-35B-A3B and Ornith-1.5-35B-A3B at IQ2_S, both as bartowski's GGUF. `setup` also takes the path of another GGUF of the same architectures (`qwen4exp`, `qwen35moe`) and fits its matrices to it; the drafter is for Qwen4 models only.
 - **Where things are.** Everything magma makes is in `~/.magma` (`MAGMA_HOME` names another folder), the downloads too unless you name another place. Models are looked for in `~/.magma/models`, `models/`, `~/.lmstudio/models` and `~/.ollama/models`, or in `MAGMA_MODEL_DIRS`. A model of yours is never changed: magma works on an aligned copy, if you want one.
 - **Moving the folder.** The binary finds its files from its own place, so the clone can be moved. To install it elsewhere, copy `engine/build/magma` to `<folder>/bin`, and `engine/kernels` and `engine/text` to `<folder>/share/magma/`.
-- **Wired memory limit.** If you change `iogpu.wired_limit_mb`, which resets at reboot, set it back or run `setup` again and have the measures repeated.
+- **GPU memory limit.** macOS caps the memory the GPU can use. On a Mac with 16 GB, `sudo sysctl iogpu.wired_limit_mb=13312` raises the cap to 13 GiB, the value behind the figures above, and `sudo sysctl iogpu.wired_limit_mb=0` brings macOS's default back. Give the command before `magma setup`, which measures the Mac with the limit it finds. A reboot resets it: the server then refuses to start until you give the command again, or run `setup` again and have the measures repeated.
 - **Checking the engine.** `magma selftest` runs its tests on this Mac.
 - **Removing it.** `magma uninstall` deletes what magma made in `~/.magma`, asks before deleting a model it downloaded and removes the Homebrew program; a clone is yours to delete. `brew uninstall magma` alone leaves `~/.magma`, tens of GB with a model.
 
