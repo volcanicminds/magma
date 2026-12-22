@@ -50,6 +50,8 @@ magma setup
 magma serve
 ```
 
+To update it later, run `brew update`, then `brew upgrade volcanicminds/magma/magma`; the models already set up stay as they are.
+
 Or build it from source, and write `engine/build/magma` wherever this page says `magma`:
 
 ```sh
