@@ -2,7 +2,9 @@
 
 An inference engine for Apple silicon Macs, written in C, Objective-C and Metal with no dependencies beyond the system's frameworks. It runs mixture-of-experts language models larger than the Mac's memory: the dense weights stay on the GPU and the routed experts are read from the SSD into a cache that follows the memory macOS leaves free. It serves an OpenAI-compatible and an Anthropic-compatible API, so chat clients, the OpenAI SDKs and Claude Code can use it as a local model.
 
-You need a Mac with Apple silicon (tested: M1 Pro, 16 GB), macOS 15 or later (tested: 27.2), the Xcode Command Line Tools (`xcode-select --install`) and about 50 GB of free SSD space for the setup below, which keeps 26 GB of them.
+magma has been tested only on a MacBook Pro with M1 Pro and 16 GB of memory, on macOS 27.2: on any other Mac, expect to be the first to try it.
+
+You need a Mac with Apple silicon, macOS 15 or later, the Xcode Command Line Tools (`xcode-select --install`) and about 50 GB of free SSD space for the setup below, which keeps 26 GB of them.
 
 ## Performance
 
@@ -34,7 +36,7 @@ engine/build/magma setup
 engine/build/magma serve
 ```
 
-`setup` asks which model to use, one already on the Mac or a download (Qwen4-35B-A3B, 24.5 GB, or Ornith-1.5-35B-A3B, 11.5 GB), and where to put it. It then takes every step that makes the model faster, about 7 minutes after the download: it aligns the file, adds the drafter, measures the Mac, fits the read-ahead's matrices and sizes the expert cache. It ends with the server's memory, context, port and prompt states, which keep the last conversations on disk, 4 GB at most, so that one that comes back does not wait for its prompt. Enter takes the answer in brackets, and `setup --yes` takes them all.
+`setup` asks which model to use, one already on the Mac or a download (Qwen4-35B-A3B, 24.5 GB, or Ornith-1.5-35B-A3B, 11.5 GB), and where to put it. It then takes every step that makes the model faster, about 5 minutes after the download: it aligns the file, adds the drafter, measures the Mac, fits the read-ahead's matrices and sizes the expert cache. It ends with the server's memory, context, port and prompt states, which keep the last conversations on disk, 4 GB at most, so that one that comes back does not wait for its prompt. Enter takes the answer in brackets, and `setup --yes` takes them all.
 
 Run `setup` again to change an answer, to prepare another model or to go on after an interruption: what is done is not done again.
 

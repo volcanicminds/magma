@@ -64,7 +64,7 @@ enum { N_DRAFTER = sizeof DRAFTER / sizeof *DRAFTER };
 
 // Disk kept free by the steps that spend it only for speed.
 #define ROOM_LEFT 20000000000ull
-// The sizing's text: as long as the README's own, over the tokens magma recommend needs.
+// The text magma recommend's timed runs read: over the tokens they need.
 #define SIZING_BYTES 12000
 
 typedef struct {
@@ -563,6 +563,21 @@ done:
     return rc;
 }
 
+// Reads magma's text once with the model: the read-ahead's matrices into fresh, which must not exist, and
+// the experts every token used into the route trace the sizing reads (size_cache).
+static int read_text(setup *s, const char *fresh) {
+    magma_entry *e = entry(s);
+    char routes[PATH_MAX], part[PATH_MAX];
+    if (home_path(s, routes, "tmp", s->name, ".trace") || home_path(s, part, "tmp", s->name, ".trace.new")) return 1;
+    unlink(fresh);
+    unlink(routes);
+    const char *const args[5] = {e->gguf, fresh, magma_opts[MAGMA_OPT_ROUTES].name, part};
+    // Renamed once whole: a setup stopped here leaves no cut trace to size by.
+    if (run_self(s, MAGMA_CMD_AHEAD, args, NULL) == 0) return rename_to(s, part, routes) ? 1 : 0;
+    unlink(part);
+    return 1;
+}
+
 // The read-ahead's matrices, fitted into magma's folder; again fits them anew and replaces only its own.
 static int ahead(setup *s, int again) {
     magma_entry *e = entry(s);
@@ -578,16 +593,13 @@ static int ahead(setup *s, int again) {
     if (!yes) return 0;
     char path[PATH_MAX], fresh[PATH_MAX];
     if (home_path(s, path, "ahead", s->name, ".ahead") || home_path(s, fresh, "ahead", s->name, ".ahead.new")) return 1;
-    unlink(fresh);
-    const char *const args[5] = {e->gguf, fresh};
-    if (run_self(s, MAGMA_CMD_AHEAD, args, NULL) != 0) return 1;
-    if (rename_to(s, fresh, path) != 0) return 1;
+    if (read_text(s, fresh) != 0 || rename_to(s, fresh, path) != 0) return 1;
     snprintf(e->ahead, sizeof e->ahead, "%s", path);
     e->own |= MAGMA_OWN_AHEAD;
     return save(s);
 }
 
-// Writes the sizing's text, the shipped one's first bytes cut at a line.
+// Writes the timed runs' text, the shipped one's first bytes cut at a line.
 static int sizing_text(setup *s, const char *path) {
     size_t len;
     char *text = magma_file_read(magma_ahead_text(), 16 << 20, &len, s->err, sizeof s->err);
@@ -599,47 +611,33 @@ static int sizing_text(setup *s, const char *path) {
     return rc ? fail(s) : 0;
 }
 
-// The ids magma tokenize wrote as a stream magma replay reads: one turn of new tokens.
-static int sizing_stream(setup *s, const char *ids, const char *path) {
-    size_t len, n = 0;
-    char *text = magma_file_read(ids, 16 << 20, &len, s->err, sizeof s->err);
-    if (!text) return fail(s);
-    for (size_t k = 0; k < len; k++) n += text[k] > ' ' && (k + 1 == len || text[k + 1] <= ' ');
-    char *whole = NULL;
-    const int m = asprintf(&whole, "magma-stream 1\nturn 0 -1 %zu\n%s", n, text);
-    free(text);
-    if (m < 0) {
-        magma_errf(s->err, sizeof s->err, "out of memory");
-        return fail(s);
-    }
-    const int rc = magma_file_replace(path, whole, (size_t)m, s->err, sizeof s->err);
-    free(whole);
-    return rc ? fail(s) : 0;
-}
-
-// The expert cache's size, by magma recommend on the routes of a replayed text.
+// The expert cache's size, by magma recommend on the routes of the text the model read (read_text).
 static int size_cache(setup *s, int again) {
     static magma_profile p;
     magma_entry *e = entry(s);
     if (!profile_ok(s, &p)) return fail(s);
-    if (magma_profile_find_cache(&p, e->gguf) && !again) {
-        fprintf(s->out, "The expert cache is sized for this model.\n");
-        return 0;
-    }
-    fprintf(s->out, "\nThe expert cache's size for this model is measured on this Mac, about 3 minutes: leave the Mac "
-                    "to it.\n");
-    const int yes = magma_ask_yes(&s->io, "Measure it", 1);
-    if (yes < 0) return 2;
-    if (!yes) return 0;
-    static const char *const suffix[] = {".txt", ".ids", ".stream", ".trace"};
+    static const char *const suffix[] = {".txt", ".ids", ".trace", ".ahead"};
     char f[4][PATH_MAX];
     int rc = 0;
     for (int k = 0; k < 4 && !rc; k++) rc = home_path(s, f[k], "tmp", s->name, suffix[k]);
     if (rc) return rc;
-    const char *const tokenize[5] = {e->gguf, f[0], f[1]}, *const replay[5] = {e->gguf, f[2], f[3]},
-                      *const recommend[5] = {e->gguf, f[3], f[1]};
-    rc = sizing_text(s, f[0]) || run_self(s, MAGMA_CMD_TOKENIZE, tokenize, NULL) || sizing_stream(s, f[1], f[2]) ||
-         run_self(s, MAGMA_CMD_REPLAY, replay, e->ahead);
+    if (magma_profile_find_cache(&p, e->gguf) && !again) {
+        fprintf(s->out, "The expert cache is sized for this model.\n");
+        unlink(f[2]);
+        return 0;
+    }
+    fprintf(s->out, "\nThe expert cache's size for this model is measured on this Mac, about 2 minutes: leave the Mac "
+                    "to it.\n");
+    const int yes = magma_ask_yes(&s->io, "Measure it", 1);
+    if (yes < 0) return 2;
+    if (!yes) {
+        unlink(f[2]);
+        return 0;
+    }
+    const char *const tokenize[5] = {e->gguf, f[0], f[1]}, *const recommend[5] = {e->gguf, f[2], f[1]};
+    // The matrices kept from before left no trace: the text is read for it alone.
+    if (access(f[2], F_OK) != 0) rc = read_text(s, f[3]);
+    if (!rc) rc = sizing_text(s, f[0]) || run_self(s, MAGMA_CMD_TOKENIZE, tokenize, NULL);
     // A Mac at work gives no size, and the model serves without one: the cache follows the free memory.
     if (!rc && run_self(s, MAGMA_CMD_RECOMMEND, recommend, e->ahead) != 0)
         fprintf(s->out, "Going on with the default values; the next magma setup measures this model again.\n");
@@ -701,7 +699,7 @@ int magma_setup(const char *map, const char *profile_path, const char *given, in
     int rc = choose(&s, given), again = 0;
     if (!rc) rc = align(&s);
     if (!rc && measured(&s)) {
-        again = magma_ask_yes(&s.io, "The measures of this Mac and model are made. Make them again, about 6 minutes", 0);
+        again = magma_ask_yes(&s.io, "The measures of this Mac and model are made. Make them again, about 4 minutes", 0);
         if (again < 0) rc = 2;
     }
     if (!rc) rc = profile(&s, again);

@@ -95,6 +95,7 @@ typedef enum {
     MAGMA_OPT_YES,
     // ahead's.
     MAGMA_OPT_TEXT,
+    MAGMA_OPT_ROUTES,
     // serve's.
     MAGMA_OPT_CTX,
     MAGMA_OPT_MTP,

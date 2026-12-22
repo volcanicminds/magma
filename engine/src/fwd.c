@@ -382,8 +382,9 @@ struct magma_fwd {
     uint8_t routed[MAGMA_MAX_LAYER_SLOTS], predicted[MAGMA_MAX_LAYER_SLOTS];  // set when encoded, the MTP layer at n_layer
     int router_inputs;
     // The batched prompt's (magma_fwd_keep_prompt_inputs): layer il's kept rows at
-    // il * kept_rows * n_embd halves, the token at kept_from + k * kept_every in row k; NULL when off.
-    magma_buf *kept;
+    // il * kept_rows * n_embd halves, the token at kept_from + k * kept_every in row k; its routes in
+    // kept_ids at il * kept_rows * kept_every * n_expert_used, every token's. Both NULL when off.
+    magma_buf *kept, *kept_ids;
     uint32_t kept_every, kept_rows, kept_from;
     uint32_t n_pos;  // magma_fwd_position
     // A reset's or restore's number, from seq_ctr, which counts them over every sequence: a
@@ -2126,8 +2127,11 @@ int magma_fwd_keep_prompt_inputs(magma_fwd *f, uint32_t every, uint32_t rows, ch
         return -1;
     }
     const uint64_t bytes = (uint64_t)hp->n_layer * rows * hp->n_embd * sizeof(_Float16);
-    if (!(f->kept = magma_buf_new(f->gpu, bytes))) {
-        magma_errf(err, err_len, "out of memory for %llu MB of router inputs", (unsigned long long)(bytes >> 20));
+    const uint64_t ids = (uint64_t)hp->n_layer * rows * every * hp->n_expert_used * sizeof(int32_t);
+    if (!(f->kept = magma_buf_new(f->gpu, bytes)) || !(f->kept_ids = magma_buf_new(f->gpu, ids))) {
+        if (f->kept) magma_buf_free(f->kept);
+        f->kept = NULL;
+        magma_errf(err, err_len, "out of memory for %llu MB of router inputs", (unsigned long long)((bytes + ids) >> 20));
         return -1;
     }
     f->kept_every = every;
@@ -2140,9 +2144,16 @@ const _Float16 *magma_fwd_prompt_inputs(const magma_fwd *f, uint32_t il) {
     return (const _Float16 *)magma_buf_ptr(f->kept) + (uint64_t)il * f->kept_rows * f->m->hp.n_embd;
 }
 
+const int32_t *magma_fwd_prompt_routes(const magma_fwd *f, uint32_t il) {
+    const magma_hparams *hp = &f->m->hp;
+    if (!f->kept_ids || il >= hp->n_layer) return NULL;
+    return (const int32_t *)magma_buf_ptr(f->kept_ids) + (uint64_t)il * f->kept_rows * f->kept_every * hp->n_expert_used;
+}
+
 void magma_fwd_free(magma_fwd *f) {
     if (!f) return;
     if (f->kept) magma_buf_free(f->kept);
+    if (f->kept_ids) magma_buf_free(f->kept_ids);
     if (f->st.on) {
         pthread_mutex_lock(&f->st.lock);
         atomic_store(&f->st.stop, 1);
@@ -4393,6 +4404,15 @@ static int prompt_keep(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_u
     return 0;
 }
 
+// u's routes at layer il into f->kept_ids.
+static int prompt_keep_routes(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_unit *u, char *err,
+                              size_t err_len) {
+    const uint32_t nu = f->m->hp.n_expert_used;
+    const uint64_t at = (uint64_t)il * f->kept_rows * f->kept_every + (u->pos - f->kept_from);
+    return magma_k_copy_rows(b, nu, u->n_tok, u->eids, nu, (magma_arg){f->kept_ids, at * nu * sizeof(int32_t)}, nu, err,
+                             err_len);
+}
+
 // The MoE block's routes of u's tokens, from its normed input in into u's eids and ew.
 static int prompt_route(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_unit *u, magma_arg in, char *err,
                         size_t err_len) {
@@ -4400,7 +4420,8 @@ static int prompt_route(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_
     const magma_arg logits = p_arg(f, f->p.logits);
     return (f->kept && prompt_keep(f, b, il, u, in, err, err_len)) ||
                    router_matmul(f, b, il, u->n_tok, in, logits, err, err_len) ||
-                   magma_k_route(b, hp->n_expert, hp->n_expert_used, u->n_tok, logits, u->eids, u->ew, err, err_len)
+                   magma_k_route(b, hp->n_expert, hp->n_expert_used, u->n_tok, logits, u->eids, u->ew, err, err_len) ||
+                   (f->kept_ids && prompt_keep_routes(f, b, il, u, err, err_len))
                ? -1
                : 0;
 }

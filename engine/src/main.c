@@ -5230,7 +5230,9 @@ done:
 
 #define RECOMMEND_STEPS 512           // decode steps timed per cache
 #define RECOMMEND_WARM 64             // steps left out of the price: the partial cache fills from empty
-#define RECOMMEND_PART 0.75           // the partial cache's share of the experts, near the caches priced
+// The partial cache's share of the experts: small enough for waits that add several ms to a step, since a
+// price resting on less than one, as at three quarters, swings with whatever else the Mac is doing.
+#define RECOMMEND_PART 0.5
 #define RECOMMEND_GRID 250000000ull   // 0.25 GB between the caches priced
 #define RECOMMEND_MAX_CACHES 256
 
@@ -5629,6 +5631,7 @@ static int detokenize_file(const magma_tokenizer *t, const char *ids_path, const
 // reading the first AHEAD_TOKENS tokens of text_path: a batched prompt whose router inputs, one token
 // in AHEAD_EVERY, go to an unnamed file beside out, layer by layer; then, the engine closed and its
 // memory free, the fit. An eighth of the rows, the text's end, is held out and scored.
+// With routes_path the routes of every token read go there, a trace recommend sizes the cache by.
 #define AHEAD_TOKENS 32768
 #define AHEAD_EVERY 4
 #define AHEAD_LEAST 4096  // tokens: fewer leave the fit without rows enough to hold any out
@@ -5684,7 +5687,20 @@ static uint32_t *ahead_ids(const char *path, const char *text_path, uint32_t *n)
     return ids;
 }
 
-static int cmd_ahead(const char *path, const char *text_path, const char *out) {
+// The routes of the last prompt call's n tokens, the first at pos, as magma_fwd_write_route's lines
+// without the weights and the prediction: token by token, its layers in turn.
+static void ahead_write_routes(const engine *e, uint32_t pos, uint32_t n, FILE *out) {
+    const uint32_t nl = e->m.hp.n_layer, nu = e->m.hp.n_expert_used;
+    for (uint32_t t = 0; t < n; t++)
+        for (uint32_t il = 0; il < nl; il++) {
+            const int32_t *ids = magma_fwd_prompt_routes(e->f, il) + (size_t)t * nu;
+            fprintf(out, "route %u %u ids=", pos + t, il);
+            for (uint32_t s = 0; s < nu; s++) fprintf(out, "%s%d", s ? "," : "", ids[s]);
+            fprintf(out, " \n");
+        }
+}
+
+static int cmd_ahead(const char *path, const char *text_path, const char *out, const char *routes_path) {
     char err[512], beside[PATH_MAX];
     if (!out) {
         if (snprintf(beside, sizeof beside, "%s.ahead", path) >= (int)sizeof beside) {
@@ -5713,14 +5729,24 @@ static int cmd_ahead(const char *path, const char *text_path, const char *out) {
     _Float16 *rows = ahead_rows_map(out, bytes);
     int ok = rows && magma_fwd_keep_prompt_inputs(e.f, AHEAD_EVERY, AHEAD_CALL / AHEAD_EVERY, err, sizeof err) == 0;
     if (rows && !ok) fprintf(stderr, "%s\n", err);
+    FILE *routes = NULL;
+    if (ok && routes_path && !(routes = fopen(routes_path, "w"))) {
+        fprintf(stderr, "%s: %s\n", routes_path, strerror(errno));
+        ok = 0;
+    }
     const double t0 = now();
     for (uint32_t at = 0; ok && at < n; at += AHEAD_CALL) {
         const uint32_t k = n - at < AHEAD_CALL ? n - at : AHEAD_CALL, r = (k + AHEAD_EVERY - 1) / AHEAD_EVERY;
         if (!(ok = engine_prompt(&e, ids + at, k, at) == 0)) break;
         for (uint32_t il = 0; il < n_layer; il++)
             memcpy(rows + ((size_t)il * n_rows + at / AHEAD_EVERY) * n_embd, magma_fwd_prompt_inputs(e.f, il), r * row);
+        if (routes) ahead_write_routes(&e, at, k, routes);
         printf("%u of %u tokens read, %.0f s\n", at + k, n, now() - t0);
         fflush(stdout);
+    }
+    if (routes && (ferror(routes) | (fclose(routes) != 0)) && ok) {
+        fprintf(stderr, "%s: write failed\n", routes_path);
+        ok = 0;
     }
     engine_close(&e);
     free(ids);
@@ -6131,7 +6157,8 @@ static int run_command(const magma_args *a, const char *argv0) {
     }
     case MAGMA_CMD_AHEAD:
         return cmd_ahead(P[0], magma_args_has(a, MAGMA_OPT_TEXT) ? magma_args_text(a, MAGMA_OPT_TEXT) : magma_ahead_text(),
-                         n == 2 ? P[1] : NULL);
+                         n == 2 ? P[1] : NULL,
+                         magma_args_has(a, MAGMA_OPT_ROUTES) ? magma_args_text(a, MAGMA_OPT_ROUTES) : NULL);
     case MAGMA_CMD_SETUP:
     case MAGMA_CMD_UNINSTALL:
     case MAGMA_CMD_LS:

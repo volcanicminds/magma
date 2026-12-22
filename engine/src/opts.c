@@ -128,6 +128,9 @@ const magma_opt_def magma_opts[MAGMA_OPT_COUNT] = {
     [MAGMA_OPT_TEXT] = {"--text", NULL, MAGMA_T_TEXT, 0, B(AHEAD), 0, 0, 0, 0, NULL, NULL, MAGMA_OPT_CURRENT, "<file>",
                         "the text the model reads in place of magma's own: one like those it will write fits best",
                         NULL},
+    [MAGMA_OPT_ROUTES] = {"--routes", NULL, MAGMA_T_TEXT, 0, B(AHEAD), 0, 0, 0, 0, NULL, NULL, MAGMA_OPT_CURRENT,
+                          "<file>", "also writes the experts every token of the text used, the route trace recommend "
+                          "and cachesim read", NULL},
     [MAGMA_OPT_CTX] = {"--ctx", "-c", MAGMA_T_UINT, 0, SERVED, 16, 1 << 20, DEF, 32768, NULL, NULL,
                        MAGMA_OPT_CURRENT, "<positions>", "the context every conversation shares",
                        "Context: the positions a conversation holds"},

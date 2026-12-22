@@ -643,10 +643,13 @@ void magma_fwd_set_router_inputs(magma_fwd *f, int on);
 const _Float16 *magma_fwd_router_input(const magma_fwd *f, uint32_t il);
 // The same for the batched prompt (off at creation): each magma_fwd_prompt call from here on keeps
 // the MoE block's input of its tokens 0, every, 2 * every and on, at most rows of them a call, a
-// longer call refused. The buffer, n_layer * rows * n_embd halves, is not in magma_fwd_bytes. 0, or
-// -1 with the reason in err.
+// longer call refused, and the routes of all its tokens. The buffers, n_layer * rows * n_embd halves
+// and n_layer * rows * every * n_expert_used ids, are not in magma_fwd_bytes. 0, or -1 with the reason
+// in err.
 int magma_fwd_keep_prompt_inputs(magma_fwd *f, uint32_t every, uint32_t rows, char *err, size_t err_len);
 // Layer il's kept rows of the last prompt, one after another, as f16.
 const _Float16 *magma_fwd_prompt_inputs(const magma_fwd *f, uint32_t il);
+// Layer il's experts of the last prompt's tokens, n_expert_used ids a token, highest weight first.
+const int32_t *magma_fwd_prompt_routes(const magma_fwd *f, uint32_t il);
 
 #endif
