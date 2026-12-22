@@ -55,14 +55,14 @@ typedef struct {
 // The tensors of a full-attention layer as kernel arguments, and its f16 KV cache. qwen4exp's
 // indexer: its tensors, its f16 ring of raw keys ([raw_rows][idx_head_dim], raw_row) and its f16
 // cache of pooled keys ([n_kv_max / idx_pool][idx_head_dim]), and in qsa the last sparse token's query
-// heads, pool scores and mask, kept per layer for magma_fwd_qsa.
+// heads, pool scores and index list, kept per layer for magma_fwd_qsa.
 typedef struct {
     magma_arg wq, wk, wv, wo, q_norm, k_norm;
     // [n_ctx][n_head_kv][head_dim] halves each; with the 8-bit cache (kv_q8) the first kv_f16
     // positions only, and kq and vq hold every position as q8_0 blocks, [n_ctx][n_head_kv][head_dim / 32]
     magma_arg kcache, vcache, kq, vq;
     magma_arg idx_q, idx_k, idx_q_norm, idx_k_norm;
-    magma_arg iraw, ipool, iq, iscore, imask;
+    magma_arg iraw, ipool, iq, iscore, ilist;
     // This layer's cache at 8 bits: the trunk's attention layers when the forward's is (kv_q8),
     // never the MTP layer, whose caches are f16 of every position (mtp_layout). Every write and
     // read of a layer's cells tests this, not kv_q8.
@@ -281,7 +281,7 @@ struct magma_fwd {
     // which the host writes; qwen35moe's token id for a queued forward's row (magma_fwd_queue_feed).
     magma_buf *states, *caches, *mask, *scratch, *route, *io;
     uint64_t io_normed, io_logits, io_part, io_best, io_ple, io_qtok;
-    // qwen4exp: the indexer's per-layer outputs (at_layer's iq, iscore, imask); dense keeps the
+    // qwen4exp: the indexer's per-layer outputs (at_layer's iq, iscore, ilist); dense keeps the
     // causal mask at every length (magma_fwd_set_dense); qsa_pos the last position encoded sparse,
     // UINT32_MAX for none since the last reset or restore. A sparse row shows at most n_sel cells,
     // the top_k cells of the best pools and the tail of an unfinished pool; qidx (in qsa) holds the
@@ -313,14 +313,14 @@ struct magma_fwd {
     // The batched prompt (magma_fwd_prompt): pscratch holds the token ids and, MAGMA_FWD_UBATCH rows
     // each, the residual stream, the layer's normed input and mixer or MoE output, the residual
     // sum, then one region the DeltaNet, attention and MoE intermediates take in turn; pmask an
-    // attention chunk's causal masks (prompt_attention), written on the GPU, or a lone sparse
-    // query's, as pmask_bytes sizes them. qwen4exp: x holds the hc streams; before
+    // attention chunk's causal masks (prompt_attention), written on the GPU, as pmask_bytes sizes
+    // them. qwen4exp: x holds the hc streams; before
     // the shared region, the n-gram embeddings the host writes before the batch and the injections
     // of the last mixer, which outlive the block between it and its combine; in the attention's
     // region the indexer's raw keys, query heads and pool means, and a chunk's scores; a fourth
     // region holds the mixers' and the n-gram block's intermediates, the n-gram block's gated value
     // over the gate's. A
-    // speculative step (magma_fwd_steps) takes the same regions for its n tokens, its mask rows in pmask
+    // speculative step (magma_fwd_steps) takes the same regions for its n tokens, its dense rows in pmask
     // and, in the shared region, its logits, argmax partials and picks (slog, spart, sbest). After
     // those, the MTP draft's cells of a prompt or of a kept step's tokens take MAGMA_MATVEC_MAX_TOK
     // tokens' rows at a time (mtp_cells, rows_mtp): the input's concatenations, its products, the
@@ -923,16 +923,28 @@ static uint64_t fwd_lens_sum(const fwd_lens *l) {
     return l->states + l->caches + l->mask + l->scratch + l->route + l->io + l->p + l->pmask + l->qsa;
 }
 
-// Checks the model and context and lays out every buffer of a forward of n_ctx positions in f, a
-// zeroed forward, without allocating: the offsets go in f, the buffers' bytes in *len. 0, or -1 with
-// the reason in err.
-// pmask's bytes: an attention chunk's MAGMA_FWD_ATTN_ROWS rows while it attends densely, rows of
-// at most dense_kv halves, and a step's MAGMA_FWD_MAX_STEP rows (a lone sparse query's one) of up
-// to n_kv_max. qwen4exp's chunks of two or more sparse queries read no mask, and
-// out of dense mode its chunks attend densely below dense_kv only; dense mode takes full rows.
+// The first position qwen4exp's indexer makes sparse: its token sees n_top + 1 whole pools.
+static uint32_t first_sparse(const magma_hparams *hp) {
+    return (hp->idx_top_k / hp->idx_pool + 1) * hp->idx_pool - 1;
+}
+
+// How many of a step's n tokens at pos attend densely, its first ones: all without a sparse
+// attention or in dense mode.
+static uint32_t step_dense(const magma_fwd *f, uint32_t pos, uint32_t n) {
+    if (!f->q4 || f->dense) return n;
+    const uint32_t first = first_sparse(&f->m->hp);
+    return pos >= first ? 0 : first - pos < n ? first - pos : n;
+}
+
+// pmask's bytes: the rows of an attention chunk's MAGMA_FWD_ATTN_ROWS or a step's
+// MAGMA_FWD_MAX_STEP dense tokens. qwen4exp's sparse queries read no mask, and out of dense mode
+// its chunks attend densely below dense_kv only, its steps' dense rows running at most a block past
+// it with the sparse tokens after them; dense mode takes full rows.
 static uint64_t pmask_bytes(const magma_fwd *f, int dense) {
-    const uint64_t chunk = (uint64_t)MAGMA_FWD_ATTN_ROWS * (f->q4 && !dense ? f->dense_kv : f->n_kv_max),
-                   step = (uint64_t)MAGMA_FWD_MAX_STEP * f->n_kv_max;
+    const uint64_t over = f->dense_kv + KV_BLOCK_BATCH, full = f->n_kv_max;
+    const int part = f->q4 && !dense;
+    const uint64_t chunk = (uint64_t)MAGMA_FWD_ATTN_ROWS * (part ? f->dense_kv : full),
+                   step = (uint64_t)MAGMA_FWD_MAX_STEP * (part && over < full ? over : full);
     return (chunk > step ? chunk : step) * sizeof(_Float16);
 }
 
@@ -1063,6 +1075,12 @@ static int fwd_layout(magma_fwd *f, const magma_model *m, uint32_t n_ctx, int kv
                  hp->hc_rank, hp->idx_n_head, hp->idx_head_dim);
         return -1;
     }
+    // The grouped sparse kernels read the index lists alone; the others would read a mask nobody writes.
+    if (q4 && hp->n_head != hp->n_head_kv * MAGMA_FA_GQA_G) {
+        magma_errf(err, err_len, "qwen4exp: %u query heads over %u KV heads, not %d each", hp->n_head, hp->n_head_kv,
+                 MAGMA_FA_GQA_G);
+        return -1;
+    }
     f->m = m;
     f->n_ctx = n_ctx;
     f->split = MAGMA_FWD_SPLIT_DEFAULT;
@@ -1078,8 +1096,7 @@ static int fwd_layout(magma_fwd *f, const magma_model *m, uint32_t n_ctx, int kv
     // halves stop there.
     uint64_t dense_kv = n_kv_max;
     if (q4) {
-        const uint64_t first_sparse = (uint64_t)(hp->idx_top_k / hp->idx_pool + 1) * hp->idx_pool - 1;
-        const uint64_t kv = (first_sparse + KV_BLOCK_BATCH - 1) / KV_BLOCK_BATCH * KV_BLOCK_BATCH;
+        const uint64_t kv = ((uint64_t)first_sparse(hp) + KV_BLOCK_BATCH - 1) / KV_BLOCK_BATCH * KV_BLOCK_BATCH;
         if (kv < n_kv_max) dense_kv = kv;
     }
     f->kv_q8 = kv_q8 != MAGMA_KV_F16;
@@ -1102,6 +1119,8 @@ static int fwd_layout(magma_fwd *f, const magma_model *m, uint32_t n_ctx, int kv
     if (q4) {
         const uint64_t ring = (uint64_t)(MAGMA_FWD_UBATCH + 2 * hp->idx_pool - 2) / hp->idx_pool * hp->idx_pool;
         f->raw_rows = (uint32_t)(ring < n_kv_max ? ring : n_kv_max);
+        // As llama.cpp's n_sel (qwen4exp.cpp's build_inp_kpool): kpool * (top_k / kpool) + kpool - 1.
+        f->n_sel = hp->idx_top_k / hp->idx_pool * hp->idx_pool + hp->idx_pool - 1;
     }
     for (uint32_t il = 0; il < hp->n_layer; il++) {
         if (m->layers[il].kind != MAGMA_LAYER_ATTENTION) continue;
@@ -1118,13 +1137,9 @@ static int fwd_layout(magma_fwd *f, const magma_model *m, uint32_t n_ctx, int kv
         A->ipool.offset = take_bytes(&caches_len, (n_pool_max ? n_pool_max : 1) * idx_n * sizeof(_Float16));
         A->iq.offset = take(&qsa_len, (uint64_t)hp->idx_n_head * idx_n);
         A->iscore.offset = take(&qsa_len, n_pool_max ? n_pool_max : 1);
-        A->imask.offset = take_bytes(&qsa_len, n_kv_max * sizeof(_Float16));
+        A->ilist.offset = take_bytes(&qsa_len, magma_k_flash_attn_idx_bytes(1, f->n_sel));
     }
-    if (q4) {
-        // As llama.cpp's n_sel (qwen4exp.cpp's build_inp_kpool): kpool * (top_k / kpool) + kpool - 1.
-        f->n_sel = hp->idx_top_k / hp->idx_pool * hp->idx_pool + hp->idx_pool - 1;
-        f->qidx = take_bytes(&qsa_len, magma_k_flash_attn_idx_bytes(MAGMA_FWD_ATTN_ROWS, f->n_sel));
-    }
+    if (q4) f->qidx = take_bytes(&qsa_len, magma_k_flash_attn_idx_bytes(MAGMA_FWD_ATTN_ROWS, f->n_sel));
     uint64_t scratch_len = 0;
     // z right after qkv and alpha right after beta: one token's projections write each pair with
     // one product where the pair lies back to back (deltanet).
@@ -1302,7 +1317,7 @@ magma_fwd *magma_fwd_new(magma_gpu *gpu, const magma_model *m, const magma_weigh
         A->vcache.buf = f->caches;
         A->kq.buf = A->vq.buf = f->caches;
         A->iraw.buf = A->ipool.buf = f->caches;
-        A->iq.buf = A->iscore.buf = A->imask.buf = f->qsa;
+        A->iq.buf = A->iscore.buf = A->ilist.buf = f->qsa;
         if (bind(f, w, L->wq, 0, &A->wq, err, err_len) || bind(f, w, L->wk, 0, &A->wk, err, err_len) ||
             bind(f, w, L->wv, 0, &A->wv, err, err_len) || bind(f, w, L->wo, 0, &A->wo, err, err_len) ||
             bind(f, w, L->q_norm, 1, &A->q_norm, err, err_len) || bind(f, w, L->k_norm, 1, &A->k_norm, err, err_len) ||
@@ -2706,7 +2721,7 @@ int magma_fwd_deltanet(magma_fwd *f, magma_batch *b, uint32_t il, magma_arg in, 
 static int prompt_indexer(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uint32_t n_tok, int mm, magma_arg in,
                           int *sparse, char *err, size_t err_len);
 static int index_select(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t row, uint32_t pos, uint32_t n_tok,
-                        uint32_t n_kv, magma_arg mask, char *err, size_t err_len);
+                        char *err, size_t err_len);
 static int index_keys(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uint32_t n_tok, int mm, magma_arg in,
                       magma_arg ik, magma_arg imean, char *err, size_t err_len);
 static void ahead_rows(magma_fwd *f, const uint32_t *tokens, uint32_t n_tok);
@@ -2803,24 +2818,25 @@ static int cache_cells(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, 
                : 0;
 }
 
-// The mask nt tokens at pos onward read on attention layer il and, on qwen4exp, its indexer from
-// in: into *amask, *sparse (amask is the indexer's, at most n_sel cells, listed in qidx) and
-// *n_dense (a sparse step's first tokens that see n_top or fewer pools).
-static int att_mask(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uint32_t nt, uint32_t n_kv, magma_arg in,
-                    magma_arg *amask, int *sparse, uint32_t *n_dense, char *err, size_t err_len) {
+// What nt tokens at pos onward see on attention layer il, with qwen4exp's indexer run from in: the
+// dense ones through their mask rows in *amask, the others (*sparse set, all but the first *n_dense)
+// through their index lists of at most n_sel cells in *qidx.
+static int att_mask(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uint32_t nt, magma_arg in, magma_arg *amask,
+                    magma_arg *qidx, int *sparse, uint32_t *n_dense, char *err, size_t err_len) {
     const magma_hparams *hp = &f->m->hp;
     const magma_layer *L = magma_layer_at(f->m, il);
     const at_layer *A = &f->at[il];
     const uint32_t n_rot = hp->rope_dims;
     const float eps = (float)hp->rms_eps, base = (float)hp->rope_freq_base;
     // The MTP layer (magma_fwd_mtp): one token, its own caches and its own mask, which magma_fwd_mtp
-    // wrote; past n_top pools (qwen4exp) the mask of its own indexer, which leaves qsa_pos to the
+    // wrote; past n_top pools (qwen4exp) the list of its own indexer, which leaves qsa_pos to the
     // trunk's layers.
     const int mtp = il == hp->n_layer;
     // The mask is shared by the layers and written now, not when the batch runs: positions must be
-    // encoded in order, each before any batch reading it runs. A step reads its rows in pmask,
-    // which magma_fwd_steps wrote.
+    // encoded in order, each before any batch reading it runs. A step reads its dense rows in
+    // pmask, which magma_fwd_steps wrote.
     *amask = (magma_arg){f->pmask, 0};
+    *qidx = (magma_arg){f->qsa, f->qidx};
     *sparse = 0;
     *n_dense = 0;
     if (mtp) {
@@ -2830,24 +2846,18 @@ static int att_mask(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uin
         if (!f->q.encoding) ((_Float16 *)magma_buf_ptr(f->mask))[pos] = 0;
         *amask = (magma_arg){f->mask, 0};
     }
-    const magma_arg qidx = {f->qsa, f->qidx};
     if (f->q4 && nt > 1) {
-        // A step: the prompt's indexer with one token's products, each token's row of pmask its
-        // own (the causal one up to n_top pools); a sparse step's tokens before the first sparse
-        // position, (n_top + 1) * pool - 1, attend densely as each alone does.
-        const uint32_t pool = hp->idx_pool, first_sparse = (hp->idx_top_k / pool + 1) * pool - 1;
+        // A step: the prompt's indexer with one token's products; a sparse step's tokens before the
+        // first sparse position attend densely as each alone does.
         if (prompt_indexer(f, b, il, pos, nt, 0, in, sparse, err, err_len) ||
-            (*sparse && index_select(f, b, il, 0, pos, nt, n_kv, (magma_arg){f->pmask, 0}, err, err_len)) ||
+            (*sparse && index_select(f, b, il, 0, pos, nt, err, err_len)) ||
             segment(f, b, MAGMA_SEG_INDEXER, 1, err, err_len))
             return -1;
-        if (*sparse) {
-            *amask = (magma_arg){f->pmask, 0};
-            *n_dense = pos < first_sparse ? (first_sparse - pos < nt ? first_sparse - pos : nt) : 0;
-        }
+        if (*sparse) *n_dense = step_dense(f, pos, nt);
         f->qsa_pos = UINT32_MAX;
     } else if (f->q4) {
         // As ref.c's qsa: the indexer key (index_key); past n_top whole pools the query heads score
-        // the pools and the mask keeps the best and the tail.
+        // the pools and the list, the layer's own, keeps the best and the tail.
         const uint32_t n = hp->idx_head_dim, pool = hp->idx_pool, n_top = hp->idx_top_k / hp->idx_pool;
         const uint32_t n_pool = (pos + 1) / pool;
         if (index_key(f, b, il, pos, in, err, err_len)) return -1;
@@ -2857,9 +2867,9 @@ static int att_mask(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uin
                                      A->iq, err, err_len) ||
                 magma_k_qsa_score(b, n, hp->idx_n_head, pool, pos, 1, 1.0f / sqrtf((float)n), A->iq, A->ipool,
                                 A->iscore, err, err_len) ||
-                magma_k_qsa_mask(b, n_top, pool, pos, 1, n_kv, f->n_sel, A->iscore, A->imask, qidx, err, err_len))
+                magma_k_qsa_list(b, n_top, pool, pos, 1, f->n_sel, A->iscore, A->ilist, err, err_len))
                 return -1;
-            *amask = A->imask;
+            *qidx = A->ilist;
             *sparse = 1;
             if (!mtp) f->qsa_pos = pos;
         } else if (!mtp)
@@ -2877,13 +2887,12 @@ static int att_mask(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uin
 // The reduction multiplies attn by the sigmoid of qfull's gate values, each query head's hd after
 // its hd query values.
 static int att_core(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uint32_t nt, uint32_t n_kv, magma_arg qfull,
-                    magma_arg k, magma_arg v, magma_arg amask, int sparse, uint32_t n_dense, magma_arg tmp,
+                    magma_arg k, magma_arg v, magma_arg amask, magma_arg qidx, int sparse, uint32_t n_dense, magma_arg tmp,
                     magma_arg attn, char *err, size_t err_len) {
     const magma_hparams *hp = &f->m->hp;
     const at_layer *A = &f->at[il];
     const uint32_t hd = hp->head_dim, nh = hp->n_head, nkv = hp->n_head_kv, n_rot = hp->rope_dims;
     const float eps = (float)hp->rms_eps, base = (float)hp->rope_freq_base, scale = 1.0f / sqrtf((float)hd);
-    const magma_arg qidx = {f->qsa, f->qidx};
     // The query heads' norm and kv_norm write regions of their own, and kv_store's launches read
     // only kv_norm's results: two concurrent groups.
     magma_batch_concurrent(b, 1);
@@ -2935,10 +2944,10 @@ static int attention(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, co
     const uint32_t hd = hp->head_dim, nh = hp->n_head;
     const magma_arg qfull = r->qfull, k = r->k, v = r->v, attn = r->attn;
     const uint32_t n_kv = (pos + nt - 1 + KV_BLOCK) / KV_BLOCK * KV_BLOCK;  // the blocks up to the last token
-    magma_arg amask = {f->pmask, 0};
+    magma_arg amask = {f->pmask, 0}, qidx = {f->qsa, f->qidx};
     int sparse = 0;
     uint32_t n_dense = 0;
-    if (!M && att_mask(f, b, il, pos, nt, n_kv, in, &amask, &sparse, &n_dense, err, err_len)) return -1;
+    if (!M && att_mask(f, b, il, pos, nt, in, &amask, &qidx, &sparse, &n_dense, err, err_len)) return -1;
     // As ref.c's attention: projections (per head of qfull, hd query values then hd gate values),
     // att_core with the sigmoid gate in its reduction, the output projection. The Q, K and V
     // products read in and write regions of their own: one concurrent group.
@@ -2949,7 +2958,8 @@ static int attention(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, co
     magma_batch_concurrent(b, 0);
     if (qkv) return -1;
     if (!M) {
-        if (att_core(f, b, il, pos, nt, n_kv, qfull, k, v, amask, sparse, n_dense, r->tmp, attn, err, err_len)) return -1;
+        if (att_core(f, b, il, pos, nt, n_kv, qfull, k, v, amask, qidx, sparse, n_dense, r->tmp, attn, err, err_len))
+            return -1;
     } else {
         const uint64_t in_row = (uint64_t)hp->n_embd * sizeof(float), q_row = 2ull * hd * nh * sizeof(float),
                        kv_row = (uint64_t)f->kv_dim * sizeof(float), a_row = (uint64_t)hd * nh * sizeof(float);
@@ -2957,9 +2967,9 @@ static int attention(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, co
         for (uint32_t t = 0; t < nt && !rc; t++) {
             const uint32_t p = M->pos[t], nk = (p + KV_BLOCK) / KV_BLOCK * KV_BLOCK;
             seq_swap(f, M->seqs[t]);
-            rc = att_mask(f, b, il, p, 1, nk, arg_at(in, t * in_row), &amask, &sparse, &n_dense, err, err_len) ||
+            rc = att_mask(f, b, il, p, 1, arg_at(in, t * in_row), &amask, &qidx, &sparse, &n_dense, err, err_len) ||
                  att_core(f, b, il, p, 1, nk, arg_at(qfull, t * q_row), arg_at(k, t * kv_row), arg_at(v, t * kv_row),
-                          amask, sparse, n_dense, r->tmp, arg_at(attn, t * a_row), err, err_len);
+                          amask, qidx, sparse, n_dense, r->tmp, arg_at(attn, t * a_row), err, err_len);
         }
         seq_swap(f, M->sel);
         if (rc) return -1;
@@ -3650,11 +3660,11 @@ int magma_fwd_steps(magma_fwd *f, magma_batch *b, const uint32_t *tokens, uint32
         }
     if (magma_fwd_stream_status(f, err, err_len) != 0) return -1;
     // The shared mask shows the step's positions to the tokens after it; row t of pmask, n_kv
-    // halves as the flash attention reads them, shows token t its own and the earlier ones.
-    const uint32_t n_kv = (pos + n - 1 + KV_BLOCK) / KV_BLOCK * KV_BLOCK;
+    // halves as the flash attention reads them, shows dense token t its own and the earlier ones.
+    const uint32_t n_kv = (pos + n - 1 + KV_BLOCK) / KV_BLOCK * KV_BLOCK, n_dense = step_dense(f, pos, n);
     _Float16 *mask = magma_buf_ptr(f->mask), *rows = magma_buf_ptr(f->pmask);
     for (uint32_t t = 0; t < n; t++) mask[pos + t] = 0;
-    for (uint32_t t = 0; t < n; t++) {
+    for (uint32_t t = 0; t < n_dense; t++) {
         _Float16 *row = rows + (uint64_t)t * n_kv;
         memcpy(row, mask, n_kv * sizeof *row);
         for (uint32_t c = pos + t + 1; c < pos + n; c++) row[c] = MASK_HIDDEN;
@@ -3843,11 +3853,10 @@ static int prompt_deltanet(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t n
 // qwen4exp's indexer for the n_tok tokens at pos (magma_fwd_attention's, over the batch): their raw
 // keys into the f16 cache; the pools they complete, all at once, each at its first position; once
 // the last token sees more than n_top whole pools, *sparse set, every token's query heads, normed
-// and rotated, into iq, for index_select to score and mask a chunk of them at a time.
-// The sparse masks of the n_tok tokens at pos (at most MAGMA_FWD_ATTN_ROWS), their query heads from
-// row `row` of iq: each token's heads score the pools it sees, and its row of mask (n_kv halves,
-// none with no buffer) and its index list in qidx keep the best and the tail, a row seeing n_top
-// or fewer pools the causal mask; every row then shows at most n_sel cells.
+// and rotated, into iq, for index_select to score and list a chunk of them at a time.
+// The index lists of the n_tok tokens at pos (at most MAGMA_FWD_ATTN_ROWS), their query heads from
+// row `row` of iq: each token's heads score the pools it sees, and its list in qidx keeps the best
+// and the tail, a row seeing n_top or fewer pools every cell up to its own; at most n_sel cells.
 // qwen4exp's indexer keys of the n_tok tokens at pos onward on attention layer il, from in, as
 // index_key writes each: the raw keys into the f16 ring through ik, and each pool they complete
 // through imean (mean, RMSNorm, rotary at the pool's first position, f16), the launches on the ring
@@ -3897,27 +3906,27 @@ static int prompt_indexer(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t po
 }
 
 static int index_select(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t row, uint32_t pos, uint32_t n_tok,
-                        uint32_t n_kv, magma_arg mask, char *err, size_t err_len) {
+                        char *err, size_t err_len) {
     const magma_hparams *hp = &f->m->hp;
     const uint32_t n = hp->idx_head_dim, pool = hp->idx_pool, n_top = hp->idx_top_k / hp->idx_pool;
     if (n_tok > MAGMA_FWD_ATTN_ROWS) {
-        magma_errf(err, err_len, "the sparse masks of %u tokens, a chunk holds %d", n_tok, MAGMA_FWD_ATTN_ROWS);
+        magma_errf(err, err_len, "the index lists of %u tokens, a chunk holds %d", n_tok, MAGMA_FWD_ATTN_ROWS);
         return -1;
     }
     const magma_arg iq = p_arg(f, f->p.iq + (uint64_t)row * hp->idx_n_head * n * sizeof(float)),
                   iscore = p_arg(f, f->p.iscore), qidx = {f->qsa, f->qidx};
     return magma_k_qsa_score(b, n, hp->idx_n_head, pool, pos, n_tok, 1.0f / sqrtf((float)n), iq, f->at[il].ipool,
                              iscore, err, err_len) ||
-                   magma_k_qsa_mask(b, n_top, pool, pos, n_tok, n_kv, f->n_sel, iscore, mask, qidx, err, err_len)
+                   magma_k_qsa_list(b, n_top, pool, pos, n_tok, f->n_sel, iscore, qidx, err, err_len)
                ? -1
                : 0;
 }
 
 // As magma_fwd_attention for the n_tok tokens at positions pos to pos + n_tok - 1, each attending
 // to the cache up to its own position, the batch's last over n_kv cells; qwen4exp's indexer first,
-// which may make the masks sparse. The keys and values of every token go to the cache first; then
+// which may make the reads sparse. The keys and values of every token go to the cache first; then
 // the queries in balanced chunks of at most MAGMA_FWD_ATTN_ROWS, each over the blocks up to its
-// last token, its masks into pmask (the causal ones on the GPU, or the indexer's) and its flash
+// last token, its causal masks into pmask (on the GPU) or its index lists into qidx and its flash
 // attention after them, so pmask, the scores and the index lists hold a chunk's rows.
 static int prompt_attention(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uint32_t n_tok, uint32_t n_kv,
                             magma_arg in, magma_arg out, char *err, size_t err_len) {
@@ -3968,19 +3977,17 @@ static int prompt_attention(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t 
         const int sp = sparse && kv >= f->n_sel;
         const magma_arg q_c = {qfull.buf, qfull.offset + (uint64_t)row * nh * 2 * hd * sizeof(float)},
                       attn_c = {attn.buf, attn.offset + (uint64_t)row * nh * hd * sizeof(float)};
-        // Two or more sparse queries read their index lists alone (fa_gqa_sparse_p): no mask is
-        // written for them, a lone query's split read still takes one.
-        const magma_arg smask = rows > 1 ? (magma_arg){NULL, 0} : mask;
+        const magma_arg none = {NULL, 0};  // sparse queries read their index lists alone, no mask
         rc = !sp ? magma_k_causal_mask(b, at, rows, kv, mask, err, err_len) || dense_rows_held(f, A, kv, err, err_len) ||
                            magma_k_flash_attn(b, hd, nh, nkv, 2 * hd, rows, kv, scale, q_c, A->kcache, A->vcache, mask,
                                               tmp, attn_c, err, err_len)
-                     : index_select(f, b, il, row, at, rows, kv, smask, err, err_len) ||
+                     : index_select(f, b, il, row, at, rows, err, err_len) ||
                            segment(f, b, MAGMA_SEG_INDEXER, 1, err, err_len) ||
                            (A->q8 ? magma_k_flash_attn_sparse_q8(b, hd, nh, nkv, 2 * hd, rows, kv, f->n_sel, scale, q_c,
-                                                                 A->kq, A->vq, smask, qidx, tmp, attn_c, gated, err,
+                                                                 A->kq, A->vq, none, qidx, tmp, attn_c, gated, err,
                                                                  err_len)
                                   : magma_k_flash_attn_sparse(b, hd, nh, nkv, 2 * hd, rows, kv, f->n_sel, scale, q_c,
-                                                              A->kcache, A->vcache, smask, qidx, tmp, attn_c, gated,
+                                                              A->kcache, A->vcache, none, qidx, tmp, attn_c, gated,
                                                               err, err_len));
         // The sparse chunks' write applies the gate; a dense chunk among them takes it here.
         if (!rc && gated && !sp) {
@@ -5088,8 +5095,8 @@ int magma_fwd_qsa_state(const magma_fwd *f, uint32_t il, magma_fwd_qsa *s) {
     const uint8_t *q = magma_buf_ptr(f->qsa);
     s->q = (const float *)(q + A->iq.offset);
     s->score = (const float *)(q + A->iscore.offset);
-    s->mask = (const _Float16 *)(q + A->imask.offset);
-    s->n_kv = (f->qsa_pos + KV_BLOCK) / KV_BLOCK * KV_BLOCK;
+    s->list = (const int32_t *)(q + A->ilist.offset);
+    s->n_list = (uint32_t)(magma_k_flash_attn_idx_bytes(1, f->n_sel) / sizeof *s->list);
     s->pos = f->qsa_pos;
     return 0;
 }
@@ -5234,7 +5241,7 @@ static int mtp_layout(magma_fwd *f, uint64_t *w_len, uint64_t *io_len, char *err
         A->ipool.offset = take_bytes(io_len, (n_pool_max ? n_pool_max : 1) * idx_n * sizeof(_Float16));
         A->iq.offset = take(io_len, (uint64_t)hp->idx_n_head * idx_n);
         A->iscore.offset = take(io_len, n_pool_max ? n_pool_max : 1);
-        A->imask.offset = take_bytes(io_len, n_kv * sizeof(_Float16));
+        A->ilist.offset = take_bytes(io_len, magma_k_flash_attn_idx_bytes(1, f->n_sel));
         f->mtp_emb = take(io_len, (uint64_t)MAGMA_FWD_UBATCH * n);
     }
     f->mtp_mask = take_bytes(io_len, n_kv * sizeof(_Float16));
@@ -5333,7 +5340,7 @@ int magma_fwd_set_mtp(magma_fwd *f, char *err, size_t err_len) {
     int32_t *table = (int32_t *)(io + f->mtp_table);
     for (uint32_t e = 0; e < hp->n_expert; e++) table[e] = (int32_t)e;
     A->kcache.buf = A->vcache.buf = f->mtp_io;
-    A->iraw.buf = A->ipool.buf = A->iq.buf = A->iscore.buf = A->imask.buf = f->mtp_io;
+    A->iraw.buf = A->ipool.buf = A->iq.buf = A->iscore.buf = A->ilist.buf = f->mtp_io;
     const magma_layer *L = &m->mtp;
     ffn_layer *F = &f->ff[il];
     hc_layer *C = &f->hc[il];

@@ -496,14 +496,15 @@ int magma_fwd_mixer_state(magma_fwd *f, uint32_t il, magma_fwd_mixer *s, char *e
 // in row p % raw_rows of raw (so rows 0 to n_raw - 1 are filled), and the pooled keys of its whole
 // pools (f16, idx_head_dim values each), and, when the last position encoded was encoded sparse (pos),
 // that token's indexer query heads after norm and rotary (f32, idx_n_head * idx_head_dim), its
-// n_pool pool scores and its attention mask (n_kv halves, 0 visible). pos is UINT32_MAX, and the
-// last three NULL, when it was dense. il n_layer, with the MTP draft set, gives the draft's raw and
-// pooled keys below magma_fwd_position as its cells' writers left them, pos UINT32_MAX. 0, or -1
-// when il is not an attention layer of a qwen4exp forward.
+// n_pool pool scores and the n_list entries of its list of the cells it sees (in order, then -1).
+// pos is UINT32_MAX, and the last three NULL, when it was dense. il n_layer, with the MTP draft set,
+// gives the draft's raw and pooled keys below magma_fwd_position as its cells' writers left them,
+// pos UINT32_MAX. 0, or -1 when il is not an attention layer of a qwen4exp forward.
 typedef struct {
-    const _Float16 *raw, *pooled, *mask;
+    const _Float16 *raw, *pooled;
     const float *q, *score;
-    uint32_t raw_rows, n_raw, n_pool, n_kv, pos;
+    const int32_t *list;
+    uint32_t raw_rows, n_raw, n_pool, n_list, pos;
 } magma_fwd_qsa;
 int magma_fwd_qsa_state(const magma_fwd *f, uint32_t il, magma_fwd_qsa *s);
 // qwen4exp's n-gram block as the last batch left it, for checks: its convolution's history (f32,

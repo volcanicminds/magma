@@ -2008,8 +2008,13 @@ static int sparse_selection(const magma_fwd *f, const magma_model *m, uint32_t p
     for (uint32_t il = 0; il < m->hp.n_layer; il++) {
         if (m->layers[il].kind != MAGMA_LAYER_ATTENTION) continue;
         magma_fwd_qsa s;
-        if (magma_fwd_qsa_state(f, il, &s) != 0 || s.pos != pos || s.n_kv < n_pool * m->hp.idx_pool) return -1;
-        for (uint32_t p = 0; p < n_pool; p++) sel[(size_t)j * n_pool + p] = (float)s.mask[(size_t)p * m->hp.idx_pool] == 0.0f;
+        if (magma_fwd_qsa_state(f, il, &s) != 0 || s.pos != pos || s.n_pool < n_pool) return -1;
+        uint8_t *row = sel + (size_t)j * n_pool;
+        memset(row, 0, n_pool);
+        for (uint32_t i = 0; i < s.n_list && s.list[i] >= 0; i++) {
+            const uint32_t p = (uint32_t)s.list[i] / m->hp.idx_pool;
+            if (p < n_pool) row[p] = 1;  // past the whole pools, the tail
+        }
         j++;
     }
     return 0;

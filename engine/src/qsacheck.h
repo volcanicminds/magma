@@ -19,9 +19,9 @@ magma_qsa_check *magma_qsa_check_new(const magma_model *m, uint32_t n_ctx, int d
 // After the batch of the token at pos has ended, every attention layer: the pool the token
 // completed, all pools at the first sparse position, every 1024 positions after it and after a
 // gap (pos not the one after the last checked, as after a batched prompt), and at a sparse
-// position the scores and the mask. A pool whose raw keys the forward no longer holds
-// (magma_fwd_qsa) must keep the pooled key of its check; one of a gap longer than what is held has
-// had none, and the report counts it. 0, or -1 with the first failure in err.
+// position the scores and the list of the cells it sees. A pool whose raw keys the forward no longer
+// holds (magma_fwd_qsa) must keep the pooled key of its check; one of a gap longer than what is held
+// has had none, and the report counts it. 0, or -1 with the first failure in err.
 int magma_qsa_check_step(magma_qsa_check *c, const magma_fwd *f, uint32_t pos, char *err, size_t err_len);
 // The counts and worst errors so far.
 void magma_qsa_check_report(const magma_qsa_check *c, FILE *out);

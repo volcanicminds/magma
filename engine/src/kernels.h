@@ -302,14 +302,12 @@ int magma_k_mean_rows_f16(magma_batch *b, uint32_t n, uint32_t n_rows, uint32_t 
 // the last token of its tile of 8.
 int magma_k_qsa_score(magma_batch *b, uint32_t n, uint32_t n_head, uint32_t pool, uint32_t pos, uint32_t n_tok, float scale,
                     magma_arg q, magma_arg k, magma_arg score, char *err, size_t err_len);
-// Token t's attention mask (n_kv halves, rows n_kv apart, as magma_k_flash_attn's): of its n_pool(t)
-// whole pools, the cells of the n_top best scores (ties to the lower pool) and the cells after the
-// last whole pool up to pos + t get 0, every other cell -MAXHALF; with n_pool(t) <= n_top every
-// cell up to pos + t, the causal mask. idx gets the same cells as magma_k_flash_attn_sparse's index
-// lists of n_sel cells, n_sel being at least the n_top * pool + pool - 1 a row can show. A mask with
-// no buffer writes the index lists alone (qsa_list), all a prompt's sparse queries read.
-int magma_k_qsa_mask(magma_batch *b, uint32_t n_top, uint32_t pool, uint32_t pos, uint32_t n_tok, uint32_t n_kv,
-                   uint32_t n_sel, magma_arg score, magma_arg mask, magma_arg idx, char *err, size_t err_len);
+// The cells token t sees, into idx as magma_k_flash_attn_sparse's index lists of n_sel cells: of its
+// n_pool(t) whole pools, the cells of the n_top best scores (ties to the lower pool) and the cells
+// after the last whole pool up to pos + t; with n_pool(t) <= n_top every cell up to pos + t. n_sel
+// is at least the n_top * pool + pool - 1 a row can show.
+int magma_k_qsa_list(magma_batch *b, uint32_t n_top, uint32_t pool, uint32_t pos, uint32_t n_tok, uint32_t n_sel,
+                   magma_arg score, magma_arg idx, char *err, size_t err_len);
 // The causal masks of n_tok tokens at pos onward, as magma_k_flash_attn reads them: rows n_kv halves
 // apart (n_kv a multiple of 4, at least pos + n_tok), token t's cells 0 up to pos + t, -MAXHALF past it.
 int magma_k_causal_mask(magma_batch *b, uint32_t pos, uint32_t n_tok, uint32_t n_kv, magma_arg mask, char *err,
@@ -339,8 +337,8 @@ uint64_t magma_k_flash_attn_idx_bytes(uint32_t n_q, uint32_t n_sel);
 // reading only the rows of k and v that idx lists: per query, n_sel cells rounded up to blocks of
 // 32 ints, its mask's visible cells in order, then -1. With 8 query heads a KV head, fa_gqa_sparse
 // (one query, split and reduced) or fa_gqa_sparse_p (2 or more, each in one workgroup, tmp not
-// read); otherwise llama.cpp's sparse vector path. fa_gqa_sparse_p reads no mask either: every
-// listed cell is visible, as qsa_mask lists them, and mask may have no buffer. With gated
+// read), which read no mask: every listed cell is visible, as qsa_list lists them, and mask may
+// have no buffer. Otherwise llama.cpp's sparse vector path, which adds it. With gated
 // (fa_gqa_sparse_p's path only, else an error), y as magma_k_flash_attn_steps' gated gives it, the
 // gate applied in fa_gqa_sparse_p's write of y.
 int magma_k_flash_attn_sparse(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n_head_kv, uint32_t q_stride,
@@ -355,7 +353,8 @@ int magma_k_flash_attn_sparse(magma_batch *b, uint32_t head, uint32_t n_head, ui
 // go in one launch pair; on the vector kernel's, the queries whose own walk gets a different
 // simdgroup count from the first's (dense, across 2,048 or 4,096 positions) go in a second one.
 // With n_sel, the first n_dense queries (fewer than n_q; 0 without n_sel) are magma_k_flash_attn's
-// alone instead: a step across qwen4exp's first sparse position, whose earlier tokens attend densely.
+// alone instead: a step across qwen4exp's first sparse position, whose earlier tokens attend densely;
+// with 8 query heads a KV head theirs are then the only mask rows read.
 // With gated, y = the attention times sigmoid of the gate, the head values after each query head's
 // in q (q_stride at least 2 head), as magma_k_sigmoid_mul gives it.
 #define MAGMA_FA_MAX_STEP 8

@@ -1329,7 +1329,7 @@ kernel void mean_rows_f16(
 // its own query, not on the other tokens of its tile nor on its column: a batch scores each token as
 // a launch of that token alone does, either T (selftest holds it). Per pool and token the heads'
 // max(., 0) * scale add in head order. A token's row gets the pools of the tile's last token, past
-// its own n_pool(t) too; qsa_mask reads only its own.
+// its own n_pool(t) too; qsa_list reads only its own.
 template <short T>
 kernel void qsa_score_t(
         constant magma_kargs_qsa_score & args,
@@ -1442,24 +1442,20 @@ kernel void causal_mask(
     mask[(uint64_t) i.y*n4 + i.x] = v;
 }
 
-// qsa_mask: the attention mask of the token at pos, n_kv halves. With n_pool = (pos + 1) / pool whole
-// pools scored, the cells of the n_top best get 0, equal scores taken lowest pool first (as
-// llama.cpp's kernel_top_k_f32_i32, which ranks ties in column order), and so do the cells after
-// the last whole pool up to pos; every other cell -MAXHALF. With n_pool <= n_top every cell up to
-// pos is visible. One threadgroup: a radix select of the n_top-th largest key on the scores' bits,
+// qsa_list: the cells the token at pos sees, in order, into its index row (n_idx ints, -1 after the
+// last). With n_pool = (pos + 1) / pool whole pools scored, the cells of the n_top best, equal
+// scores taken lowest pool first (as llama.cpp's kernel_top_k_f32_i32, which ranks ties in column
+// order), and the cells after the last whole pool up to pos; with n_pool <= n_top every cell up to
+// pos. One threadgroup: a radix select of the n_top-th largest key on the scores' bits,
 // four 8-bit passes (a simdgroup's count of a bucket stays under 2^16 while n_pool <= 2047 * the
-// threads, which the host checks), then each thread marks a contiguous run of pools, its ties
-// ranked after those of the runs before it. The visible cells also go, in order, to the token's
-// index row (n_idx ints, -1 after the last), each run at the count of pools kept before it; the
+// threads, which the host checks), then each thread lists a contiguous run of pools, its ties
+// ranked after those of the runs before it, from the count of pools kept before it; the
 // host sizes n_idx for the most cells a row can show. Threadgroups are a multiple of 32 threads, at
-// most 1024. One threadgroup per token t of a batch, at pos + t: its score row args.n_pool floats
-// apart, its mask row n_kv halves apart. Without MASK (qsa_list) only the index
-// rows are written: the mask argument is bound but never touched.
-template <bool MASK>
-kernel void qsa_mask_t(
-        constant magma_kargs_qsa_mask & args,
+// most 1024. One threadgroup per token t of a batch, at pos + t, its score row args.n_pool floats
+// apart.
+kernel void qsa_list(
+        constant magma_kargs_qsa_list & args,
         device const float * score,
-        device       half  * mask,
         device       int   * idx,
         uint   t    [[threadgroup_position_in_grid]],
         ushort tid  [[thread_position_in_threadgroup]],
@@ -1474,10 +1470,8 @@ kernel void qsa_mask_t(
     threadgroup uint found[2];
     threadgroup uint part_above[32], part_ties[32], part_kept[32];
     score += (uint64_t) t*args.n_pool;
-    mask  += (uint64_t) t*args.n_kv;
     idx   += (uint64_t) t*args.n_idx;
     const int pos = args.pos + (int) t;
-    for (int c = tid; MASK && c < args.n_kv; c += ntg) mask[c] = (half) -65504.0f;
     const int n_pool = (pos + 1)/args.pool;
     const bool all = n_pool <= args.n_top;
     uint prefix = 0, desired = (uint) args.n_top;
@@ -1537,8 +1531,7 @@ kernel void qsa_mask_t(
         part_above[sg] = sg_above;
         part_ties[sg] = sg_ties;
     }
-    // Also orders the fill above before the marks below, which other threads may write.
-    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     uint above_all = 0, rank = ties_before_lane;
     for (int g = 0; g < (int) nsg; ++g) {
         above_all += part_above[g];
@@ -1563,23 +1556,14 @@ kernel void qsa_mask_t(
             ++rank;
         }
         if (keep) {
-            for (int k = 0; k < args.pool; ++k) {
-                if (MASK) mask[(uint64_t) i*args.pool + k] = 0.0h;
-                idx[at*(uint) args.pool + (uint) k] = i*args.pool + k;
-            }
+            for (int k = 0; k < args.pool; ++k) idx[at*(uint) args.pool + (uint) k] = i*args.pool + k;
             ++at;
         }
     }
     const int tail = n_pool*args.pool, listed = (int) kept_all*args.pool;
-    for (int c = tail + tid; c <= pos; c += ntg) {
-        if (MASK) mask[c] = 0.0h;
-        idx[listed + c - tail] = c;
-    }
+    for (int c = tail + tid; c <= pos; c += ntg) idx[listed + c - tail] = c;
     for (int j = listed + pos + 1 - tail + tid; j < args.n_idx; j += ntg) idx[j] = -1;
 }
-typedef decltype(qsa_mask_t<true>) qsa_mask_k;
-template [[host_name("qsa_mask")]] kernel qsa_mask_k qsa_mask_t<true>;
-template [[host_name("qsa_list")]] kernel qsa_mask_k qsa_mask_t<false>;
 
 // Across a simdgroup: the largest key, and the lowest id among the lanes holding it.
 static inline void argmax_merge(thread int32_t & key, thread int32_t & id) {

@@ -2131,7 +2131,7 @@ static void check_flash_attn(kc *c, uint32_t n_q, uint32_t pos, int control, int
         for (uint32_t t = 0; t < n_kv; t++)
             mask[(size_t)r * n_kv + t] = t < n_r && (!sparse || vr[t]) ? (_Float16)0.0f : (_Float16)-65504.0f;
     }
-    for (uint32_t r = 0; sparse && r < n_q; r++) {  // the index lists qsa_mask writes: the visible cells in order, then -1
+    for (uint32_t r = 0; sparse && r < n_q; r++) {  // the index lists qsa_list writes: the visible cells in order, then -1
         int32_t *idx = (int32_t *)(base + idx_off + r * idx_q);
         const uint8_t *vr = vis + (size_t)r * n_vis;
         const uint32_t n_idx = (uint32_t)(idx_q / sizeof(int32_t));
@@ -2143,11 +2143,11 @@ static void check_flash_attn(kc *c, uint32_t n_q, uint32_t pos, int control, int
     float *q = (float *)(base + q_off), *y = magma_buf_ptr(c->out);
     fill(q, q_len, 6.0f);  // scores with a standard deviation near 2: a peaked softmax
     const float scale = 1.0f / sqrtf((float)hd);
-    // A prompt's sparse queries get no mask, as the forward gives them: their
+    // Sparse queries in groups of MAGMA_FA_GQA_G heads get no mask, as the forward gives them: their
     // index lists alone say what each sees.
-    const magma_arg smask = n_q > 1 ? (magma_arg){NULL, 0} : at(kv, mask_off);
-    // Those queries take the gate in the attention's write as the forward gives it;
-    // the others the gate's own launch.
+    const magma_arg smask = nh == nkv * MAGMA_FA_GQA_G ? (magma_arg){NULL, 0} : at(kv, mask_off);
+    // A prompt's take the gate in the attention's write as the forward gives it; the others the
+    // gate's own launch.
     const int gated = sparse && n_q > 1 && nh == nkv * MAGMA_FA_GQA_G;
     double ms[2];
     for (int run = 0; run < 2; run++) {  // the first run builds the pipelines
@@ -2288,7 +2288,7 @@ static int fa_steps_add(magma_batch *b, kc *c, int mode, int reps, uint32_t n_q,
 // pos + n_q - 1 over synthetic f16 caches through magma_k_flash_attn_steps, against each query alone
 // through magma_k_flash_attn (or _sparse) over its own blocks and its own mask row, bit for bit. The
 // hidden cells hold random values too. Sparse: each query sees FA_SPARSE_TOP pools picked at random
-// among its whole ones and its unfinished pool's tail, listed as qsa_mask lists them. With control,
+// among its whole ones and its unfinished pool's tail, listed as qsa_list lists them. With control,
 // the same queries in one plain launch (one workgroup each, no reduction) must differ from the
 // lone ones. With timing, the median batch of STEPS_REPS launches of each, per launch. With n_dense,
 // a sparse step's first n_dense queries see every cell up to their own, as before qwen4exp's first

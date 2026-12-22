@@ -7,8 +7,7 @@
 #include "gguf.h"
 #include "ref.h"
 
-#define MASK_HIDDEN (-65504.0f)  // fwd.c's and qsa_mask's hidden cell
-#define FULL_EVERY 1024          // positions between sweeps of every pool
+#define FULL_EVERY 1024  // positions between sweeps of every pool
 // A pooled key is rounded to f16 on both sides from values that differ by float rounding, so an
 // element on a rounding boundary may land one f16 step apart: at most 2^-10 of the largest value.
 #define POOL_TOL 2e-3
@@ -150,7 +149,7 @@ static int check_pools(magma_qsa_check *c, uint32_t il, const magma_fwd_qsa *s, 
     return 0;
 }
 
-// The sparse token's scores from the GPU's query and pooled keys, and its mask from the GPU's scores.
+// The sparse token's scores from the GPU's query and pooled keys, and its list from the GPU's scores.
 static int check_sparse(magma_qsa_check *c, uint32_t il, const magma_fwd_qsa *s, uint32_t pos, char *err,
                         size_t err_len) {
     const uint32_t n = c->n, nh = c->nh, n_pool = (pos + 1) / c->pool;
@@ -176,17 +175,24 @@ static int check_sparse(magma_qsa_check *c, uint32_t il, const magma_fwd_qsa *s,
             return -1;
         }
     }
-    // The selection from the GPU's own scores must be the GPU's mask, cell for cell.
+    // The selection from the GPU's own scores must be the GPU's list: its cells in order, then -1.
     magma_ref_qsa_select(s->score, c->n_top, c->pool, pos, c->sorted, c->vis_gpu);
     if (c->sorted[c->n_top - 1] == c->sorted[c->n_top]) c->boundary_ties++;
-    for (uint32_t i = 0; i < s->n_kv; i++) {
-        const float v = (float)s->mask[i];
-        const int want = i <= pos && c->vis_gpu[i];
-        if (want ? v != 0.0f : v != MASK_HIDDEN) {
-            magma_errf(err, err_len, "layer %u, position %u: cell %u is %g in the GPU's mask, the selection %s it", il,
-                     pos, i, (double)v, want ? "keeps" : "drops");
+    uint32_t cell = 0;
+    for (uint32_t j = 0; j < s->n_list; j++) {
+        while (cell <= pos && !c->vis_gpu[cell]) cell++;
+        const int32_t want = cell <= pos ? (int32_t)cell++ : -1;
+        if (s->list[j] != want) {
+            magma_errf(err, err_len, "layer %u, position %u: entry %u of the GPU's list is %d, the selection's %d", il,
+                     pos, j, s->list[j], want);
             return -1;
         }
+    }
+    while (cell <= pos && !c->vis_gpu[cell]) cell++;
+    if (cell <= pos) {
+        magma_errf(err, err_len, "layer %u, position %u: the GPU's list of %u cells ends before cell %u, which the "
+                 "selection keeps", il, pos, s->n_list, cell);
+        return -1;
     }
     // The selection from this side's scores may differ only at pools as close to the threshold as
     // the scores' tolerance.

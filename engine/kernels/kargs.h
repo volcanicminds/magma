@@ -572,11 +572,10 @@ typedef struct {
 // qwen4exp's sparse attention. mean_rows_f16: n_out means, each of n_rows
 // consecutive f16 rows of n values. qsa_score: for token t of a batch at pos + t, its
 // (pos + t + 1) / pool whole pools of n values against its n_head query heads, scale over the
-// rectified head scores, into a score row n_pool apart (the last token's pools). qsa_mask: for
-// token t at pos + t, of its whole pools of `pool` cells, the n_top best plus the cells after the
-// last whole pool up to pos + t visible in a mask row of n_kv cells; score rows n_pool apart. Its
-// index row, n_idx ints, lists the visible cells in order for the flash attention's sparse path,
-// -1 after them.
+// rectified head scores, into a score row n_pool apart (the last token's pools). qsa_list: for
+// token t at pos + t, of its whole pools of `pool` cells, the n_top best and the cells after the
+// last whole pool up to pos + t, in order in its index row of n_idx ints for the flash attention's
+// sparse path, -1 after them; score rows n_pool apart.
 typedef struct {
     int32_t n;
     int32_t n_rows;
@@ -598,9 +597,8 @@ typedef struct {
     int32_t n_top;
     int32_t pool;
     int32_t pos;
-    int32_t n_kv;
     int32_t n_idx;
-} magma_kargs_qsa_mask;
+} magma_kargs_qsa_list;
 
 typedef struct {
     int32_t pos;

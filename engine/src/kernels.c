@@ -2065,40 +2065,38 @@ int magma_k_causal_mask(magma_batch *b, uint32_t pos, uint32_t n_tok, uint32_t n
     return magma_batch_add(b, &d, err, err_len);
 }
 
-// qsa_mask's threads per token; its 16-bit bucket counts hold up to 2047 pools per thread.
-#define QSA_MASK_THREADS 1024
-#define QSA_MASK_MAX_POOLS (2047u * QSA_MASK_THREADS)
+// qsa_list's threads per token; its 16-bit bucket counts hold up to 2047 pools per thread.
+#define QSA_LIST_THREADS 1024
+#define QSA_LIST_MAX_POOLS (2047u * QSA_LIST_THREADS)
 
-int magma_k_qsa_mask(magma_batch *b, uint32_t n_top, uint32_t pool, uint32_t pos, uint32_t n_tok, uint32_t n_kv,
-                   uint32_t n_sel, magma_arg score, magma_arg mask, magma_arg idx, char *err, size_t err_len) {
+int magma_k_qsa_list(magma_batch *b, uint32_t n_top, uint32_t pool, uint32_t pos, uint32_t n_tok, uint32_t n_sel,
+                   magma_arg score, magma_arg idx, char *err, size_t err_len) {
     // The kernel writes every cell a row shows into its index list: n_sel must hold n_top pools and
     // an unfinished pool's tail.
-    if (n_top == 0 || pool == 0 || n_tok == 0 || n_kv > INT32_MAX || pos >= n_kv || n_tok > n_kv - pos ||
-        n_kv / pool > QSA_MASK_MAX_POOLS || pool > FA_SEL_MAX || n_top > FA_SEL_MAX / pool ||
+    if (n_top == 0 || pool == 0 || n_tok == 0 || pos >= INT32_MAX || n_tok > INT32_MAX - pos ||
+        (pos + n_tok) / pool > QSA_LIST_MAX_POOLS || pool > FA_SEL_MAX || n_top > FA_SEL_MAX / pool ||
         n_sel < n_top * pool + pool - 1 || n_sel > FA_SEL_MAX) {
         snprintf(err, err_len,
-                 "qsa_mask: the top %u pools of %u (at most %u pools) for %u tokens from position %u of %u, index "
+                 "qsa_list: the top %u pools of %u (at most %u pools) for %u tokens from position %u, index "
                  "lists of %u cells (the pools and a tail, at most %d)",
-                 n_top, pool, QSA_MASK_MAX_POOLS, n_tok, pos, n_kv, n_sel, FA_SEL_MAX);
+                 n_top, pool, QSA_LIST_MAX_POOLS, n_tok, pos, n_sel, FA_SEL_MAX);
         return -1;
     }
     const uint32_t n_pool = (pos + n_tok) / pool;  // the score rows' stride
-    const int masked = mask.buf != NULL;
-    if (!fits(score, (uint64_t)(n_pool ? n_pool : 1) * n_tok * sizeof(float), "qsa_mask scores", err, err_len) ||
-        (masked && !fits(mask, (uint64_t)n_kv * n_tok * sizeof(uint16_t), "qsa_mask output", err, err_len)) ||
-        !fits(idx, magma_k_flash_attn_idx_bytes(n_tok, n_sel), "qsa_mask index lists", err, err_len))
+    if (!fits(score, (uint64_t)(n_pool ? n_pool : 1) * n_tok * sizeof(float), "qsa_list scores", err, err_len) ||
+        !fits(idx, magma_k_flash_attn_idx_bytes(n_tok, n_sel), "qsa_list index lists", err, err_len))
         return -1;
-    const magma_kargs_qsa_mask args = {.n_pool = (int32_t)n_pool, .n_top = (int32_t)n_top, .pool = (int32_t)pool,
-                                     .pos = (int32_t)pos, .n_kv = (int32_t)n_kv, .n_idx = (int32_t)sel_padded(n_sel)};
-    const magma_arg bufs[] = {score, masked ? mask : idx, idx};  // qsa_list never touches its mask argument
+    const magma_kargs_qsa_list args = {.n_pool = (int32_t)n_pool, .n_top = (int32_t)n_top, .pool = (int32_t)pool,
+                                     .pos = (int32_t)pos, .n_idx = (int32_t)sel_padded(n_sel)};
+    const magma_arg bufs[] = {score, idx};
     const magma_dispatch d = {
-        .kernel = masked ? "qsa_mask" : "qsa_list",
+        .kernel = "qsa_list",
         .consts = &args,
         .consts_len = sizeof args,
         .args = bufs,
-        .n_args = 3,
+        .n_args = 2,
         .grid = {n_tok, 1, 1},
-        .group = {QSA_MASK_THREADS, 1, 1},
+        .group = {QSA_LIST_THREADS, 1, 1},
     };
     return magma_batch_add(b, &d, err, err_len);
 }
@@ -2317,16 +2315,17 @@ static int fa_vec(magma_batch *b, uint32_t n_head, uint32_t n_head_kv, uint32_t 
 }
 
 // fa_gqa over n_q queries (1, or a draft's verification) walking walk positions of a dense cache,
-// each query's mask row hiding what it must not see, then the reduction. With idx_row (fa_gqa_sparse)
-// each query walks its own index list instead, idx_row entries after the previous query's, walk
-// entries long, and with q8 (fa_gqa_sparse_q8) k and v hold q8_0 blocks. With whole (sparse only,
+// each query's mask row in see hiding what it must not see, then the reduction. With idx_row
+// (fa_gqa_sparse) see holds index lists instead and each query walks its own, idx_row entries after
+// the previous query's, walk entries long, every listed cell visible; with q8 (fa_gqa_sparse_q8) k
+// and v hold q8_0 blocks. With whole (sparse only,
 // fa_gqa_sparse_p and _p_q8) one workgroup a query and cache head walks the whole list and writes
 // y, no split and no reduction: a prompt's queries fill the GPU, and tmp is not read. gated as
 // fa_reduce's, applied there or, with whole, in the write of y.
 static int fa_gqa(magma_batch *b, uint32_t n_head, uint32_t n_head_kv, uint32_t q_stride, uint32_t n_q,
                   uint64_t mask_row, int32_t walk, int32_t idx_row, int q8, int whole, float scale, magma_arg q,
-                  magma_arg k, magma_arg v, magma_arg mask, magma_arg idx, magma_arg tmp, magma_arg y, int gated,
-                  char *err, size_t err_len) {
+                  magma_arg k, magma_arg v, magma_arg see, magma_arg tmp, magma_arg y, int gated, char *err,
+                  size_t err_len) {
     const int sparse = idx_row > 0;
     if (gated && whole && fa_gate_fits(n_head, n_q, q, q_stride, err, err_len)) return -1;
     if ((q8 || whole) && !sparse) {  // fa_gqa loads halves straight from the cache, split along it
@@ -2344,7 +2343,7 @@ static int fa_gqa(magma_batch *b, uint32_t n_head, uint32_t n_head_kv, uint32_t 
         .scale = scale,
         .gated = whole && gated,
     };
-    const magma_arg bufs[] = {q, k, v, mask, sparse ? idx : tmp, whole ? y : tmp};  // fa_gqa's 5, the sparse 6
+    const magma_arg bufs[] = {q, k, v, see, whole ? y : tmp};
     static const char *const sparse_name[2][2] = {{"fa_gqa_sparse", "fa_gqa_sparse_q8"},
                                                   {"fa_gqa_sparse_p", "fa_gqa_sparse_p_q8"}};
     const magma_dispatch d = {
@@ -2352,7 +2351,7 @@ static int fa_gqa(magma_batch *b, uint32_t n_head, uint32_t n_head_kv, uint32_t 
         .consts = &args,
         .consts_len = sizeof args,
         .args = bufs,
-        .n_args = sparse ? 6 : 5,
+        .n_args = 5,
         .grid = {whole ? 1 : MAGMA_FA_GQA_NWG, n_head_kv, n_q},
         .group = {32, MAGMA_FA_GQA_NSG, 1},
         .shmem = sparse ? MAGMA_FA_GQA_SPARSE_SHMEM : MAGMA_FA_GQA_SHMEM,
@@ -2437,9 +2436,10 @@ static int flash_attn(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n
     // fa_gqa_sparse does the same over the index lists of a sparse read (fa_gqa_sparse_q8 from the
     // 8-bit cache's blocks): a query's sums follow from its own list alone, so a step's sparse
     // queries go in one launch too. A prompt's sparse queries (two or more, not a step's) take
-    // fa_gqa_sparse_p, each walking its whole list in one workgroup and reading no mask.
+    // fa_gqa_sparse_p, each walking its whole list in one workgroup. The sparse kernels read no mask.
     const int gqa_heads = n_head == n_head_kv * MAGMA_FA_GQA_G;
     const int gqa = nwg > 1 && gqa_heads, gqa_sparse = gqa && sparse;
+    const uint32_t mask_rows = gqa_sparse || gqa_whole ? n_dense : n_q;
     // The halves the dense queries read: the whole cache, or with q8 the first n_dense queries' blocks.
     const uint64_t f16_rows = !q8 ? n_kv : n_dense ? (pos + n_dense - 1) / ncpsg * ncpsg + ncpsg : 0;
     const uint64_t q8_row = (uint64_t)n_head_kv * magma_k_q8_bytes(head);
@@ -2448,7 +2448,7 @@ static int flash_attn(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n
                       !fits(v, f16_rows * kv_row, "flash_attn v", err, err_len))) ||
         (q8 && (!fits(kq, n_kv * q8_row, "flash_attn q8_0 k", err, err_len) ||
                 !fits(vq, n_kv * q8_row, "flash_attn q8_0 v", err, err_len))) ||
-        (!gqa_whole && !fits(mask, n_q * mask_row, "flash_attn mask", err, err_len)) ||
+        (mask_rows && !fits(mask, mask_rows * mask_row, "flash_attn mask", err, err_len)) ||
         (sparse && !fits(idx, magma_k_flash_attn_idx_bytes(n_q, n_sel), "flash_attn index lists", err, err_len)) ||
         (nwg > 1 && !fits(tmp, magma_k_flash_attn_tmp_bytes(n_q, n_head), "flash_attn tmp", err, err_len)) ||
         !fits(y, (uint64_t)n_q * n_head * head * f, "flash_attn output", err, err_len))
@@ -2461,14 +2461,11 @@ static int flash_attn(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n
         return -1;
     }
     if (!sparse && gqa)
-        return fa_gqa(b, n_head, n_head_kv, q_stride, n_q, mask_row, (int32_t)n_kv, 0, 0, 0, scale, q, k, v, mask, q,
-                      tmp, y, gated, err, err_len);
-    if (gqa_whole)  // idx in the mask's slot too: fa_gqa_sparse_p reads no mask, which may have no buffer
-        return fa_gqa(b, n_head, n_head_kv, q_stride, n_q, mask_row, padded, padded, q8, 1, scale, q, ks, vs, idx, idx,
-                      tmp, y, gated, err, err_len);
-    if (!steps && gqa_sparse)
-        return fa_gqa(b, n_head, n_head_kv, q_stride, n_q, mask_row, padded, padded, q8, 0, scale, q, ks, vs, mask, idx,
-                      tmp, y, gated, err, err_len);
+        return fa_gqa(b, n_head, n_head_kv, q_stride, n_q, mask_row, (int32_t)n_kv, 0, 0, 0, scale, q, k, v, mask, tmp,
+                      y, gated, err, err_len);
+    if (gqa_whole || (!steps && gqa_sparse))
+        return fa_gqa(b, n_head, n_head_kv, q_stride, n_q, 0, padded, padded, q8, gqa_whole, scale, q, ks, vs, idx, tmp,
+                      y, gated, err, err_len);
     if (!steps) {
         const int32_t walk = sparse ? padded : (int32_t)n_kv;
         return fa_vec(b, n_head, n_head_kv, q_stride, n_q, mask_row, walk, sparse, q8, nwg, fa_vec_nsg(nwg, walk), scale,
@@ -2484,16 +2481,15 @@ static int flash_attn(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n
     uint32_t r0 = 0;
     if (n_dense && gqa) {
         const int32_t walk = (int32_t)((pos + n_dense - 1) / ncpsg * ncpsg + ncpsg);
-        if (fa_gqa(b, n_head, n_head_kv, q_stride, n_dense, mask_row, walk, 0, 0, 0, scale, q, k, v, mask, q, tmp, y, gated,
+        if (fa_gqa(b, n_head, n_head_kv, q_stride, n_dense, mask_row, walk, 0, 0, 0, scale, q, k, v, mask, tmp, y, gated,
                    err, err_len))
             return -1;
         r0 = n_dense;
     }
     if (gqa_sparse)
-        return fa_gqa(b, n_head, n_head_kv, q_stride, n_q - r0, mask_row, padded, padded, q8, 0, scale,
-                      fa_at(q, r0 * q_row), ks, vs, fa_at(mask, r0 * mask_row),
-                      fa_at(idx, r0 * (uint64_t)padded * sizeof(int32_t)), fa_at(tmp, r0 * tmp_q), fa_at(y, r0 * y_q),
-                      gated, err, err_len);
+        return fa_gqa(b, n_head, n_head_kv, q_stride, n_q - r0, 0, padded, padded, q8, 0, scale, fa_at(q, r0 * q_row), ks,
+                      vs, fa_at(idx, r0 * (uint64_t)padded * sizeof(int32_t)), fa_at(tmp, r0 * tmp_q),
+                      fa_at(y, r0 * y_q), gated, err, err_len);
     for (uint32_t r1; r0 < n_q; r0 = r1) {
         const int sp = sparse && r0 >= n_dense;
         const int32_t own0 = sp ? padded : (int32_t)((pos + r0) / ncpsg * ncpsg + ncpsg);

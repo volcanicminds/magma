@@ -2781,13 +2781,12 @@ static int test_mm_id_h(void) {
     return failed;
 }
 
-// qwen4exp's sparse kernels over a batch: qsa_score and qsa_mask for n_tok tokens
-// at once give each token the scores, mask row and index list of its own one-token dispatch, bit for
-// bit, the reference's scores within their tolerance and the reference's selection from the GPU's
-// scores, the index list its visible cells in order then -1, also when the batch
-// writes no mask (qsa_list). The batches start below
-// the first sparse position, and copied pools make ties across the threshold. The one-token
-// dispatches and the small batch run qsa_score_1, Qwen4's batch of 250 qsa_score.
+// qwen4exp's sparse kernels over a batch: qsa_score and qsa_list for n_tok tokens at once give each
+// token the scores and index list of its own one-token dispatch, bit for bit, the reference's scores
+// within their tolerance and the reference's selection from the GPU's scores, its visible cells in
+// order then -1. The batches start below the first sparse position, and copied pools make ties
+// across the threshold. The one-token dispatches and the small batch run qsa_score_1, Qwen4's batch
+// of 250 qsa_score.
 static int test_qsa_batch(void) {
     char err[512];
     magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
@@ -2797,15 +2796,15 @@ static int test_qsa_batch(void) {
     }
     const struct {
         const char *name;
-        uint32_t n, n_head, pool, n_top, pos, n_tok, n_kv;
+        uint32_t n, n_head, pool, n_top, pos, n_tok;
     } cases[] = {
-        {"small", 32, 2, 4, 8, 30, 40, 96},
-        {"Qwen4's shape across its first sparse position", 128, 4, 4, 512, 2050, 250, 2304},
+        {"small", 32, 2, 4, 8, 30, 40},
+        {"Qwen4's shape across its first sparse position", 128, 4, 4, 512, 2050, 250},
     };
     int failed = 0;
     for (size_t c = 0; !failed && c < sizeof cases / sizeof cases[0]; c++) {
         const uint32_t n = cases[c].n, nh = cases[c].n_head, pool = cases[c].pool, n_top = cases[c].n_top,
-                       pos = cases[c].pos, n_tok = cases[c].n_tok, n_kv = cases[c].n_kv;
+                       pos = cases[c].pos, n_tok = cases[c].n_tok;
         // The one-token rows start 16-byte aligned, as the launchers require of an offset.
         const uint32_t n_pool = (pos + n_tok) / pool, nq = n * nh, s1_row = (n_pool + 3) / 4 * 4;
         const uint32_t n_sel = n_top * pool + pool - 1, i_row = (uint32_t)(magma_k_flash_attn_idx_bytes(1, n_sel) / 4);
@@ -2814,17 +2813,13 @@ static int test_qsa_batch(void) {
                 *kb = magma_buf_new(gpu, (uint64_t)n_pool * n * sizeof(_Float16)),
                 *sb = magma_buf_new(gpu, (uint64_t)n_tok * n_pool * sizeof(float)),
                 *s1 = magma_buf_new(gpu, (uint64_t)n_tok * s1_row * sizeof(float)),
-                *mb = magma_buf_new(gpu, (uint64_t)n_tok * n_kv * sizeof(_Float16)),
-                *m1 = magma_buf_new(gpu, (uint64_t)n_tok * n_kv * sizeof(_Float16)),
                 *ib = magma_buf_new(gpu, magma_k_flash_attn_idx_bytes(n_tok, n_sel)),
-                *i1 = magma_buf_new(gpu, magma_k_flash_attn_idx_bytes(n_tok, n_sel)),
-                *i2 = magma_buf_new(gpu, magma_k_flash_attn_idx_bytes(n_tok, n_sel));
+                *i1 = magma_buf_new(gpu, magma_k_flash_attn_idx_bytes(n_tok, n_sel));
         float *qf = malloc((size_t)nq * sizeof(float)), *kf = malloc((size_t)n_pool * n * sizeof(float)),
               *ref = malloc(n_pool * sizeof(float)), *sorted = malloc(n_pool * sizeof(float));
-        uint8_t *vis = malloc(n_kv);
+        uint8_t *vis = malloc(pos + n_tok);
         int32_t *want = malloc((size_t)i_row * sizeof(int32_t));
-        if (!qb || !kb || !sb || !s1 || !mb || !m1 || !ib || !i1 || !i2 || !qf || !kf || !ref || !sorted || !vis ||
-            !want) {
+        if (!qb || !kb || !sb || !s1 || !ib || !i1 || !qf || !kf || !ref || !sorted || !vis || !want) {
             printf("FAIL qsa batch %s: out of memory\n", cases[c].name);
             failed = 1;
         }
@@ -2843,16 +2838,13 @@ static int test_qsa_batch(void) {
         if (b && !rc)
             rc = magma_k_qsa_score(b, n, nh, pool, pos, n_tok, scale, (magma_arg){qb, 0}, (magma_arg){kb, 0},
                                  (magma_arg){sb, 0}, err, sizeof err) ||
-                 magma_k_qsa_mask(b, n_top, pool, pos, n_tok, n_kv, n_sel, (magma_arg){sb, 0}, (magma_arg){mb, 0},
-                                (magma_arg){ib, 0}, err, sizeof err) ||
-                 magma_k_qsa_mask(b, n_top, pool, pos, n_tok, n_kv, n_sel, (magma_arg){sb, 0}, (magma_arg){NULL, 0},
-                                (magma_arg){i2, 0}, err, sizeof err);
+                 magma_k_qsa_list(b, n_top, pool, pos, n_tok, n_sel, (magma_arg){sb, 0}, (magma_arg){ib, 0}, err,
+                                sizeof err);
         for (uint32_t t = 0; b && !rc && t < n_tok; t++) {
             const magma_arg qt = {qb, (uint64_t)t * nq * sizeof(float)}, st = {s1, (uint64_t)t * s1_row * sizeof(float)},
-                          mt = {m1, (uint64_t)t * n_kv * sizeof(_Float16)},
                           it = {i1, (uint64_t)t * i_row * sizeof(int32_t)};
             rc = magma_k_qsa_score(b, n, nh, pool, pos + t, 1, scale, qt, (magma_arg){kb, 0}, st, err, sizeof err) ||
-                 magma_k_qsa_mask(b, n_top, pool, pos + t, 1, n_kv, n_sel, st, mt, it, err, sizeof err);
+                 magma_k_qsa_list(b, n_top, pool, pos + t, 1, n_sel, st, it, err, sizeof err);
         }
         if (b && magma_batch_end(b, err, sizeof err) != 0) rc = 1;
         if (!failed && rc) {
@@ -2865,8 +2857,6 @@ static int test_qsa_batch(void) {
             const uint32_t at = pos + t, np = (at + 1) / pool;
             const float *srow = (const float *)magma_buf_ptr(sb) + (uint64_t)t * n_pool,
                         *s1row = (const float *)magma_buf_ptr(s1) + (uint64_t)t * s1_row;
-            const _Float16 *mrow = (const _Float16 *)magma_buf_ptr(mb) + (uint64_t)t * n_kv,
-                           *m1row = (const _Float16 *)magma_buf_ptr(m1) + (uint64_t)t * n_kv;
             for (uint32_t i = 0; i < nq; i++) qf[i] = (float)(_Float16)q[(uint64_t)t * nq + i];
             magma_ref_qsa_scores(qf, nh, n, kf, np, ref);
             for (uint32_t p = 0; !failed && p < np; p++) {
@@ -2886,34 +2876,24 @@ static int test_qsa_batch(void) {
                 sparse++;
                 ties += sorted[n_top - 1] == sorted[n_top];
             }
-            for (uint32_t i = 0; !failed && i < n_kv; i++) {
-                const float want = i <= at && vis[i] ? 0.0f : -65504.0f;
-                if (memcmp(&mrow[i], &m1row[i], sizeof(_Float16)) != 0 || (float)mrow[i] != want) {
-                    printf("FAIL qsa batch %s: token %u, cell %u is %g batched, %g alone, %g by the selection\n",
-                           cases[c].name, t, i, (double)mrow[i], (double)m1row[i], (double)want);
-                    failed = 1;
-                }
-            }
             const int32_t *irow = (const int32_t *)magma_buf_ptr(ib) + (uint64_t)t * i_row,
-                          *i1row = (const int32_t *)magma_buf_ptr(i1) + (uint64_t)t * i_row,
-                          *i2row = (const int32_t *)magma_buf_ptr(i2) + (uint64_t)t * i_row;
+                          *i1row = (const int32_t *)magma_buf_ptr(i1) + (uint64_t)t * i_row;
             // The visible cells in order, then -1 to the row's end; the selection shows at most n_sel.
             uint32_t n_want = 0;
             for (uint32_t i = 0; i <= at; i++)
                 if (vis[i] && n_want < i_row) want[n_want++] = (int32_t)i;
             for (uint32_t j = n_want; j < i_row; j++) want[j] = -1;
             for (uint32_t j = 0; !failed && j < i_row; j++)
-                if (irow[j] != want[j] || i1row[j] != want[j] || i2row[j] != want[j]) {
-                    printf("FAIL qsa batch %s: token %u, index entry %u is %d batched, %d alone, %d without the "
-                           "mask, %d by the selection\n",
-                           cases[c].name, t, j, irow[j], i1row[j], i2row[j], want[j]);
+                if (irow[j] != want[j] || i1row[j] != want[j]) {
+                    printf("FAIL qsa batch %s: token %u, index entry %u is %d batched, %d alone, %d by the selection\n",
+                           cases[c].name, t, j, irow[j], i1row[j], want[j]);
                     failed = 1;
                 }
         }
         if (!failed)
             printf("ok qsa batch %s: %u tokens from position %u, %u sparse (%u with a tie across the threshold), "
-                   "scores, masks and index lists equal to one-token dispatches bit for bit, the lists without "
-                   "the mask too, scores within %.2g of the reference's, masks and lists its selection\n",
+                   "scores and index lists equal to one-token dispatches bit for bit, scores within %.2g of the "
+                   "reference's, lists its selection\n",
                    cases[c].name, n_tok, pos, sparse, ties, worst);
         free(qf);
         free(kf);
@@ -2925,11 +2905,8 @@ static int test_qsa_batch(void) {
         magma_buf_free(kb);
         magma_buf_free(sb);
         magma_buf_free(s1);
-        magma_buf_free(mb);
-        magma_buf_free(m1);
         magma_buf_free(ib);
         magma_buf_free(i1);
-        magma_buf_free(i2);
     }
     magma_gpu_close(gpu);
     return failed;

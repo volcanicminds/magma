@@ -173,7 +173,7 @@ kernel void fa_gqa(
 }
 
 // fa_gqa over a sparse read: query r walks its own index list of n_kv entries
-// (qsa_mask's: the visible cells, then -1), idx_row entries after query r - 1's, and its chunk c
+// (qsa_list's: the visible cells, then -1), idx_row entries after query r - 1's, and its chunk c
 // holds the cells of entries 32 c to 32 c + 31, one a lane. Those cells are not contiguous, so no
 // operand comes from a strided load: each lane loads its own cell's halves straight into the 8x8
 // operands' registers (rtile.metal's lane map: a lane holds elements (fm, fn) and (fm, fn + 1) of
@@ -181,12 +181,13 @@ kernel void fa_gqa(
 // the cells. A tile's 8 dims are taken in the order that lets a lane read 8 contiguous halves, 16
 // bytes, for 4 tiles: column c of tile 4 b + j is dim 32 b + 8 (c / 2) + 2 j + c % 2, for Q^T's rows
 // and V's columns alike, the output mapped back on its way out. A -1 entry reads cell 0, which
-// every cache holds, and is masked to -MAXHALF. The rest as fa_gqa: the query rounded to f16, the
-// scores fma(q.k, scale, mask) in f32, the softmax and the output in f32, a chunk the mask hides
-// whole skipped. A query's sums depend only on its list: the same bit for bit at any number of
-// queries in the launch. fa_gqa_sparse_q8 reads the 8-bit cache's q8_0 blocks
-// (34 bytes: the f16 step, then 32 signed bytes), each value the step times its byte in f32 rounded
-// to f16, as llama.cpp's vector kernel dequantizes them (dequantize_q8_0_t4); its kv_row is in bytes.
+// every cache holds, and is masked to -MAXHALF; a listed cell is visible, mask 0, so no mask is
+// read. The rest as fa_gqa: the query rounded to f16, the scores fma(q.k, scale, mask) in f32, the
+// softmax and the output in f32, a chunk of -1 entries skipped. A query's sums depend only on its
+// list: the same bit for bit at any number of queries in the launch. fa_gqa_sparse_q8 reads the
+// 8-bit cache's q8_0 blocks (34 bytes: the f16 step, then 32 signed bytes), each value the step
+// times its byte in f32 rounded to f16, as llama.cpp's vector kernel dequantizes them
+// (dequantize_q8_0_t4); its kv_row is in bytes.
 // With WHOLE (fa_gqa_sparse_p and _p_q8, a prompt's queries) one workgroup walks the whole list and
 // writes y itself, O times 1 / S as the reduction writes it, into the tmp argument: a prompt's
 // queries fill the GPU without a split along the list, and a split's partial sums would take
@@ -230,7 +231,6 @@ kernel void fa_gqa_sparse_t(
         device const float * q,
         device const char  * k,
         device const char  * v,
-        device const half  * mask,
         device const int   * idx,
         device       float * tmp,
         threadgroup  float * shmem [[threadgroup(0)]],
@@ -256,7 +256,6 @@ kernel void fa_gqa_sparse_t(
     const short fn = (((lane >> 2) & 2) << 1) | ((lane & 1) << 1);
 
     q    += (uint64_t) r*args.q_row + (uint64_t) g*G*args.q_stride;
-    mask += (uint64_t) r*args.mask_row;
     idx  += (uint64_t) r*args.idx_row;
     k    += g*gqa_cells<Q8>::head_bytes;     // this cache head's row of a cell
     v    += g*gqa_cells<Q8>::head_bytes;
@@ -293,10 +292,9 @@ kernel void fa_gqa_sparse_t(
     const int n_chunk = args.n_kv/C;
     short pb = 0;  // the score buffer of the next chunk read
     for (int ic0 = iwg; ic0 < n_chunk; ic0 += nwg) {
-        // the lane's entry and its mask; every simdgroup reaches the same verdict. WHOLE reads no
-        // mask: a listed cell is visible, 0 in the mask qsa_mask would write (qsa_list).
+        // the lane's entry and its mask; every simdgroup reaches the same verdict
         const int cell = idx[ic0*C + lane];
-        const float mv = cell >= 0 ? (WHOLE ? 0.0f : (float) mask[cell]) : -MAXHALF;
+        const float mv = cell >= 0 ? 0.0f : -MAXHALF;
         if (simd_max(mv) <= -MAXHALF) {
             continue;
         }
