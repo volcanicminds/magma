@@ -295,6 +295,23 @@ static magma_buf *new_buf(magma_dflash *d, uint64_t bytes, int *ok) {
     return b;
 }
 
+static const char *const df_archs[] = {"dflash2", NULL};
+
+int magma_dflash_fits(const char *path, const magma_model *m, char *err, size_t err_len) {
+    magma_dflash *d = calloc(1, sizeof *d);
+    if (!d) {
+        magma_errf(err, err_len, "out of memory");
+        return -1;
+    }
+    int rc = magma_gguf_open(&d->g, path, df_archs, err, err_len);
+    if (rc == 0) {
+        rc = read_hp(d, m, err, err_len);
+        magma_gguf_close(&d->g);
+    }
+    free(d);
+    return rc ? -1 : 0;
+}
+
 magma_dflash *magma_dflash_open(magma_gpu *gpu, const char *path, const magma_model *m, magma_arg out_arg, char *err,
                                 size_t err_len) {
     magma_dflash *d = calloc(1, sizeof *d);
@@ -306,8 +323,7 @@ magma_dflash *magma_dflash_open(magma_gpu *gpu, const char *path, const magma_mo
     d->m = m;
     memcpy(d->theta, DF_PRIOR, sizeof d->theta);
     d->out_arg = out_arg;
-    static const char *const archs[] = {"dflash2", NULL};
-    if (magma_gguf_open(&d->g, path, archs, err, err_len) != 0) {
+    if (magma_gguf_open(&d->g, path, df_archs, err, err_len) != 0) {
         free(d);
         return NULL;
     }

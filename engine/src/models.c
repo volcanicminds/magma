@@ -368,7 +368,7 @@ int magma_models_ls(const char *path, FILE *out) {
         fprintf(stderr, "%s\n", err);
         return 1;
     }
-    if (!m.n) fprintf(out, "no models: magma add <gguf> adds one\n");
+    if (!m.n) fprintf(out, "no models: magma setup prepares one, magma add <gguf> adds one as it is\n");
     else fprintf(out, "  %-24s %9s  %-8s %-10s options\n", "name", "size", "drafter", "read-ahead");
     for (size_t k = 0; k < m.n; k++) {
         const magma_entry *e = &m.v[k];
@@ -409,8 +409,28 @@ static int file_at(const char *path, char out[PATH_MAX], char *err, size_t err_l
     return -1;
 }
 
+int magma_entry_from_args(magma_entry *e, const magma_args *a, char *err, size_t err_len) {
+    char at[PATH_MAX];
+    for (int o = 1; o < MAGMA_OPT_COUNT; o++) {
+        if (!magma_entry_takes((magma_opt)o)) continue;
+        const char *text = !magma_args_has(a, (magma_opt)o)       ? NULL
+                           : magma_opts[o].type == MAGMA_T_FLAG ? "true"
+                                                                  : a->v[o].text;
+        if (text && (magma_opts[o].flags & MAGMA_OF_PATH)) {
+            // The server makes the folder of the prompt states.
+            if ((o == MAGMA_OPT_STATE_DIR ? absolute : file_at)(text, at, err, err_len) != 0) return -1;
+            text = at;
+        }
+        if (magma_entry_set(e, (magma_opt)o, text) != 0) {
+            magma_errf(err, err_len, "out of memory");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int add_from(magma_models *m, const magma_args *a, magma_entry **added, char *err, size_t err_len) {
-    char gguf[PATH_MAX], name[MAGMA_MODEL_NAME], at[PATH_MAX];
+    char gguf[PATH_MAX], name[MAGMA_MODEL_NAME];
     if (absolute(a->pos[0], gguf, err, err_len) != 0) return -1;
     magma_model model;
     if (magma_model_open(&model, gguf, err, err_len) != 0) return -1;
@@ -425,19 +445,7 @@ static int add_from(magma_models *m, const magma_args *a, magma_entry **added, c
     if (magma_args_has(a, MAGMA_OPT_AHEAD_FIT) &&
         file_at(magma_args_text(a, MAGMA_OPT_AHEAD_FIT), e->ahead, err, err_len) != 0)
         return -1;
-    for (int o = 1; o < MAGMA_OPT_COUNT; o++) {
-        if (!magma_args_has(a, (magma_opt)o) || !magma_entry_takes((magma_opt)o)) continue;
-        const char *text = magma_opts[o].type == MAGMA_T_FLAG ? "true" : a->v[o].text;
-        if (magma_opts[o].flags & MAGMA_OF_PATH) {
-            // The server makes the folder of the prompt states.
-            if ((o == MAGMA_OPT_STATE_DIR ? absolute : file_at)(text, at, err, err_len) != 0) return -1;
-            text = at;
-        }
-        if (magma_entry_set(e, (magma_opt)o, text) != 0) {
-            magma_errf(err, err_len, "out of memory");
-            return -1;
-        }
-    }
+    if (magma_entry_from_args(e, a, err, err_len) != 0) return -1;
     *added = e;
     return 0;
 }

@@ -406,6 +406,15 @@ int magma_wired_bytes(uint64_t *bytes, char *err, size_t err_len) {
     return 0;
 }
 
+void magma_memory_settle(uint64_t wired) {
+    uint64_t now;
+    for (int k = 0, back = 0; k < 80 && back < 4; k++) {
+        usleep(250000);
+        if (magma_wired_bytes(&now, NULL, 0) != 0) return;
+        back = (now > wired ? now - wired : wired - now) < 200000000 ? back + 1 : 0;
+    }
+}
+
 double magma_disk_read_bytes(void) {
     struct rusage_info_v4 ri;
     if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ri) != 0) return NAN;

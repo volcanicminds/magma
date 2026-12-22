@@ -62,6 +62,9 @@ void magma_models_remove(magma_models *m, magma_entry *e);
 int magma_entry_takes(magma_opt o);
 // Sets option o of e to text, NULL to unset it; 0, or -1 when out of memory.
 int magma_entry_set(magma_entry *e, magma_opt o, const char *text);
+// Makes e's options those of a, paths made absolute and the ones a lacks unset. 0, or -1 with the reason
+// in err: a file that is not there, or out of memory.
+int magma_entry_from_args(magma_entry *e, const magma_args *a, char *err, size_t err_len);
 
 // Gives a command line read (magma_args_read) its model: when the command takes a GGUF first and the
 // argument there is a name of the map at path, or serve is given none, the argument becomes that

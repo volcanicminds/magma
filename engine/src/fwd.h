@@ -201,9 +201,11 @@ typedef struct {
 } magma_fwd_state_pos;
 // A region's bytes at p: the writer reads them, the reader fills them. 0, or -1 to stop.
 typedef int (*magma_fwd_state_io)(void *ctx, void *p, uint64_t n);
-// The model's key, magma_fnv64 of the first MAGMA_AHEAD_FIT_KEY_BYTES bytes of layer 1's router,
-// and the forward's format a state must match: kv_f16 0 with the f16 cache, else the positions the
-// 8-bit cache keeps in halves; mtp 1 with the MTP draft set.
+// The model's key, magma_fnv64 of the first MAGMA_AHEAD_FIT_KEY_BYTES bytes of layer 1's router, which
+// ties read-ahead matrices and prompt states to it, and the forward's format a state must match:
+// kv_f16 0 with the f16 cache, else the positions the 8-bit cache keeps in halves; mtp 1 with the MTP
+// draft set.
+uint64_t magma_model_key(const magma_model *m);
 uint64_t magma_fwd_model_key(const magma_fwd *f);
 // The prompt states' key: magma_fnv64 of the model's key and of magma_fnv64 of the first
 // MAGMA_AHEAD_FIT_KEY_BYTES bytes of layer 0's routed gate experts and of the n-gram table (0
@@ -639,5 +641,12 @@ void magma_fwd_write_route(const magma_fwd *f, uint32_t pos, uint32_t il, FILE *
 // for a layer outside the model.
 void magma_fwd_set_router_inputs(magma_fwd *f, int on);
 const _Float16 *magma_fwd_router_input(const magma_fwd *f, uint32_t il);
+// The same for the batched prompt (off at creation): each magma_fwd_prompt call from here on keeps
+// the MoE block's input of its tokens 0, every, 2 * every and on, at most rows of them a call, a
+// longer call refused. The buffer, n_layer * rows * n_embd halves, is not in magma_fwd_bytes. 0, or
+// -1 with the reason in err.
+int magma_fwd_keep_prompt_inputs(magma_fwd *f, uint32_t every, uint32_t rows, char *err, size_t err_len);
+// Layer il's kept rows of the last prompt, one after another, as f16.
+const _Float16 *magma_fwd_prompt_inputs(const magma_fwd *f, uint32_t il);
 
 #endif

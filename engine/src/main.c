@@ -3,17 +3,20 @@
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <math.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "aheadfit.h"
 #include "budget.h"
 #include "chat.h"
 #include "dfconvert.h"
@@ -44,6 +47,7 @@
 #include "syscheck.h"
 #include "tokenizer.h"
 #include "weights.h"
+#include "setup.h"
 #include "wizard.h"
 
 // The hardware profile the engine reads at start, magma_profile_default() unless the option --profile
@@ -5395,6 +5399,11 @@ static int cmd_recommend(const char *path, const char *trace_path, const char *i
     uint64_t experts = 0, overhead = 0;
     int ok = n_ids >= RECOMMEND_STEPS;
     if (!ok) fprintf(stderr, "%s: %u tokens, the runs need %u\n", ids_path, n_ids, RECOMMEND_STEPS);
+    uint64_t wired = 0;
+    if (ok && magma_wired_bytes(&wired, err, sizeof err) != 0) {
+        fprintf(stderr, "%s\n", err);
+        ok = 0;
+    }
     for (int run = 0; ok && run < 2; run++) {
         // Run 0: every expert, pausing as the streaming forward does, so the pauses cost both runs.
         budget_opt = (magma_budget_opt){MAGMA_BUDGET_CACHE, run == 0 ? UINT64_MAX : (uint64_t)(RECOMMEND_PART * experts)};
@@ -5410,6 +5419,7 @@ static int cmd_recommend(const char *path, const char *trace_path, const char *i
         ok = decode_times(&e, ids, RECOMMEND_STEPS, run == 0 ? full_ms : part_ms, run == 0 ? full_w : part_w) == 0;
         if (ok && run == 0) ok = gpu_overhead(&e, "every expert cached", &overhead) == 0;
         engine_close(&e);
+        magma_memory_settle(wired);
     }
     free(ids);
     const char *thermal = magma_thermal_name(magma_thermal_state());
@@ -5429,8 +5439,9 @@ static int cmd_recommend(const char *path, const char *trace_path, const char *i
            "a wait costs %.3f ms (steps %u to %u)\n", token_ms, RECOMMEND_PART * experts / 1e9, part / n_timed,
            (double)waits / n_timed, wait_ms, RECOMMEND_WARM, RECOMMEND_STEPS - 1);
     if (!(wait_ms > 0)) {
-        fprintf(stderr, "recommend: the partial cache added %.2f ms over %llu waits, not a cost above 0\n", added,
-                (unsigned long long)waits);
+        fprintf(stderr, "recommend: the run with every expert cached was no faster than the one reading from the SSD, "
+                        "%.2f ms over %llu waits: the Mac was at work or its memory full. Close some apps and measure "
+                        "again\n", added, (unsigned long long)waits);
         return 1;
     }
     magma_model m;
@@ -5612,6 +5623,122 @@ static int detokenize_file(const magma_tokenizer *t, const char *ids_path, const
     }
     printf("%u tokens to %zu bytes: %s\n", n, bytes, out_path);
     return 0;
+}
+
+// The read-ahead's matrices (aheadfit.h) of the model at path into out, fitted on what it computes
+// reading the first AHEAD_TOKENS tokens of text_path: a batched prompt whose router inputs, one token
+// in AHEAD_EVERY, go to an unnamed file beside out, layer by layer; then, the engine closed and its
+// memory free, the fit. An eighth of the rows, the text's end, is held out and scored.
+#define AHEAD_TOKENS 32768
+#define AHEAD_EVERY 4
+#define AHEAD_LEAST 4096  // tokens: fewer leave the fit without rows enough to hold any out
+#define AHEAD_CALL (MAGMA_FWD_GROUP * MAGMA_FWD_UBATCH)  // tokens a prompt call, a whole group's
+_Static_assert(AHEAD_CALL % AHEAD_EVERY == 0, "a call starts on a kept token");
+
+// bytes of memory over a file beside out that no name leads to, gone with the mapping. NULL with the
+// reason printed.
+static _Float16 *ahead_rows_map(const char *out, size_t bytes) {
+    char name[PATH_MAX];
+    void *p = MAP_FAILED;
+    int fd = -1;
+    if (snprintf(name, sizeof name, "%s.rows.XXXXXX", out) < (int)sizeof name && (fd = mkstemp(name)) >= 0) {
+        unlink(name);
+        // The room taken now: a page written past a full disk would end the process.
+        fstore_t room = {.fst_flags = F_ALLOCATEALL, .fst_posmode = F_PEOFPOSMODE, .fst_length = (off_t)bytes};
+        if (fcntl(fd, F_PREALLOCATE, &room) == 0 && ftruncate(fd, (off_t)bytes) == 0)
+            p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    }
+    if (p == MAP_FAILED) fprintf(stderr, "%s.rows, %.2f GB: %s\n", out, bytes / 1e9, strerror(errno));
+    if (fd >= 0) close(fd);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+// The first tokens of a text, at most AHEAD_TOKENS and at least AHEAD_LEAST, by path's vocabulary.
+// NULL with the reason printed.
+static uint32_t *ahead_ids(const char *path, const char *text_path, uint32_t *n) {
+    size_t len = 0, n_text = 0, cap = 0;
+    uint32_t *ids = NULL;
+    uint8_t *text = read_file(text_path, &len);
+    if (!text) return NULL;
+    magma_gguf g;
+    magma_tokenizer *tok = open_vocab(path, &g);
+    int ok = tok != NULL;
+    if (ok && magma_tok_encode(tok, text, len, 1, &ids, &n_text, &cap) != 0) {
+        fprintf(stderr, "out of memory tokenizing %s\n", text_path);
+        ok = 0;
+    }
+    if (tok) {
+        magma_tok_free(tok);
+        magma_gguf_close(&g);
+    }
+    free(text);
+    if (ok && n_text < AHEAD_LEAST) {
+        fprintf(stderr, "%s: %zu tokens, %d at least\n", text_path, n_text, AHEAD_LEAST);
+        ok = 0;
+    }
+    if (!ok) {
+        free(ids);
+        return NULL;
+    }
+    *n = n_text < AHEAD_TOKENS ? (uint32_t)n_text : AHEAD_TOKENS;
+    return ids;
+}
+
+static int cmd_ahead(const char *path, const char *text_path, const char *out) {
+    char err[512], beside[PATH_MAX];
+    if (!out) {
+        if (snprintf(beside, sizeof beside, "%s.ahead", path) >= (int)sizeof beside) {
+            fprintf(stderr, "%s: path too long\n", path);
+            return 1;
+        }
+        out = beside;
+    }
+    // Refused before the minutes of GPU, as the fit's own write would be after them.
+    if (access(out, F_OK) == 0) {
+        fprintf(stderr, "%s exists: remove it to make it again\n", out);
+        return 1;
+    }
+    uint32_t n;
+    uint32_t *ids = ahead_ids(path, text_path, &n);
+    if (!ids) return 1;
+    const uint32_t n_rows = (n + AHEAD_EVERY - 1) / AHEAD_EVERY, n_held = n_rows / 8;
+    engine e;
+    no_ahead_fit_opt = 1;  // a prompt reads ahead by its own routes, and a file of another model must not stop it
+    if (engine_open(&e, path, n) != 0) {
+        free(ids);
+        return 1;
+    }
+    const uint32_t n_layer = e.m.hp.n_layer, n_embd = e.m.hp.n_embd;
+    const size_t row = n_embd * sizeof(_Float16), bytes = (size_t)n_layer * n_rows * row;
+    _Float16 *rows = ahead_rows_map(out, bytes);
+    int ok = rows && magma_fwd_keep_prompt_inputs(e.f, AHEAD_EVERY, AHEAD_CALL / AHEAD_EVERY, err, sizeof err) == 0;
+    if (rows && !ok) fprintf(stderr, "%s\n", err);
+    const double t0 = now();
+    for (uint32_t at = 0; ok && at < n; at += AHEAD_CALL) {
+        const uint32_t k = n - at < AHEAD_CALL ? n - at : AHEAD_CALL, r = (k + AHEAD_EVERY - 1) / AHEAD_EVERY;
+        if (!(ok = engine_prompt(&e, ids + at, k, at) == 0)) break;
+        for (uint32_t il = 0; il < n_layer; il++)
+            memcpy(rows + ((size_t)il * n_rows + at / AHEAD_EVERY) * n_embd, magma_fwd_prompt_inputs(e.f, il), r * row);
+        printf("%u of %u tokens read, %.0f s\n", at + k, n, now() - t0);
+        fflush(stdout);
+    }
+    engine_close(&e);
+    free(ids);
+    magma_model m;
+    magma_aheadfit_score s;
+    const double t1 = now();
+    if (ok) {
+        if ((ok = magma_model_open(&m, path, err, sizeof err) == 0)) {
+            if ((ok = magma_aheadfit_write(&m, rows, n_rows, n_held, out, &s, err, sizeof err) == 0))
+                printf("%s: fitted on %u tokens in %.1f s; on the %u held out the guess names %.2f of the next "
+                       "layer's %u experts, %.2f without the file\n",
+                       out, n_rows - n_held, now() - t1, n_held, s.fit, m.hp.n_expert_used, s.router);
+            magma_model_close(&m);
+        }
+        if (!ok) fprintf(stderr, "%s\n", err);
+    }
+    if (rows) munmap(rows, bytes);
+    return ok ? 0 : 1;
 }
 
 // Token ids of text files, as llama.cpp's /tokenize gives them (special tokens parsed, the BOS
@@ -6002,6 +6129,11 @@ static int run_command(const magma_args *a, const char *argv0) {
         fprintf(stderr, "%s\n", err);
         return 1;
     }
+    case MAGMA_CMD_AHEAD:
+        return cmd_ahead(P[0], magma_args_has(a, MAGMA_OPT_TEXT) ? magma_args_text(a, MAGMA_OPT_TEXT) : magma_ahead_text(),
+                         n == 2 ? P[1] : NULL);
+    case MAGMA_CMD_SETUP:
+    case MAGMA_CMD_UNINSTALL:
     case MAGMA_CMD_LS:
     case MAGMA_CMD_ADD:
     case MAGMA_CMD_RM: {
@@ -6010,9 +6142,12 @@ static int run_command(const magma_args *a, const char *argv0) {
             fprintf(stderr, "%s\n", err);
             return 1;
         }
-        return a->cmd == MAGMA_CMD_LS    ? magma_models_ls(map, stdout)
-               : a->cmd == MAGMA_CMD_ADD ? magma_models_add_cmd(map, a, stdout)
-                                         : magma_models_rm_cmd(map, P[0], stdin, stdout);
+        const int yes = magma_args_has(a, MAGMA_OPT_YES);
+        return a->cmd == MAGMA_CMD_SETUP ? magma_setup(map, profile_path, n ? P[0] : NULL, yes, argv0, stdin, stdout)
+               : a->cmd == MAGMA_CMD_UNINSTALL ? magma_uninstall(map, yes, stdin, stdout)
+               : a->cmd == MAGMA_CMD_LS        ? magma_models_ls(map, stdout)
+               : a->cmd == MAGMA_CMD_ADD       ? magma_models_add_cmd(map, a, stdout)
+                                               : magma_models_rm_cmd(map, P[0], stdin, stdout);
     }
     case MAGMA_CMD_RUN:
         return cmd_run(P[0], magma_args_has(a, MAGMA_OPT_PRINT_SETTINGS), argv0);

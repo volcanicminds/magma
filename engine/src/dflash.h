@@ -41,6 +41,9 @@ typedef struct magma_dflash magma_dflash;
 magma_dflash *magma_dflash_open(magma_gpu *gpu, const char *path, const magma_model *m, magma_arg out_arg, char *err,
                                 size_t err_len);
 void magma_dflash_close(magma_dflash *d);
+// Whether path is a drafter whose shape fits the target m, without a GPU: the open's own check of the
+// hyperparameters. 0, or -1 with the reason in err.
+int magma_dflash_fits(const char *path, const magma_model *m, char *err, size_t err_len);
 // magma serve's warm window: locks the drafter's projections in memory (mlock), the
 // range its budget counts, or unlocks them with on 0; the codebooks, read on the host a row at a time
 // and outside the budget, are left to the system. Returns the bytes locked

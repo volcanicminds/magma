@@ -19,6 +19,10 @@ int magma_memory_free_percent(unsigned *percent, char *err, size_t err_len);
 // answers every call afresh; Metal's buffers are wired while the GPU uses them, and may be unwired
 // a second or two after it stops. 0, or -1 with the reason in err.
 int magma_wired_bytes(uint64_t *bytes, char *err, size_t err_len);
+// Waits until the wired memory is back for a second within 0.2 GB of wired, its value before a process
+// or an engine held GBs; 20 seconds at most, as other apps move it too. The next engine measures its
+// own memory from the value it finds: right after a run that filled the Mac it is GBs above, then below.
+void magma_memory_settle(uint64_t wired);
 // Bytes the disk has delivered to this process since its start: the expert reads and the pages of
 // every mapping (the n-gram and token tables, the drafter's codebooks), never what the page cache
 // served; NAN when the kernel refuses.

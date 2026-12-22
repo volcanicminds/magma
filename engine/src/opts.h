@@ -31,11 +31,14 @@ typedef enum {
     MAGMA_CMD_DFLASHCHECK,
     MAGMA_CMD_KVKL,
     // The others.
+    MAGMA_CMD_SETUP,
+    MAGMA_CMD_UNINSTALL,
     MAGMA_CMD_LS,
     MAGMA_CMD_ADD,
     MAGMA_CMD_RM,
     MAGMA_CMD_REALIGN,
     MAGMA_CMD_DRAFTER,
+    MAGMA_CMD_AHEAD,
     MAGMA_CMD_RUN,
     MAGMA_CMD_WIZARD,
     MAGMA_CMD_HELP,
@@ -88,6 +91,10 @@ typedef enum {
     MAGMA_OPT_TOKEN_PREFILL,
     MAGMA_OPT_CHECK_QSA,
     MAGMA_OPT_DENSE_ATTENTION,
+    // setup's and uninstall's.
+    MAGMA_OPT_YES,
+    // ahead's.
+    MAGMA_OPT_TEXT,
     // serve's.
     MAGMA_OPT_CTX,
     MAGMA_OPT_MTP,

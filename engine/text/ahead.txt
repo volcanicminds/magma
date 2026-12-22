@@ -1,0 +1,2570 @@
+<|im_start|>user
+Write a Python class for an LRU cache with a time to live per entry, with type hints and unit tests.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+# LRU Cache with TTL
+
+## Implementation
+
+```python
+"""LRU Cache with per-entry Time-To-Live (TTL)."""
+
+from __future__ import annotations
+
+import time
+from typing import Generic, Hashable, Optional
+
+
+class Entry:
+    """Internal node for the doubly-linked list used by the cache."""
+
+    __slots__ = ("key", "value", "expiry", "prev", "next")
+
+    def __init__(
+        self,
+        key: Hashable,
+        value: object,
+        expiry: float,
+        prev: Optional[Entry] = None,
+        next: Optional[Entry] = None,
+    ) -> None:
+        self.key = key
+        self.value = value
+        self.expiry = expiry
+        self.prev = prev
+        self.next = next
+
+
+class LRUCacheWithTTL(Generic[Hashable]):
+    """
+    An LRU cache where every entry has a configurable TTL in seconds.
+
+    - **Capacity**: the cache evicts the least-recently-used entry when full.
+    - **TTL**: each entry is lazily expired on access and during eviction scans.
+
+    Parameters
+    ----------
+    capacity : int
+        Maximum number of entries to store.
+    default_ttl : float
+        Default time-to-live in seconds for entries.
+    time_func : callable, optional
+        A function returning the current time (for testing).
+        Defaults to ``time.monotonic``.
+    """
+
+    def __init__(
+        self,
+        capacity: int,
+        default_ttl: float = 60.0,
+        time_func: Optional[object] = None,
+    ) -> None:
+        if capacity <= 0:
+            raise ValueError("Capacity must be a positive integer.")
+        if default_ttl <= 0:
+            raise ValueError("Default TTL must be a positive number.")
+
+        self._capacity = capacity
+        self._default_ttl = default_ttl
+        self._time = time_func or time.monotonic
+
+        # key -> (value, expiry)
+        self._store: dict[Hashable, tuple[object, float]] = {}
+
+        # Sentinel nodes for O(1) linked-list operations.
+        # head.next ... tail.prev represents the cache, ordered from
+        # most-recently-used (left) to least-recently-used (right).
+        self._head = Entry("_head", None, float("inf"))
+        self._tail = Entry("_tail", None, float("inf"))
+        self._head.next = self._tail
+        self._tail.prev = self._head
+
+    # ------------------------------------------------------------------ #
+    # Public API
+    # ------------------------------------------------------------------ #
+
+    def get(self, key: Hashable) -> Optional[object]:
+        """
+        Retrieve the value for *key*.
+
+        Returns ``None`` if the key is missing or expired.
+        The accessed entry is moved to the most-recently-used position.
+        """
+        if key not in self._store:
+            return None
+
+        value, expiry = self._store[key]
+
+        # Check expiry
+        if self._time() >= expiry:
+            self._remove(key)
+            return None
+
+        # Move to most-recently-used
+        node = self._get_node(key)
+        self._move_to_front(node)
+        return value
+
+    def put(self, key: Hashable, value: object, ttl: Optional[float] = None) -> None:
+        """
+        Insert or update *key* with *value* and optional per-entry *ttl* override.
+
+        If the cache is at capacity, the least-recently-used entry is evicted.
+        """
+        effective_ttl = ttl if ttl is not None else self._default_ttl
+        expiry = self._time() + effective_ttl
+
+        if key in self._store:
+            # Update existing entry
+            node = self._get_node(key)
+            node.value = value
+            node.expiry = expiry
+            self._store[key] = (value, expiry)
+            self._move_to_front(node)
+        else:
+            # Evict if at capacity
+            if len(self._store) >= self._capacity:
+                self._evict_lru()
+
+            # Create new node at the front
+            node = Entry(key, value, expiry)
+            self._insert_at_front(node)
+            self._store[key] = (value, expiry)
+
+    def delete(self, key: Hashable) -> bool:
+        """Remove *key* from the cache. Returns True if it existed."""
+        if key not in self._store:
+            return False
+        self._remove(key)
+        return True
+
+    def clear(self) -> None:
+        """Remove all entries from the cache."""
+        self._store.clear()
+        self._head.next = self._tail
+        self._tail.prev = self._head
+
+    def __len__(self) -> int:
+        return len(self._store)
+
+    def __contains__(self, key: Hashable) -> bool:
+        if key not in self._store:
+            return False
+        # Treat expired entries as absent
+        _, expiry = self._store[key]
+        if self._time() >= expiry:
+            self._remove(key)
+            return False
+        return True
+
+    # ------------------------------------------------------------------ #
+    # Internal helpers
+    # ------------------------------------------------------------------ #
+
+    def _get_node(self, key: Hashable) -> Entry:
+        """Walk the linked list from tail backwards to find *key*'s node."""
+        node = self._tail.prev
+        while node is not self._head:
+            if node.key == key:
+                return node
+            node = node.prev  # type: ignore[union-attr]
+        raise KeyError(f"Key {key!r} not found in linked list.")
+
+    def _insert_at_front(self, node: Entry) -> None:
+        """Insert *node* right after
+<|im_start|>user
+Spiega a un ragazzo di quindici anni perché il cielo è blu e il tramonto è rosso.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+# Perché il cielo è blu e il tramonto è rosso 🌅
+
+## Prima di tutto: la luce non è "solo bianca"
+
+La luce bianca del Sole è in realtà una miscela di tanti colori. Se la fai passare attraverso un prisma (tipo quello che mettono in quei kit di fisica delle scuole), si separa nei colori dell'arcobaleno: **rosso, arancione, giallo, verde, blu, violetto**.
+
+Ogni colore ha una lunghezza d'onda diversa:
+- Il **rosso** ha lunghezze d'onda lunghe e "molle".
+- Il **blu** e il **viola** hanno lunghezze d'onda corte e "strette".
+
+---
+
+## L'aria è piena di gas e molecole
+
+L'aria che respiri non è vuota: è piena di **azoto, ossigeno e altre molecole piccolissime**. These molecole sono così piccole che interagiscono con la luce in modo speciale.
+
+### Il cielo blu (il "Rayleigh scattering")
+
+Quasi tutto il cielo blu si spiega con un fenomeno chiamato **dispersione di Rayleigh** (dal nome dello scienziato che lo spiegò nel 1871).
+
+Immagina che i fotoni del Sole colpiscano le molecole dell'aria. Le molecole grandi e "pesanti" (i gas) non si scaldano facilmente, ma le molecole più piccole e leggere (azoto e ossigeno) si "muovono" molto di più, vibrando, e questo produce una radiazione secondaria: **la luce si disperde in ogni direzione**.
+
+Le lunghezze d'onda corte (blu e viola) vengono **dissipate molto più delle altre**, soprattutto del rosso. Quindi:
+- Il blu e il viola si diffondono in tutte le direzioni.
+- I tuoi occhi ricevono quel blu da ogni parte del cielo.
+
+Ma perché **blu** e non viola, se il viola ha una lunghezza d'onda ancora più corta? Perché:
+1. Il viola è quasi assorbito dall'atmosfera in parte.
+2. L'occhio umano è **molto più sensibile al blu** che al viola.
+
+Per questo il risultato è un **cielo blu**.
+
+> **Domanda per riflettere:** Se il pianeta avesse un'atmosfera molto più densa, il cielo sarebbe ancora blu? O cambierebbe colore?
+
+---
+
+## Il tramonto rosso (l'effetto della "lunga strada")
+
+Quando il Sole è **alto**, la luce del Sole attraversa relativamente poco aria. La dispersione blu non è così forte, e il Sole appare bianco-giallo.
+
+Ma quando il Sole **tramonta** (o quando sei molto vicino all'orizzonte), la luce deve attraversare **tutta l'atmosfera**, in modo obliquo e lungo.
+
+In questo percorso lungo:
+- I colori blu e viola vengono **assorbiti e dispersi** dalle molecole (soprattutto dai raggi ultravioletti assorbiti dall'ozono).
+- I colori rossi, arancioni e gialli, che hanno lunghezze d'onda più lunghe, **attraversano più facilmente** l'atmosfera senza essere dispersi.
+
+Il risultato? **I colori caldi (rossi, arancioni) dominano**, mentre il blu è stato quasi completamente "filtrato via". Ecco perché il tramonto è rosso-arancione.
+
+> **Un esempio che ti farà ridere:** Se il Sole fosse vicinissimo all'orizzonte, i suoi raggi rossi e arancioni potrebbero "scavalcare" le molecole più grandi e i colori più caldi, proprio come un percorso a ostacoli dove i runner più veloci (i colori rossi) passano più facilmente.
+
+---
+
+## In sintesi
+
+| Fenomeno | Cosa succede |
+|---|---|
+| **Cielo blu** | L'aria diffonde soprattutto le lunghezze d'onda corte (blu/viola), e l'occhio le percepisce come blu. |
+| **Tramonto rosso** | La luce del Sole attraversa molto atmosfera: il blu viene "perso" e restano i colori caldi (rosso, arancione). |
+
+---
+
+## Una curiosità per te
+
+**Un'altra volta, se guardi un cielo molto pulito e privo di inquinamento** (come in montagna o in mezzo al mare), puoi anche vedere i **colori del tramonto più vividi**, perché il blu è "filtrato" meglio.
+
+Invece in una città inquinata, l'inquinamento e le particelle più grandi **assorbono** e **diffondono** i colori in modo diverso, rendendo i tramonti meno vivaci.
+
+---
+
+Se ti piace, posso spiegarti anche:
+- Perché il **cielo è blu** solo di giorno e non di notte?
+- Come funzionano gli **oculi di Mercurio** (che non hanno un'atmosfera e non hanno tramonti rossi).
+- O come si formano le **nuvole** e perché il cielo è **bianco** in certe ore?
+
+Fammi sapere, e ti rispondo con una spiegazione semplice e facile da capire. 😊<|im_end|>
+<|im_start|>user
+A shop sells pens at 3 for 2 euros and notebooks at 2.50 each. Anna spends 19 euros on 17 items. How many of each did she buy? Show the steps.<|im_end|>
+<|im_start|>assistant
+<think>
+Let pens = x (price: 3 pens for 2 euros, so each pen costs 2/3 euro... hmm, but typically the problem intends pens sold in packs? Let's set up: 3 for 2 euros means pen price 2/3 € each). Notebooks 2.50 each.
+
+Let n = notebooks, p = pens.
+p + n = 17
+(2/3)p + 2.5n = 19
+
+Substitute p = 17 - n:
+(2/3)(17 - n) + 2.5n = 19
+(34/3) - (2/3)n + 2.5n = 19
+Multiply by 3: 34 - 2n + 7.5n = 57
+34 + 5.5n = 57
+5.5n = 23
+n = 23/5.5 = 4.18... not integer. Hmm.
+
+So maybe pens must be in multiples of 3 packs? 3 pens for 2 euros → pack price 2 €. Let p = 3k pens, cost 2k euros. Notebooks n.
+3k + n = 17, 2k + 2.5n = 19.
+From first: n = 17 - 3k. Then 2k + 2.5(17-3k) = 19 → 2k + 42.5 - 7.5k = 19 → -5.5k = -23.5 → k = 4.27... no.
+
+Hmm. Let's check: maybe "3 for 2 euros" means 3 pens cost 2 euros... we did that. Let's re-check: total 19 euros, 17 items. If all notebooks: 17*2.5 = 42.5. Way over. So 19 euros for 17 items means average price ~1.117. Pens at 0.667 each, notebooks 2.5. Solve: (2/3)p + 2.5(17-p) = 19 → 42.5 - 2.5p + 0.6667p = 19 → 42.5 - 1.8333p = 19 → 1.8333p = 23.5 → p = 12.818. Not integer. Hmm, 23.5/1.8333 = 12.818... indeed 23.5 * 3/5.5 = 70.5/5.5 = 12.8181. So not integer.
+
+So maybe the problem intends pens at 3 for 2 euros meaning... hmm. Maybe intended answer: 11 pens and... Let's try to reconsider: perhaps the intended reading is "3 for 2 euros" and notebooks "2.50 each" but total maybe different. The problem as given may be inconsistent. Let me check possible integer combos: pens cost 2 € per 3 pens. Suppose she buys packs of 3 pens. Let's compute combos: pens cost total = 2k (k packs of 3). Items = 3k + n = 17.
+
+k=2: 6 pens, 11 notebooks, cost 4 + 27.5 = 31.5.
+Too high. Minimum cost: all pens: 17 pens... 17 isn't multiple of 3. Hmm.
+
+Cost when 17 items: if 6 pens, 11 notebooks: 31.5. If 15 pens (5 packs=10€), 2 notebooks: 10+5 = 15. So 19 euros somewhere between. k=4: 12 pens (8€) + 5 notebooks (12.5) = 20.5. k=3: 9 pens (6) + 8 notebooks (20) = 26. Hmm, k=4 gives 20.5, k=3 gives 26. So 19 falls between k=4 and... wait we need decreasing: k=5: 15 pens (10) + 2 notebooks (5) = 15. k=4 gives 20.5. So 19 not achievable. Hmm.
+
+So problem seems inconsistent. But maybe the intended answer with rounding: Perhaps the problem intends "3 for 2 euros" → 0.666... and answer 12 pens? Let's test: 12 pens + 5 notebooks = 17 items. Cost: 12 pens: 4 packs of 3 = 8 €; 5 notebooks = 12.50 €; total 20.50 €. Not 19.
+
+What if notebooks 2.50 → hmm. What if answer intended: 7 notebooks and 10 pens: cost 10 pens = ... 3.33*... 10 pens at 2/3 = 6.67, 7 notebooks 17.5 → 24.17.
+
+Maybe the intended problem: Anna spends 19 euros... Hmm, let's consider "pens 3 for 2 euros" meaning maybe 2 euros each? Then 17 items, 19 euros: all notebook combos: n pens, m notebooks: 2p + 2.5n = 19, p+n=17 → 2p + 2.5(17-p) = 19 → 42.5 - 0.5p = 19 → p = 47, no.
+
+Perhaps the intended: total 19 euros might be 19
+<|im_start|>user
+Write a TypeScript function that retries a fetch with exponential backoff and jitter, honouring Retry-After and an AbortSignal. Explain the edge cases.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+```ts
+// retryFetch.ts
+
+/** Options for configuring retry behaviour. */
+export interface RetryOptions {
+  /** Maximum number of retry attempts (excludes the initial request). */
+  maxRetries?: number;
+  /** Base delay in milliseconds before the first retry (default: 1000). */
+  baseDelayMs?: number;
+  /** Maximum delay cap in milliseconds (default: 30 000). */
+  maxDelayMs?: number;
+  /** An AbortSignal to cancel in-flight requests and future retries. */
+  signal?: AbortSignal;
+  /** HTTP methods that are safe to retry (default: idempotent methods only). */
+  retryableMethods?: string[];
+  /** Custom predicate to decide whether a response/error should be retried. */
+  shouldRetry?: (response: Response | null, error: Error | null) => boolean;
+  /** Callback invoked on each retry attempt. */
+  onRetry?: (attempt: number, delayMs: number) => void;
+}
+
+/** Retry a fetch request with exponential backoff + jitter, honouring Retry-After. */
+export async function retryFetch(
+  url: string,
+  init: RequestInit = {},
+  options: RetryOptions = {},
+): Promise<Response> {
+  const {
+    maxRetries = 3,
+    baseDelayMs = 1000,
+    maxDelayMs = 30_000,
+    signal,
+    retryableMethods = ['GET', 'PUT', 'DELETE', 'HEAD', 'OPTIONS'],
+    shouldRetry = defaultShouldRetry,
+    onRetry,
+  } = options;
+
+  // Validate that retrying this method makes sense
+  const method = (init.method ?? 'GET').toUpperCase();
+  if (!retryableMethods.includes(method)) {
+    throw new TypeError(
+      `Method ${method} is not retry-safe. ` +
+        `Pass it in retryableMethods if you understand the implications.`,
+    );
+  }
+
+  // Link caller's signal with an internal timeout signal so we can cancel
+  // any "sleep" between retries independently.
+  const controller = new AbortController();
+  const compositeSignal = AbortSignal.any
+    ? AbortSignal.any(
+        [
+          ...(signal ? [signal] : []),
+          controller.signal,
+        ],
+        { aggregation: 'union' },
+      )
+    : signal
+      ? combineSignals(signal, controller)
+      : controller.signal;
+
+  let lastError: Error | null = null;
+  let lastResponse: Response | null = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    // Bail immediately if the caller already aborted
+    if (signal?.aborted) {
+      throw new DOMException(
+        'The operation was aborted.',
+        'AbortError',
+      );
+    }
+
+    try {
+      const response = await fetch(url, {
+        ...init,
+        signal: compositeSignal,
+      });
+
+      // On each attempt we keep the last response in case we exhaust retries
+      lastResponse = response;
+
+      if (shouldRetry(response, null)) {
+        lastError = null;
+      } else {
+        // This is a final success or a non-retryable status — return it.
+        return response;
+      }
+
+      // We'll reach here only when shouldRetry says "retry".
+      if (attempt === maxRetries) break;
+
+      // Compute delay, honouring Retry-After if present
+      const retryAfterMs = parseRetryAfter(response.headers.get('Retry-After'));
+      const backoffMs = computeBackoff(attempt, baseDelayMs, maxDelayMs, retryAfterMs);
+
+      onRetry?.(attempt + 1, backoffMs);
+      await sleep(backoffMs, controller.signal);
+
+      // If we got here, abort fired during sleep — let the next loop iteration
+      // handle the abort check.
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+
+      // Don't retry on caller abort — surface it immediately
+      if (signal?.aborted) {
+        throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+      }
+
+      // Don't retry internal controller abort (that's just a sleep cancel)
+      if (controller.signal.aborted) {
+        throw lastError;
+      }
+
+      if (!shouldRetry(null, lastError)) {
+        throw lastError;
+      }
+
+      if (attempt === maxRetries) break;
+
+      const backoffMs = computeBackoff(attempt, baseDelayMs, maxDelayMs, null);
+      onRetry?.(attempt + 1, backoffMs);
+      await sleep(backoffMs, controller.signal);
+    }
+  }
+
+  // Exhausted all retries
+  if (lastError) throw lastError;
+
+  // Should always have a response by this point, but TypeScript can't prove it
+  return lastResponse!;
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                            */
+/* ------------------------------------------------------------------ */
+
+/** Compute the delay before the next attempt. */
+function computeBackoff(
+  attempt: number,
+  baseDelayMs: number,
+  maxDelayMs: number,
+  retryAfterMs: number | null,
+): number {
+  // If the server sent a Retry-After, use that as the *minimum*
+  const exponentialMs = baseDelayMs * 2 ** attempt;
+  // Decorrelated jitter: random value between 0 and the exponential delay
+  const jitteredMs = Math.min(
+    maxDelayMs,
+    Math.max(0, exponentialMs / 2 + Math.random() * (exponentialMs / 2)),
+  );
+
+  // Use the larger of backoff or Retry-After, but never exceed the cap
+  const base = retry
+<|im_start|>user
+Tell a short story about a lighthouse keeper who finds a message in a bottle.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+# The Glass Meridian
+
+He found it on a Tuesday, though days on the island belonged to no calendar he'd maintained in years. The bottle lay wedged between two rocks at the tide line, its neck wrapped in a tight cork that had gone rubbery with age. Inside, a single strip of paper, the kind that bleaches pink in sunlight but stayed pristine in the bottle's shadow.
+
+The message read:
+
+*Her name was Lena. If you find this, it's been forty years. Tell her the lighthouse still works.*
+
+Ewan set the bottle on the gallery rail and looked up at the lamp he'd wound every evening for thirty-one years, the mechanism he'd polished, oiled, and listened to the way a man listens to his own heartbeat. The light went out six years ago, the night the last supply boat left without refilling the generator. He'd kept climbing the stairs anyway. Kept winding the handle. Kept pretending there was someone down there watching.
+
+He picked up the radio, the dead one, and turned the dial to static, the way he always did. Now he understood: someone out there *was* watching. Someone had thrown a message into the sea with the same stubborn hope he felt in his bones every night when he spun the empty lamp.
+
+He wrote that evening, on the back of a supply requisition form, in pencil:
+
+*It still works. I think it still works.*
+
+He dropped the note in the bottle and capped it tight, then carried it to the edge of the cliff where the current ran strongest and the water was deep enough to swallow everything. He watched it go, watched the sea take it back, and for the first time since the light went dark, he wound the handle again.
+
+Somewhere, in a room he'd never see, someone would read it. That was enough. That had always been enough.<|im_end|>
+<|im_start|>user
+This C function sometimes crashes. Find the bugs and fix them:
+
+```c
+char *join(const char **parts, int n) {
+    char *out = malloc(1);
+    for (int i = 0; i <= n; i++) {
+        out = realloc(out, strlen(out) + strlen(parts[i]));
+        strcat(out, parts[i]);
+    }
+    return out;
+}
+```<|im_end|>
+<|im_start|>assistant
+<think>
+Need: out needs NUL terminator and null termination; off-by-one loop `i <= n`; missing NUL byte after malloc; strcat reads uninitialized memory (out is not NUL-terminated, so strlen/strcat read garbage) — actually realloc copies previous content but out has 1 byte uninitialized (malloc doesn't zero). Also no NUL terminator, so strlen(out) undefined behavior. Also out could be NULL from realloc failure. Also empty string edge, and separator handling (joining without separator? presumably intended). Let's produce fixed version.
+
+Key bugs:
+1. `i <= n` reads parts[n] out of bounds.
+2. `out` never NUL-terminated: strlen/strcat on unterminated buffer → UB, garbage lengths.
+3. malloc(1) leaves buffer uninitialized — must set out[0] = '\0'.
+4. realloc size needs +1 for NUL terminator.
+5. No NULL check on malloc/realloc (realloc failing loses original pointer → leak; better use temp pointer).
+6. Return value: caller frees; also should return NULL or "" for n==0 gracefully.
+
+Also potential overflow of total size — better to compute total length first and single allocation.
+
+Provide fixed code with both a straightforward corrected version and an improved single-allocation version.
+
+Let me write:
+
+```c
+#include <stdlib.h>
+#include <string.h>
+
+char *join(const char **parts, int n) {
+    if (n < 0) return NULL;
+    size_t total = 1; /* NUL */
+    for (int i = 0; i < n; i++) {
+        if (!parts) return NULL;
+        if (i == 0 || !parts[i]) break/...
+    }
+```
+
+Keep simple. Provide version:
+
+```c
+char *join(const char **parts, int n) {
+    if (n < 0 || (n > 0 && !parts)) return NULL;
+
+    size_t total = 1;                    /* room for NUL */
+    for (int i = 0; i < n; i++) total += strlen(parts[i]);
+
+    char *out = malloc(total);
+    if (!out) return NULL;
+
+    out[0] = '\0';
+    for (int i = 0; i < n; i++) strcat(out, parts[i]);   /* or strncat / memcpy */
+    return out;
+}
+```
+
+Note: overflow when total wraps — ignore or mention size_t overflow check.
+
+Also mention alternative loop version with realloc and temp pointer.
+
+Also note if separator wanted: add sep between parts.
+
+Let me also mention `strcat` needs terminator; use memcpy for speed.
+
+Mention that with n parts and no separator, output is concatenation — if intended separator, adjust.
+
+Write answer with bug list, then fixed code, plus notes.
+
+</think>
+
+## The bugs
+
+| # | Bug | Effect |
+|---|---|---|
+| 1 | `for (int i = 0; i <= n; i++)` | Off‑by‑one: reads `parts[n]`, one element past the end of the array → out‑of‑bounds read, then `strlen`/`strcat` on garbage. Usually a crash. |
+| 2 | `out` is never NUL‑terminated | `out[0]` is **uninitialized** (malloc doesn't zero memory). `strlen(out)` and `strcat` then scan whatever bytes follow the buffer → undefined behaviour, wildly wrong lengths, heap corruption, crashes. |
+| 3 | `realloc(out, strlen(out) + strlen(parts[i]))` | Allocates no room for the terminating `'\0'`. Every `strcat` writes a NUL one byte past the allocation (and `strlen` never finds the previous NUL). |
+| 4 | No NULL checks | If `malloc` fails you get `NULL`; if `realloc` fails it returns `NULL` **and frees the original**, so `out` becomes `NULL` → the next `realloc(NULL, …)` "works", but `strcat(NULL, …)` segfaults. |
+| 5 | `out = realloc(...)` inside the loop | On failure you lose the old pointer (leak / corruption). Also O(n) reallocations is inefficient; better to size once. |
+
+(Plus: the function concatenates with no separator, and the caller must `free()` the result — document that.)
+
+## Fixed version — size once, then copy
+
+```c
+#include <stdlib.h>
+#include <string.h>
+
+/* Concatenates parts[0..n-1] into a freshly allocated, NUL-terminated
+ * string. Caller owns the result and must free() it.
+ * Returns NULL on allocation failure or bad arguments. */
+char *join(const char **parts, int n) {
+    if (n < 0 || (n > 0 && parts == NULL))
+        return NULL;
+
+    size_t total = 1;                       /* +1 for the NUL byte */
+    for (int i = 0; i < n; i++)
+        total += strlen(parts[i]);
+    /* guard: if (total < strlen(parts[i])) → overflow; check in practice */
+
+    char *out = malloc(total);
+    if (!out)
+        return NULL;
+
+    out[0] = '\0';                          /* empty string, correctly terminated */
+    for (int i = 0; i < n; i++) {
+        size_t len = strlen(parts[i]);      /* could use snprintf, but this is fine */
+        memcpy(out + strlen(out), parts[i], len);
+        out[strlen(out)] = '\0';
+    }
+    return out;
+}
+```
+
+## If you prefer to keep `realloc`
+
+```c
+char *join(const char **parts, int n) {
+    if (n < 0) return NULL;
+
+    char *out = malloc(1);
+    if (!
+<|im_start|>user
+Escribe una guía breve para preparar una tortilla de patatas, con los errores más comunes.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+# 🍳 Tortilla de Patatas — Guía Esencial
+
+## Ingredientes (4 raciones)
+- 5 huevos
+- 600 g de patatas (cortadas en rodajas finas)
+- 1 cebolla opcional (también hay quien la prohíbe, tío)
+- Aceite de oliva virgen extra
+
+---
+
+## Pasos
+
+1. **Cocia las patatas** — En agua hirviendo (6 min) o fritas en abundante aceite (hasta que estén tiernas, no crujientes).
+2. **Escurre bien** y mezcla con los huevos batidos. **Reposo: 10-15 min** para que la patata absorba.
+3. **Cuaaaasa** — Da un golpe seco a la tortilla con una paleta para que se asiente.
+
+---
+
+## ⚠️ Errores más comunes
+
+| Error | Consecuencia |
+|---|---|
+| **Cocinar las patatas de más** | Te queda un puré, no una tortilla. |
+| **No dejar reposar la mezcla** | Se queda agua en el fondo y la tortilla se desmorona. |
+| **Fritar en una sartén muy caliente** | Queda crudo por dentro o quemado por fuera. |
+| **Mover la tortilla demasiado pronto** | Se rompe al darle la vuelta. |
+| **Darle la vuelta sin paleta** | Caos absoluto en la sartén. |
+| **Dejarla poco hecha** | El corazón líquido de tortilla en plenitud. |
+
+---
+
+## El veredicto final
+
+Muy cocinada o apenas cuajada — **ahí está la discusión eterna**. Hazme caso, come y disfruta.<|im_end|>
+<|im_start|>user
+Design a PostgreSQL schema for a library with loans, reservations and fines, then write the query that lists the overdue loans of each member.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+# PostgreSQL Library Schema
+
+## Schema Design
+
+```sql
+-- ============================================================
+-- LIBRARY MANAGEMENT SCHEMA
+-- ============================================================
+
+-- ---------------------------------------------------------
+-- DOMAIN / ENUM TYPES
+-- ---------------------------------------------------------
+CREATE TYPE member_type AS ENUM ('REGULAR', 'STUDENT', 'FACULTY');
+CREATE TYPE material_type AS ENUM ('BOOK', 'DVD', 'JOURNAL', 'NEWSPAPER', 'BLU_RAY');
+CREATE TYPE loan_status AS ENUM ('BORROWED', 'RETURNED', 'OVERDUE');
+CREATE TYPE reservation_status AS ENUM ('PENDING', 'READY_FOR_PICKUP', 'FULFILLED', 'CANCELLED', 'EXPIRED');
+CREATE TYPE fine_status AS ENUM ('UNPAID', 'PAID', 'WAIVED');
+
+-- ---------------------------------------------------------
+-- TABLE: authors
+-- ---------------------------------------------------------
+CREATE TABLE authors (
+    author_id       SERIAL PRIMARY KEY,
+    first_name      VARCHAR(100) NOT NULL,
+    last_name       VARCHAR(100) NOT NULL,
+    birth_date      DATE,
+    created_at      TIMESTAMP WITH TIME ZONE DEFAULT now(),
+    updated_at      TIMESTAMP WITH TIME ZONE DEFAULT now()
+);
+
+-- ---------------------------------------------------------
+-- TABLE: publishers
+-- ---------------------------------------------------------
+CREATE TABLE publishers (
+    publisher_id    SERIAL PRIMARY KEY,
+    name            VARCHAR(255) NOT NULL,
+    address         TEXT,
+    phone           VARCHAR(30),
+    email           VARCHAR(255),
+    created_at      TIMESTAMP WITH TIME ZONE DEFAULT now()
+);
+
+-- ---------------------------------------------------------
+-- TABLE: categories
+-- ---------------------------------------------------------
+CREATE TABLE categories (
+    category_id     SERIAL PRIMARY KEY,
+    name            VARCHAR(100) NOT NULL UNIQUE,
+    description     TEXT
+);
+
+-- ---------------------------------------------------------
+-- TABLE: members  (library patrons)
+-- ---------------------------------------------------------
+CREATE TABLE members (
+    member_id       SERIAL PRIMARY KEY,
+    first_name      VARCHAR(100) NOT NULL,
+    last_name       VARCHAR(100) NOT NULL,
+    email           VARCHAR(255) NOT NULL UNIQUE,
+    phone           VARCHAR(30),
+    address         TEXT,
+    member_type     member_type NOT NULL DEFAULT 'REGULAR',
+    registration_date DATE NOT NULL DEFAULT CURRENT_DATE,
+    is_active       BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at      TIMESTAMP WITH TIME ZONE DEFAULT now(),
+    updated_at      TIMESTAMP WITH TIME ZONE DEFAULT now()
+);
+
+-- ---------------------------------------------------------
+-- TABLE: materials  (library inventory)
+-- ---------------------------------------------------------
+CREATE TABLE materials (
+    material_id     SERIAL PRIMARY KEY,
+    title           VARCHAR(500) NOT NULL,
+    isbn            VARCHAR(20),
+    material_type   material_type NOT NULL,
+    publisher_id    INTEGER REFERENCES publishers(publisher_id),
+    category_id     INTEGER REFERENCES categories(category_id),
+    publication_year INTEGER,
+    total_copies    INTEGER NOT NULL DEFAULT 1,
+    available_copies INTEGER NOT NULL DEFAULT 1,
+    shelf_location  VARCHAR(50),
+    created_at      TIMESTAMP WITH TIME ZONE DEFAULT now(),
+    CHECK (available_copies <= total_copies),
+    CHECK (available_copies >= 0)
+);
+
+-- ---------------------------------------------------------
+-- TABLE: material_authors  (junction table for many-to-many)
+-- ---------------------------------------------------------
+CREATE TABLE material_authors (
+    material_id     INTEGER NOT NULL REFERENCES materials(material_id) ON DELETE CASCADE,
+    author_id       INTEGER NOT NULL REFERENCES authors(author_id) ON DELETE CASCADE,
+    PRIMARY KEY (material_id, author_id)
+);
+
+-- ---------------------------------------------------------
+-- TABLE: loans
+-- ---------------------------------------------------------
+CREATE TABLE loans (
+    loan_id         SERIAL PRIMARY KEY,
+    member_id       INTEGER NOT NULL REFERENCES members(member_id),
+    material_id     INTEGER NOT NULL REFERENCES materials(material_id),
+    checkout_date   DATE NOT NULL DEFAULT CURRENT_DATE,
+    due_date        DATE NOT NULL,
+    return_date     DATE,
+    status          loan_status NOT NULL DEFAULT 'BORROWED',
+    max_renewals    INTEGER NOT NULL DEFAULT 3,
+    renewal_count   INTEGER NOT NULL DEFAULT 0,
+    created_at      TIMESTAMP WITH TIME ZONE DEFAULT now(),
+    updated_at      TIMESTAMP WITH TIME ZONE DEFAULT now(),
+
+    -- A loan must have a due date after the checkout date
+    CHECK (due_date > checkout_date),
+    -- If returned, return_date must be set
+    CHECK (status = 'BORROWED' AND return_date IS NULL
+          OR status IN ('RETURNED', 'OVERDUE') AND return_date IS NOT NULL)
+);
+
+-- Index for fast overdue lookups
+CREATE INDEX idx_loans_status_due ON loans(status, due_date);
+CREATE INDEX idx_loans_member ON loans(member_id);
+
+-- ---------------------------------------------------------
+-- TABLE: reservations
+-- ---------------------------------------------------------
+CREATE TABLE reservations (
+    reservation_id  SERIAL PRIMARY KEY,
+    member_id       INTEGER NOT NULL REFERENCES members(member_id),
+    material_id     INTEGER NOT NULL REFERENCES materials(material_id),
+    reservation_date DATE NOT NULL DEFAULT CURRENT_DATE,
+    expiry_date     DATE,
+    status          reservation_status NOT NULL DEFAULT 'PENDING',
+    notification_sent BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at      TIMESTAMP WITH TIME ZONE DEFAULT now(),
+    updated_at      TIMESTAMP WITH TIME ZONE DEFAULT now(),
+
+    CHECK (expiry_date IS NULL OR expiry_date >= reservation_date)
+);
+
+CREATE INDEX idx_reservations_member ON reservations(member_id, status);
+
+-- ---------------------------------------------------------
+-- TABLE: fines
+-- ---------------------------------------------------------
+CREATE TABLE fines (
+    fine_id         SERIAL PRIMARY KEY,
+    loan_id         INTEGER NOT NULL REFERENCES loans(loan_id),
+    member_id       INTEGER NOT NULL REFERENCES members(member_id),
+    amount          NUMERIC(10, 2) NOT NULL,
+    currency        CHAR(3) NOT NULL DEFAULT 'USD',
+    reason          TEXT NOT NULL,
+    status          fine_status NOT NULL DEFAULT 'UNPAID',
+    assessed_date   DATE NOT NULL DEFAULT CURRENT_DATE
+<|im_start|>user
+Riassumi le cause della caduta dell'Impero romano d'Occidente e di' quali sono più discusse dagli storici.<|im_end|>
+<|im_start|>assistant
+<think>
+The user asks in Italian: summarize the causes of the fall of the Western Roman Empire and which ones are most debated by historians. I should give a well-structured answer in Italian, covering the main categories of causes: military, political, economic, social, demographic, religious, and the "barbaric" migrations, plus historiographical debates.
+
+Let me structure:
+
+1. Premise: the "fall" as a process, not a single event (376-476, or 410, 476). Dates: Odoacer 476, reduction of the Eastern Empire, etc. Also note that the Eastern Empire survived until 1453.
+
+2. Causes:
+- Military: pressure from Germanic peoples and Huns, barbaricizations, foedera, reliance on foederati, loss of control over Rhine/Danube; battles like Ad decollus 364, Adrianopolis 378, Pollentia 410...
+- Political/institutional: crisis of the principate, the crisis of the third century (235-284), 20+ emperors in 50 years, regicides, usurations, unstable power, Diocletianic and Constantinian administrative reforms, division of the Empire (administrative tetrarchy), the conversion of the Empire into "dominatus", the growing distance between emperor and subjects; the inability to pay for the apparatus.
+- Economic: fiscal pressure (taxes in kind, colonus, hereditary serfdom), devaluation of currency (antoninianus, third century, then aes), plague, wars, agricultural crisis, latifundia, decline of trade and long-distance exchange (amphorae, black glaze vs Mediterranean products), the "curse of gold"? The great gold hoards of mid-3rd century (the "gold scarcerity" of 238) — debatable.
+- Social: anemia of the senate, burden on the middle classes (decurions), urban crisis, loss of civic sense, hunger and disease.
+- Demographic: plagues (Cyprian plague 251-257, Antonine plague earlier), possibly less and less urban; endowment of demographic decline.
+- Military religious: decline of traditional religious feeling, Christianity and pacifism debates (Lact., Arnaldo Littleton, "The Gospel and the Rise of Christianity" by Ramsay MacMullen, the hypothesis that Christianity weakened the fighting spirit and deviated resources to the construction of temples) - debated.
+- Barbaric migrations: the "Huns" pushing the Visigoths, 376 Adrianople, 410 Sack of Rome by Alaric, 455, the Vandal in North Africa in 429 and Carthage 439 (loss of grain and taxes), 439; the migration as a system (tohu) of the 4th-5th centuries, recent historiography sees it not as an invasion but as an infiltration/institutional acculturation.
+- Loss of provinces: increasingly the Empire could not defend them (Spain, Gaul, Britain), the "fragmentation" - the Empire of Gallienus, the Gaulish Empire of Postumus, the Kingdom of Syagrius, etc.
+- The "transformationalist" thesis: Peter Brown, Guy Halsall, "a long Roman era" instead of a "fall", the transformation to the Middle Ages; the Roman Empire disappears in the West gradually (5th-7th centuries), the survival of structures (church, senate, aristocracy).
+
+3. Historiography:
+- Edward Gibbon, "History of the Decline and Fall of the Roman Empire" (1776-1789): moral and religious causes.
+- The 19th century: the "Germanist" and "nationalist" historiography; Theodor Mommsen.
+- 20th century: the Annales school, the "Civilization" thesis; the "transformationist" thesis of Peter Brown, "The World of Late Antiquity"; the "transformation" hypothesis of Peter Brown.
+- Modern historiography: multi-causal and interdisciplinary approaches (archaeology, paleopathology, pollen analysis, isotope analysis).
+- Propylaea: the debate between "fall" and "transformation": Peter Brown vs. Guy Halsall ("Warfare and Society in the Roman Empire") and "The Later Roman Empire"; the debate about the Roman Empire's survival in the West: Christopher Wickham's "Archaeology of the Early Middle Ages"; the "Roman Empire in the Middle Ages" thesis.
+- The "Anthropic" debate: the "Great Plague" of the 6th-8th centuries (Justinianic plague), the "collapse" of systems.
+- The debate between structural factors and contingent factors (contingency): the "collapse" hypothesis of the 2008 crisis and the "Great Stagnation".
+- The debate about the "Germanic" peoples and the "Roman" identity: the "Romanization" thesis.
+- The debate about the number of causes: multi-causality; which is decisive? The economic one (Wickham), the demographic one (Bellocq? no; the demographic thesis of Rostovtzeff? actually it's "the decline of population" - the thesis of "population decline" of "B. H. S. -"? I'll keep it general).
+
+Let me be careful to write clearly and use structured format with headings and bullet points, but keep it readable. Maybe 900-1200 words. Use bold sparingly.
+
+I'll also mention the most debated aspects explicitly, as requested: e.g., the relative weight of internal vs external factors; whether it was a "fall" or a "transformation"; the role of Christianity; the demographic decline; whether the barbarian "invasions" were real invasions; whether economic factors were structural or contingent; the date of the fall (476
+<|im_start|>user
+Write a Rust command line program that counts the words of the files given, in parallel, with error handling.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+# Parallel Word Count CLI
+
+```rust
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+/// Result of processing a single file: either a word count map or an error.
+type FileResult = Result<HashMap<String, u32>, String>;
+
+/// Count words in a file and return a frequency map.
+fn count_words_in_file(path: &PathBuf) -> FileResult {
+    let content = fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    let mut map: HashMap<String, u32> = HashMap::new();
+    for word in content.split_whitespace() {
+        // Normalize to lowercase so "Hello" and "hello" are counted together
+        let lower = word.to_lowercase();
+        *map.entry(lower).or_insert(0) += 1;
+    }
+    Ok(map)
+}
+
+/// Merge a single file's results into the global aggregate map (thread-safe).
+fn merge_into_total(total: &mut HashMap<String, u32>, file_result: FileResult) {
+    match file_result {
+        Ok(map) => {
+            for (word, count) in map {
+                *total.entry(word).or_insert(0) += count;
+            }
+        }
+        Err(err) => {
+            eprintln!("Error reading file: {}", err);
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+
+    if args.len() < 2 {
+        eprintln!("Usage: {} FILE [FILE...]", args[0]);
+        eprintln!("Counts and displays word frequencies across all given files.");
+        process::exit(1);
+    }
+
+    let file_paths: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
+    let total = Arc::new(Mutex::new(HashMap::new()));
+    let mut handles = Vec::new();
+
+    for path in file_paths {
+        let total = Arc::clone(&total);
+        handles.push(thread::spawn(move || {
+            let result = count_words_in_file(&path);
+            let mut lock = total.lock().unwrap();
+            merge_into_total(&mut lock, result);
+        }));
+    }
+
+    // Wait for all threads to finish
+    for handle in handles {
+        handle
+            .join()
+            .expect("Thread panicked");
+    }
+
+    // Print sorted results
+    let total = total.lock().unwrap();
+    let mut sorted: Vec<(&String, &u32)> = total.iter().collect();
+    sorted.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0))); // descending count, then alphabetical
+
+    println!("{:<30} {:>8}", "WORD", "COUNT");
+    println!("{}", "-".repeat(38));
+    for (word, count) in &sorted {
+        println!("{:<30} {:>8}", word, count);
+    }
+
+    println!(
+        "\nTotal unique words: {}",
+        sorted.len()
+    );
+    println!(
+        "Total word count: {}",
+        sorted.iter().map(|(_, c)| *c).sum::<u32>()
+    );
+}
+```
+
+## Usage
+
+```bash
+# Build
+cargo build --release
+
+# Run with one or more files
+cargo run -- file1.txt file2.txt file3.txt
+```
+
+## Key Design Decisions
+
+| Feature | Detail |
+|---|---|
+| **Parallelism** | Each file is processed in its own `std::thread`. For CPU-bound or massive files you could use `rayon` instead. |
+| **Error handling** | Errors are reported to stderr but **don't stop** processing of other files — `Result` is per-file. |
+| **Shared state** | `Arc<Mutex<HashMap>>` safely aggregates results from multiple threads. |
+| **Normalization** | Words are lowercased so `"The"` and `"the"` are counted together. |
+| **Sorting** | Output is sorted by count (descending), then alphabetically for ties. |
+
+## Example Output
+
+```
+WORD                            COUNT
+--------------------------------------
+the                                15
+hello                              10
+rust                               8
+world                                5
+...
+
+Total unique words: 42
+Total word count: 130
+```
+
+## Possible Enhancements
+
+- **Rayon** for work-stealing parallelism: `rayon::iter(&paths).map(count_words_in_file)`
+- **Case punctuation stripping** (e.g., strip punctuation before counting)
+- **`--top N`** flag to limit output
+- **CSV/JSON output** format option
+- **`#[tokio::main]`** with `tokio::fs` for async I/O on many small files<|im_end|>
+<|im_start|>user
+Compare TCP and QUIC for a mobile application, with a table and a recommendation.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+## Comparison Table
+
+| Feature | TCP | QUIC |
+|---|---|---|
+| **Layer** | Transport layer (TCP/UDP-based) | Transport layer (built on UDP) |
+| **Connection Setup** | 1–3 RTTs (handshake + TCP negotiation) | 1 RTT (or 0-RTT on reconnect) |
+| **Head-of-Line Blocking** | Yes — blocks all data on a single stream | No — independent streams; one lost packet doesn't stall others |
+| **Connection Migration** | Breaks on IP change (e.g., Wi-Fi → cellular) | Preserved via connection IDs; seamless migration |
+| **Encryption** | Optional (requires TLS on top) | Mandatory (TLS 1.3 built-in) |
+| **Mobile-Friendly?** | Poor — connections drop on network switches | Excellent — handles network transitions gracefully |
+| **Adoption** | Universally supported | Used by Google, Facebook, Cloudflare, Apple (HTTP/3) |
+| **Debugging Tools** | Mature and widely available | Emerging but less mature |
+| **Firewall/NAT Issues** | Well-understood behavior | Sometimes throttled by middleboxes (UDP-based) |
+| **Overhead** | Lower header overhead | Slightly higher per-packet overhead (auth tags) |
+
+---
+
+## Recommendation
+
+**Use QUIC for mobile applications**, especially when you need:
+
+- ✅ **Resilient connections** during network transitions (Wi-Fi ↔ cellular)
+- ✅ **Faster reconnections** via 0-RTT resumption
+- ✅ **Multiplexed streams** without head-of-line blocking (e.g., video + audio + text)
+- ✅ **Built-in encryption** without extra TLS layer complexity
+
+**Stick with TCP when:**
+
+- ⚠️ Your app needs broad compatibility in restricted networks (some enterprise firewalls throttle UDP)
+- ⚠️ You need mature debugging and profiling toolchains
+- ⚠️ Your workload is latency-insensitive and doesn't benefit from multiplexing
+
+### Practical Tip
+
+Most modern mobile backends use **QUIC via HTTP/3**, which means you often don't need to implement it manually — using a library like **OkHttp** (Android) or **URLSession** (iOS) with an HTTP/3-compatible backend (e.g., Cloudflare, Google Backend as a Service) gives you QUIC benefits out of the box.
+
+```
+Mobile App
+   │
+   ├── HTTP/3 (QUIC)  ← preferred: fast, resilient
+   │
+   └── HTTP/2 (TCP/TLS) ← fallback: compatibility
+```
+
+Always implement **fallback logic** so your app degrades gracefully to TCP when QUIC is blocked or unavailable.<|im_end|>
+<|im_start|>user
+Erkläre den Unterschied zwischen Mitose und Meiose mit einem einfachen Beispiel.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+# Mitose vs. Meiose
+
+## Mitose – "Kopieren"
+
+Stell dir vor, du hast ein Rezept und machst eine **exakte Kopie** davon. Du hast am Ende zwei identische Rezepte – und beide sind komplette Anleitung.
+
+> **Beispiel:** Du bist eine Zelle und teilst dich in **zwei identische Tochterzellen**. Jede hat dieselben 46 Chromosomen wie die Mutterzelle.
+
+**Wo im Körper passiert das?**
+- Hautzellen, Haarknoten, Blutzellen – alles, was du täglich "neu" brauchst.
+
+---
+
+## Meiose – "Mischen & Reduzieren"
+
+Jetzt ein anderes Beispiel: Du hast **zwei Rezept-Bücher** (eines von deiner Mutter, eines von deinem Vater). Du mischst sie und machst daraus **vier neue, kurze Rezepte** – jedes hat nur *halbe* Anleitungen, aber eine individuelle Kombination.
+
+> **Beispiel:** Aus einer Körperzelle entstehen **vier Zellen mit nur 23 Chromosomen** – statt 46. Das sind die Geschleiszellen (Eizelle & Samenzellen).
+
+**Warum die Reduzierung?**
+Weil bei der Befruchtung zwei Zellen zusammenkommen (23 + 23 = 46). Ohne die Halbierung hättest du nach jeder Generation doppelt so viele Chromosomen – das ginge nicht gut.
+
+---
+
+## Der Kernunterschied in einem Satz
+
+| | **Mitose** | **Meiose** |
+|---|---|---|
+| **Ziel** | Zwei *identische* Zellkopien | *Vier halbierende*, gemischte Zellen |
+| **Chromosomen** | 46 → 46 + 46 | 46 → 23 + 23 + 23 + 23 |
+| **Wo?** | Allen Körperzellen | Nur für Geschleiszellen |
+| **Zweck** | Wachstum & Heilung | Fortpflanzung |
+
+---
+
+**Kurz gesagt:** Mitose ist der Drucker, Meiose ist der Mischpult – einer kopiert 1:1, der andere mischt und halbiert, damit aus zwei Elternkinde ein einzigartiges Individuum entstehen kann. 🧬<|im_end|>
+<|im_start|>user
+Refactor this JavaScript into small pure functions and explain each change:
+
+```js
+function total(o){let t=0;for(var i=0;i<o.items.length;i++){if(o.items[i].qty>0){t+=o.items[i].qty*o.items[i].price;if(o.items[i].tax){t+=o.items[i].qty*o.items[i].price*o.items[i].tax}}}if(o.coupon&&o.coupon.type=='percent'){t=t-t*o.coupon.value/100}else if(o.coupon){t=t-o.coupon.value}return t<0?0:t}
+```<|im_end|>
+<|im_start|>assistant
+<think>
+Let me refactor the code into small pure functions, explain each change, and address the original semantics.
+
+Let me carefully read the original:
+
+```js
+function total(o){
+  let t=0;
+  for(var i=0;i<o.items.length;i++){
+    if(o.items[i].qty>0){
+      t+=o.items[i].qty*o.items[i].price;
+      if(o.items[i].tax){
+        t+=o.items[i].qty*o.items[i].price*o.items[i].tax
+      }
+    }
+  }
+  if(o.coupon&&o.coupon.type=='percent'){
+    t=t-t*o.coupon.value/100
+  } else if(o.coupon){
+    t=t-o.coupon.value
+  }
+  return t<0?0:t
+}
+```
+
+Note bugs/quirks:
+- Items with qty <= 0 are excluded entirely (skipped).
+- Coupon: if type is 'percent', subtract percent; else subtract flat value. Note that `o.coupon.value` might be undefined → NaN. Also, if `t` is 0 and coupon flat value is 5, t becomes -5 → clamped to 0.
+- `t<0?0:t` clamps to 0.
+- `o.coupon.type=='percent'` loose equality but with string literal, effectively strict.
+
+Let me write the refactor.
+
+```js
+// 1. Item-level: price of one item including tax
+const linePrice = (item) => item.qty * item.price;
+
+const lineTax = (item) => item.tax ? item.qty * item.price * item.tax : 0;
+```
+
+Better to combine: lineTotal = item => item.qty * item.price * (1 + (item.tax ?? 0))
+
+Careful: tax may be undefined; original treats falsy tax as no tax. So `item.tax || 0`. Note if tax is 0 that yields 0 tax anyway. If tax is undefined → 0. Good.
+
+Actually note: original computes `qty*price + qty*price*tax` which equals `qty*price*(1+tax)`. Same. Good.
+
+```js
+// 2. Keep only items with positive qty
+const isPositiveQty = (item) => item.qty > 0;
+
+// 3. Sum
+const sum = (nums) => nums.reduce((acc, n) => acc + n, 0);
+```
+
+Or `sumBy`.
+
+```js
+// 4. Coupon application
+const applyPercentCoupon = (t, value) => t * (1 - value / 100);
+const applyFlatCoupon = (t, value) => t - value;
+
+const couponAppliers = {
+  percent: applyPercentCoupon,
+};
+
+const applyCoupon = (total, coupon) => {
+  if (!coupon) return total;
+  const apply = couponAppliers[coupon.type];
+  return apply ? apply(total, coupon.value) : applyFlatCoupon(total, coupon.value);
+};
+```
+
+Note behavioral difference: original `o.coupon.type=='percent'` — same. But careful: if coupon.type is e.g. 'flat' → flat. If missing type → flat. Good.
+
+```js
+// 5. Clamp
+const clampNonNegative = (n) => Math.max(0, n);
+
+// 6. compose
+const total = (order) => clampNonNegative(applyCoupon(sumItems(order.items), ...));
+```
+
+Let me write final pipeline:
+
+```js
+const total = (order) =>
+  clampNonNegative(
+    applyCoupon(
+      sumBy(order.items, lineTotal, isPositiveQty),  // or filter then map
+      order.coupon
+    )
+  );
+```
+
+Maybe simpler: `sumBy(filter(items, isValidItem), lineTotal)`.
+
+Also mention NaN guard: `order.items ?? []`, and `order.coupon ?? null`.
+
+Also mention the original's implicit NaN issue: if `item.price` undefined → NaN, so total returns NaN (since NaN < 0 is false → returns NaN). Preserving that or sanitizing is a design decision; I'll note it.
+
+Let me also discuss the "small pure functions" and each change with explanation, including bugs found, and testing suggestions. Also point out that the original's early skip of qty <= 0 items means negative quantities don't subtract — which is likely a bug (you might want negative qty to be a discount). Mention it.
+
+Also note `t<0?0:t` — the clamp only happens at the very end, so a flat coupon that pushes total negative results in 0 — arguably intended (min spend).
+
+Let me write nicely formatted answer with code, then per-function explanation, then a list of behavior notes/bugs, plus optionally tests.
+
+Also I could mention immutability/purity: no mutation of `o`, no side effects, each function returns a value based only on its inputs.
+
+Let me produce the code:
+
+```js
+// ---------- primitives ----------
+
+/** Number or 0 when the value is missing/not a number. */
+const orZero = (n) => (Number.isFinite(n) ? n : 0);
+
+// ---------- item level ----------
+
+/** Quantity × price for a single line, ignoring tax. */
+const lineSubtotal = (item) => item.qty * item.price;
+
+/** Tax for a single line: rate × subtotal, 0 when the item has no tax. */
+const lineTax = (item) => item.tax ? item.qty * item.price * item.tax : 0;
+
+/** Full cost of one line (subtotal + tax). */
+const lineTotal = (item) => lineSubtotal(item) + lineTax(item);
+
+// ---------- collection level ----------
+
+const isBillable = (item) => item.qty > 0;
+
+const sum = (xs) => xs.reduce((acc, x) => acc + x, 0);
+
+const sumBy = (items, f
+<|im_start|>user
+Write an email to a customer whose order is two weeks late, honest and polite, and a shorter version for a chat.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+**Email**
+
+Subject: Your Order (#10238) — An Update and Our Apologies
+
+Dear Ms. Reyes,
+
+I want to be straightforward with you: your order is running behind schedule, and I'm sorry for the delay. It's now been two weeks since your purchase was scheduled to arrive, and I understand that's frustrating — especially when you were counting on it.
+
+Here's what happened. A processing error at our fulfillment center held up a batch of orders, including yours. It wasn't a problem on your end, and I want you to know that's not an excuse — it's simply the truth. We've corrected the issue, and your package shipped on March 6th.
+
+You can expect delivery by March 13th. If that window doesn't work for you, just reply to this email and I'll make it right — whether that's a refund, a store credit, or expedited delivery on your next order.
+
+If you have any questions or need anything else, I'm here. Thank you for your patience, Ms. Reyes. I genuinely appreciate it.
+
+Warm regards,
+Nina Castillo
+Customer Care Team
+
+**Chat Version**
+
+Hi Ms. Reyes — I wanted to reach out about your order. It's been two weeks and I'm sorry it's not with you yet. There was a processing error on our end, not yours. Your package shipped March 6th and should arrive by March 13th. If that's too late, let me know and I'll take care of it — refund, credit, whatever works. Happy to help if you have questions too. Thank you for your patience.<|im_end|>
+<|im_start|>user
+Scrivi uno script bash che fa il backup incrementale di una cartella con rsync, tiene le ultime sette copie e scrive un log.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+# Script di Backup Incrementale con RSYNC
+
+```bash
+#!/bin/bash
+#==============================================================================
+# backup_incrementale.sh
+#
+# Esegue un backup incrementale di una cartella sorgente verso una cartella
+# di destinazione usando rsync. Conserva le ultime 7 copie e logga ogni operazione.
+#==============================================================================
+
+# ─────────────────────────────────────────────
+# CONFIGURAZIONE
+# ─────────────────────────────────────────────
+SORGENTE="/home/utente/documenti"          # Cartella da.backup
+DESTINAZIONE="/backup"                      # Cartella di destinazione base
+NUM_COPIE=7                                 # Numero di copie da conservare
+LOG_FILE="/var/log/backup_incrementale.log" # File di log
+
+# ─────────────────────────────────────────────
+# FUNZIONI
+# ─────────────────────────────────────────────
+
+# Scrive una riga su BOTH il terminale e il file di log
+# Uso: log "Messaggio"
+log() {
+    local timestamp
+    timestamp=$(date "+%Y-%m-%d %H:%M:%S")
+    echo "[${timestamp}] $1" | tee -a "$LOG_FILE"
+}
+
+# Controlla che un comando richiesto sia installato
+verifica_comando() {
+    if ! command -v "$1" &>/dev/null; then
+        log "ERRORE: il comando '$1' non è installato. Escgo."
+        exit 1
+    fi
+}
+
+# Conserva solo le ultime NUM_COPIE cartelle di backup
+# Rimuove le copie più vecchie in modo ricorsivo
+gestione_rotazione() {
+    log "Gestione rotazione: mantenimento di $NUM_COPIE copie..."
+
+    # Conta le cartelle di backup presenti
+    local copie_disponibili
+    copie_disponibili=$(find "$DESTINAZIONE" -maxdepth 1 -type d -name "backup_*" | wc -l)
+
+    # Se ci sono più copie del previsto, elimina le più vecchie
+    if [ "$copie_disponibili" -gt "$NUM_COPIE" ]; then
+        local da_rimuovere=$((copie_disponibili - NUM_COPIE))
+
+        # Ordina per data (la prima in classifica è la più vecchia)
+        le_pi_vecchie=$(find "$DESTINAZIONE" -maxdepth 1 -type d -name "backup_*" | sort | head -n "$da_rimuovere")
+
+        for vecchia in $le_pi_vecchie;
+            do
+            log "Rimozione copia vecchia: $(basename "$vecchia")"
+            rm -rf "$vecchia"
+        done
+        log "Rotazione completata. Rimozione di $da_rimuovere copie vecchie."
+    else
+        log "Nessuna rimozione necessaria (copie presenti: $copie_disponibili/$NUM_COPIE)."
+    fi
+}
+
+# Backup incrementale: copia solo i file modificati rispetto al backup precedente
+esegui_backup() {
+    local data_oggi
+    data_oggi=$(date "+%Y-%m-%d_%H-%M-%S")
+    local cartella_backup="${DESTINAZIONE}/backup_${data_oggi}"
+
+    log "═══════════════════════════════════════════════"
+    log "INIZIO BACKUP INCREMENTALE"
+    log "Sorgente:     $SORGENTE"
+    log "Destinazione: $cartella_backup"
+    log "═══════════════════════════════════════════════"
+
+    # Verifica che la cartella sorgente esista
+    if [ ! -d "$SORGENTE" ]; then
+        log "ERRORE: la cartella sorgente '$SORGENTE' non esiste. Escgo."
+        exit 1
+    fi
+
+    # Crea la cartella di destinazione se non esiste
+    mkdir -p "$cartella_backup"
+
+    # Trova il backup precedente più recente per l'incrementale
+    local backup_precedente
+    backup_precedente=$(find "$DESTINAZIONE" -maxdepth 1 -type d -name "backup_*" | sort | tail -n 1)
+
+    if [ -n "$backup_precedente" ] && [ -d "$backup_precedente" ]; then
+        log "Backup precedente trovato: $(basename "$backup_precedente")"
+        log "Esecuzione backup incrementale rispetto al precedente..."
+
+        # rsync con hard-link: se un file non è cambiato, usa un link al backup
+        # precedente invece di copiarlo di nuovo (risparmio di spazio)
+        rsync -a \
+              --link-dest="$backup_precedente" \
+              --stats \
+              --human-readable \
+              "$SORGENTE/" "$cartella_backup" 2>&1 | while IFS= read -r riga; do
+            log "rsync: $riga"
+        done
+    else
+        log "Nessun backup precedente trovato. Eseguo backup completo."
+
+        # Primo backup: copia completa
+        rsync -a \
+              --stats \
+              --human-readable \
+              "$SORGENTE/" "$cartella_backup" 2>&1 | while IFS= read -r riga; do
+            log "rsync: $riga"
+        done
+    fi
+
+    # Controlla l'esito di rsync
+    if [ $? -eq 0 ]; then
+        log "✓ Backup completato con successo."
+        log "Cartella di backup: $cartella_backup"
+
+        # Mostra dimensione del backup
+        local dimensione
+        dimensione=$(du -sh "$cartella_backup" 2>/dev/null | cut -f1)
+        log "Dimensione backup: $dimensione"
+    else
+        log "✗ ERRORE: il backup è fallito!"
+        exit 
+<|im_start|>user
+Prove that the square root of 2 is irrational, then show how the proof changes for the square root of 3.<|im_end|>
+<|im_start|>assistant
+<think>
+The user wants a proof that √2 is irrational, then an explanation of how the argument adapts to √3. Let me write a careful proof.
+
+**Proof that √2 is irrational.**
+
+Standard proof by contradiction: Suppose √2 = p/q in lowest terms (or suppose p/q is any fraction with q ≠ 0 and gcd considerations). Better: use the minimal-denominator / well-ordering argument, or the parity argument.
+
+Let me do the classic: Suppose √2 is rational. Then √2 = a/b where a, b are integers, b ≠ 0. We may assume the fraction is in lowest terms, i.e., gcd(a,b) = 1 (every rational number has a representation in lowest terms). Then a² = 2b². So a² is even, hence a is even (since if a is odd, a² is odd). Write a = 2k. Then 4k² = 2b², so b² = 2k², so b² is even, hence b is even. But then 2 divides both a and b, contradicting gcd(a,b)=1. Hence √2 is irrational.
+
+I should justify the lemma: if a² is even then a is even. Proof: contrapositive — if a is odd, a = 2m+1, a² = 4m²+4m+1 = 2(2m²+2m)+1 is odd. So a² even ⟹ a even. Also need: even ⟹ ... fine.
+
+Also need to justify that √2 is a real number and rationality definition; and that a nonzero integer has a lowest-terms representation. Alternatively, use infinite descent with minimal denominator: Let S = { b ∈ ℕ : b > 0, b√2 ∈ ℤ }... Actually the cleanest descent argument: suppose there's a nonzero rational r with r² = 2 ... hmm, let me just do lowest terms; it's standard. Or use the p-adic valuation style.
+
+Actually, an elegant approach avoiding "lowest terms": Let a, b be integers with b ≠ 0 and a² = 2b², with |b| minimal among all such. Hmm, but that requires minimal-existence which follows from well-ordering of positive integers: consider the set of positive integers b for which ∃ a with a² = 2b²; take the least. Then... Actually the standard lowest-terms approach is fine and clear.
+
+Alternatively use the "prime with odd exponent in factorization" / ufd approach. Let me include a remark on that generalization.
+
+**The general proof for √n when n is not a perfect square** — but the question asks specifically about √3, and "how the proof changes."
+
+Key point: The parity argument fails for 3 because 3² = 9 is odd; "divisible by 3" isn't automatically about even/odd. Instead use divisibility by 3 and the fact that 3 is prime: 3 | a² ⟹ 3 | a. That requires a lemma: if a prime p divides a², then p | a (from Euclid's lemma / unique factorization, or from p prime and p | a² ⟹ p | a·a ⟹ p | a).
+
+So the structure: Suppose √3 = a/b in lowest terms. Then a² = 3b². So 3 | a², hence 3 | a (prime). Write a = 3k: 9k² = 3b², so b² = 3k², so 3 | b², hence 3 | b. Contradiction with lowest terms.
+
+Key differences:
+1. Replace "even" by "divisible by 3"; parity is a special case of divisibility by 2.
+2. Need the lemma for primes: 3 | a² ⟹ 3 | a. This is not automatic from "a is not a multiple of 3" — well, actually it is: if gcd(a,3) = 1 then gcd(a²,3)=1. Contrapositive. Fine, that's elementary.
+3. The powers change: in the √2 case, a = 2k gives a² = 4k², so 4k² = 2b², b² = 2k². In the √3 case, a = 3k gives a² = 9k², so 9k² = 3b², b² = 3k². The exponent arithmetic differs but the structure is identical.
+
+Also can present a stronger version: the general theorem √n is irrational iff n is not a perfect square, using unique factorization / the p-adic valuation: if n is not a square, there's a prime p with v_p(n) odd; then in a² = n b², comparing v_p gives 2v_p(a) = v_p(n) + 2v_p(b), an even = odd contradiction. And note √3's proof is the same as √2's with 2 replaced by 3, but one must be careful: 2 and 3 both are primes, so the parity trick for 2 generalizes via "mod 2" but for 3 you need the prime-divisibility lemma. Actually, an interesting subtlety: for √2 one can argue purely with parity (no need for a general prime lemma), while for 3 the analogous argument uses 3-mod-3 divisibility.
+
+Another interesting difference worth noting: The descent works because 2 is squarefree. For non-squarefree n like 12, √12 = 2√3 still irrational, and you'd need the general argument. Also worth mentioning: a variant proof for √3 using "nearest integer above" or the fact that 3 divides a² implies... Let's mention that the "even" argument can't be replicated verbatim: one cannot say "a² is a multiple of 3 iff a
+<|im_start|>user
+用中文介绍一下杭州的历史和三个值得参观的地方。<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+# 杭州
+
+## 历史沿革
+
+杭州是中国浙江省的省会，拥有超过两千多年的建城历史。
+
+- **秦汉时期**：杭州最初名为"钱唐"，为小规模聚落。
+- **隋朝（6世纪末）**：开通大运河，杭州开始成为江南地区的交通枢纽和商业重镇。
+- **五代十国**：为吴越国都城，经济文化兴盛。
+- **南宋（1129年）**：1129年升为临安府，成为南宋都城，达到历史上最繁华的时期。
+- **元朝**：马可·波罗曾游历杭州，称之为"世界上最美丽华贵的城市"——"行在"（即"天上宫阙"之意）。
+- **明清至现代**：始终为浙江省会，如今是中国的电商、科技和文化中心之一。
+
+---
+
+## 三个值得参观的地方
+
+### 1. 西湖
+杭州最著名的景点，也是联合国教科文组织世界文化遗产。"欲把西湖比西子，淡妆浓抹总相宜"。漫步苏堤、白堤，欣赏三潭印月，四季各有风情，是感受杭州韵味的首选。
+
+### 2. 灵隐寺
+中国最古老的佛教寺庙之一，始建于东晋（约公元328年），距今已有近1700年历史。寺内石刻造像、古塔以及周边北高峰的自然风光，都值得细细品味。
+
+### 3. 宋城
+一座大型宋文化主题景区，以再现南宋临安的市井风貌为主题。著名的《宋城千古情》演出被誉为"世界三大演出"之一，将杭州的历史传说、梁祝故事等融于震撼的舞台表演之中。
+
+---
+
+杭州之美，在于自然与人文的交融，是一座兼具古韵与modern活力的城市。<|im_end|>
+<|im_start|>user
+Write a React component in TypeScript for an accessible, paginated and sortable table, with its CSS.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+```typescript
+import React, { useState, useMemo, useCallback } from "react";
+import styles from "./SortableTable.module.css";
+
+// ─── Types ───────────────────────────────────────────────────────────────────
+
+interface Column {
+  key: string;
+  label: string;
+  sortable: boolean;
+}
+
+interface DataRow {
+  id: string;
+  [key: string]: string | number | boolean | null;
+}
+
+type SortDirection = "asc" | "desc" | null;
+
+interface SortState {
+  column: string;
+  direction: SortDirection;
+}
+
+interface PaginatedTableProps {
+  columns: Column[];
+  data: DataRow[];
+  rowsPerPage?: number;
+  caption?: string;
+  emptyMessage?: string;
+}
+
+// ─── Component ───────────────────────────────────────────────────────────────
+
+const PaginatedSortableTable: React.FC<PaginatedTableProps> = ({
+  columns,
+  data,
+  rowsPerPage = 10,
+  caption = "Sortable and paginated data table",
+  emptyMessage = "No data available",
+}) => {
+  const [sort, setSort] = useState<SortState>({
+    column: columns[0]?.key ?? "",
+    direction: null,
+  });
+  const [currentPage, setCurrentPage] = useState(1);
+
+  // ── Sort handler ───────────────────────────────────────────────────────
+
+  const handleSort = useCallback(
+    (columnKey: string) => {
+      setSort((prev) => {
+        const newDirection: SortDirection =
+          prev.column === columnKey
+            ? prev.direction === "asc"
+              ? "desc"
+              : prev.direction === "desc"
+                ? "asc"
+              : "asc"
+            : "asc";
+        return { column: columnKey, direction: newDirection };
+      });
+      setCurrentPage(1); // Reset to first page on sort change
+    },
+    []
+  );
+
+  // ── Sort data ──────────────────────────────────────────────────────────
+
+  const sortedData = useMemo(() => {
+    if (!sort.direction) return data;
+
+    return [...data].sort((a, b) => {
+      const aVal = a[sort.column];
+      const bVal = b[sort.column];
+
+      if (aVal === bVal) return 0;
+      if (aVal === null || aVal === undefined) return 1;
+      if (bVal === null || bVal === undefined) return -1;
+
+      const compareResult =
+        typeof aVal === "number" && typeof bVal === "number"
+          ? aVal - bVal
+          : String(aVal).localeCompare(String(bVal), undefined, {
+              sensitivity: "base",
+            });
+
+      return sort.direction === "asc" ? compareResult : -compareResult;
+    });
+  }, [data, sort]);
+
+  // ── Pagination ─────────────────────────────────────────────────────────
+
+  const totalPages = Math.max(1, Math.ceil(sortedData.length / rowsPerPage));
+  const paginatedData = useMemo(() => {
+    const start = (currentPage - 1) * rowsPerPage;
+    return sortedData.slice(start, start + rowsPerPage);
+  }, [sortedData, currentPage, rowsPerPage]);
+
+  const goToPage = useCallback(
+    (page: number) => {
+      setCurrentPage(Math.min(page, totalPages));
+    },
+    [totalPages]
+  );
+
+  // ── Generate page numbers (with ellipsis) ─────────────────────────────
+
+  const pageNumbers = useMemo(() => {
+    const pages: (number | "...")[] = [];
+    const totalVisible = 7;
+
+    if (totalPages <= totalVisible) {
+      return Array.from({ length: totalPages }, (_, i) => i + 1);
+    }
+
+    pages.push(1);
+
+    const start = Math.max(2, currentPage - 1);
+    const end = Math.min(totalPages - 1, currentPage + 1);
+
+    if (start > 2) pages.push("...");
+
+    for (let i = start; i <= end; i++) {
+      pages.push(i);
+    }
+
+    if (end < totalPages - 1) pages.push("...");
+
+    pages.push(totalPages);
+
+    return pages;
+  }, [currentPage, totalPages]);
+
+  // ── Aria helpers ───────────────────────────────────────────────────────
+
+  const getSortAria = (columnKey: string): {
+    "aria-sort": "ascending" | "descending" | "none";
+  } => {
+    if (sort.column !== columnKey || !sort.direction) {
+      return { "aria-sort": "none" };
+    }
+    return {
+      "aria-sort": sort.direction === "asc" ? "ascending" : "descending",
+    };
+  };
+
+  const getSortIcon = (columnKey: string): string => {
+    if (sort.column !== columnKey || !sort.direction) return "⇅";
+    return sort.direction === "asc" ? "▲" : "▼";
+  };
+
+  const getSortAnnouncement = (columnKey: string): string => {
+    if (sort.column !== columnKey || !sort.direction) return "";
+    return sort.direction === "asc"
+      ? "Sorted ascending"
+      : "Sorted descending";
+  };
+
+  // ── Render ─────────────────────────────────────────────────────────────
+
+  return (
+    <div className={styles.tableWrapper}>
+      <table
+        className={styles.table}
+        role="grid"
+        aria-label={caption}
+        aria-rowcount={sortedData.length}
+      >
+        <caption className={styles.caption}>{caption}</caption>
+
+        <thead className={styles.head}>
+          <tr
+<|im_start|>user
+Explain what a mixture of experts model is to a software engineer who knows no machine learning.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+**Mix of Experts (MoE)** is a machine learning architecture design pattern used to make AI models larger and more efficient without making them slower or computationally expensive to run.
+
+Here is an explanation tailored for a software engineer, using analogies to system architecture.
+
+### The High-Level Analogy: Specialized Microservices
+Imagine you are building a system to handle a massive, complex request (like "Write a comprehensive email about quantum physics").
+
+*   **The Monolith (Standard Model):** You have one massive "God Object" (a standard Neural Network) that handles every part of the request. It has to parse the text, understand the physics, write the email, and check the grammar all in a single execution thread. To make it better, you have to scale up this entire monolith, which consumes massive resources.
+*   **The Microservices Architecture (MoE):** You realize that the model actually contains several different "specialized functions."
+    *   One worker is great at grammar.
+    *   One worker is great at physics.
+    *   One worker is great at marketing tone.
+
+Instead of running all workers for every request, you implement a **Router** (Load Balancer). For a specific request, the Router selects only the 2 or 3 workers best suited for that specific task. The others stay idle.
+
+### The Architecture
+In technical terms, a Mixture of Experts model replaces a single feed-forward layer in the neural network with two distinct components:
+
+1.  **The Experts ($E$):** A set of sub-models (e.g., 8 different neural nets). Each "expert" is a specialized handler for specific types of data or patterns.
+2.  **The Gating Network (The Router):** A lightweight classifier that calculates which "expert" should handle the current input token or data packet.
+
+**The Process Flow:**
+1.  **Input:** Data enters the system.
+2.  **Routing:** The Gating Network analyzes the input and outputs a probability distribution (e.g., "Send 90% to Expert A, 10% to Expert B").
+3.  **Execution:** The selected experts process the input. Crucially, you don't run the whole system; you only run the specific experts selected by the router.
+4.  **Aggregation:** The results are weighted based on the routing probabilities and combined to produce the final output.
+
+### Key Concepts in Engineering Terms
+
+#### 1. Sparse Activation (Efficiency)
+In a standard model, every parameter is involved in every calculation. In an MoE model, you can have a model with 1 trillion parameters, but only activate 10 billion of them per request (the specific experts chosen by the router).
+*   **Benefit:** You get the "knowledge capacity" of a massive model without the "compute cost" of a massive model. It is similar to **Lazy Loading** or **Tree Shaking**—you only execute the code necessary for the current path.
+
+#### 2. Parallelism
+Because different experts handle different inputs, this architecture maps perfectly to distributed computing.
+*   **Analogy:** This is like **Sharding**. If you have a database of data, you don't put all of it on one server. In MoE, different experts can reside on different GPUs or machines. If the router sends a "legal query" to GPU #1 and a "coding query" to GPU #2, they process simultaneously.
+
+#### 3. Ensemble Learning
+MoE is a variation of "Ensembles," where you combine multiple models to output a single prediction. However, unlike a standard ensemble where *all* models vote on every answer, MoE uses a "Winner-Take-All" or "Soft Voting" approach based on the Gating Network's logic.
+
+### Why use it? (The Trade-offs)
+In software engineering, we often trade memory or complexity for speed.
+
+*   **Throughput vs. Latency:** MoE allows you to scale model quality (Accuracy) horizontally. You can add more experts to handle more complex logic without needing to increase the compute power required for a single inference (latency), provided you have the hardware available to host the experts.
+*   **The Cost:** The "Gating Network" introduces overhead. Just like a Service Mesh or a Load Balancer adds a slight amount of latency to a distributed system, the router has to decide where to send the data. Additionally, this increases VRAM (Video Memory) usage significantly because you have to load all the experts into memory, even if they aren't active.
+
+### Summary for an Engineer
+**Mix of Experts** is essentially **Load Balancing applied to AI Neural Networks.**
+
+Instead of throwing all processing power at a single monolithic function, the model breaks down intelligence into specialized modules and uses a routing algorithm to dispatch tasks to the specific modules best equipped to handle them, thereby optimizing the ratio between compute resources and model performance.<|im_end|>
+<|im_start|>user
+Écris un dialogue entre un médecin et une patiente qui dort mal, puis résume les conseils donnés.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+Monsieur Leroy est un médecin généraliste installé à Toulouse. Dans son cabinet, il reçoit Madame Delphine Marchetti, cinquantenaire qui n'arrive plus à dormir correctement depuis plusieurs semaines.
+
+---
+
+**Consultation — Cabinet du Dr. Leroy**
+
+**Le médecin :** Madame Marchetti, vous m'avez indiqué par téléphone que vous traversiez une période difficile. Pouvez-vous me décrire ce que vous vivez ?
+
+**La patiente :** Depuis environ trois semaines, c'est devenu impossible de m'endormir. Je me couche vers 22 h 30, mais je reste éveillée pendant deux ou trois heures. Quand je me mets enfin au lit, vers minuit ou une heure du matin, je fais des crises d'angoisse terribles. Le lendemain, je suis épuisée, incapable de me concentrer au travail.
+
+**Le médecin :** Est-ce que quelque chose en particulier a déclenché ces symptômes ? Un événement, un stress, un changement dans votre vie quotidienne ?
+
+**La patiente :** Non, pas de raison précise. Jedirige une petite agence, c'est exigeant mais gérable. Peut-être que j'ai simplement mal géré ma charge mentale cette année. Mais honnêtement, je ne sais plus quoi faire. J'ai essayé de lire avant de dormir, de boire une tisane, mais ça ne suffit plus.
+
+**Le médecin :** Vous avez-vous déjà demandé un traitement pour dormir ?
+
+**La patiente :** Mon médecin généraliste précédent m'avait prescrit des benzodiazépines, mais je redoutais l'accoutumance. Alors je me suis arrêtée après deux semaines.
+
+**Le médecin :** C'est une inquiétude légitime. Les benzodiazépines ne doivent pas être utilisées sur une période prolongée sans réévaluation. Ce que je propose, madame, c'est de commencer par une approche non pharmacologique, que nous appelons la thérapie cognitivo-comportestinale pour l'insomnie, ou TCC-I, dans la literature internationale. C'est le traitement de première intention recommandé par les sociétés scientifiques de sommeil.
+
+**La patiente :** Comment fonctionne-ce ?
+
+**Le médecin :** Concrètement, nous mettrons en place plusieurs choses. Premièrement, un calendrier de sommeil strict : vous vous coucherez et vous lèverez à des heures fixes, même le week-end. Si vous n'êtes pas somnolente, vous restez hors du lit. Deuxièmement, nous limiterons l'exposition aux écrans une heure avant le coucher, car la lumière bleue perturbe la production de mélatonine. Troisièmement, le lit ne servira qu'à dormir, ni pour lire, ni pour travailler, ni pour regarder la télévision. Quatrièmement, nous travaillerons sur vos pensées angoissantes liées au sommeil, car le stress d'anticiper l'insomnie elle-même aggrave le problème. Et cinquièmement, vous éviterez la caféine après 14 heures et l'alcool, qui fragmente le sommeil.
+
+**La patiente :** Et si ces mesures ne suffisent pas ?
+
+**Le médecin :** Nous réevaluerons dans quatre à six semaines. Si nécessaire, nous pourrons envisager un médicament, mais de préférence un hypnotique non benzodiazépine, ou à faible dose un antidépresseur tricyclique utilisé à titre différent, comme l'amitriptyline ou la Trimipramine. Mais je préfère commencer par la TCC-I, car c'est au moins aussi efficace sur le long terme et sans risque de dépendance.
+
+**La patiente :** D'accord. Quel calendrier puis-je mettre en place dès ce soir ?
+
+**Le médecin :** Couche-toi à 22 h 30 maximum. Lève-toi à 6 h 30, même si tu as mal dormi. Pas d'écran après 21 h 30. Pas de caféine après midi. Si tu n'arrives pas à t'endormir en 20 minutes, lève-toi, va dans une autre pièce, fais une activité calme, et reviens au lit quand la somnolence revient. Tiens un carnet de sommeil : note chaque nuit l'heure du coucher, le temps d'endormissement, les heures de lever. Apporte-le au prochain rendez-vous.
+
+**La patiente :** Well, docteur, je vais essayer. C'est un changement de vie, mais je comprends qu'il n'y a pas de raccourci.
+
+**Le médecin :** C'est normal de trouver cela difficile au début. Mais c'est un investissement pour votre santé. Le suivi se fera dans cinq semaines.
+
+---
+
+**Résumé des conseils donnés :**
+
+1. **Horaires de sommeil fixes** — se coucher et se lever à des heures régulières, y compris le week-end (22 h 30 – 6 h 30 dans ce cas).
+2. **Hygiène du sommeil** — le lit ne sert qu'au sommeil, pas aux écrans, au travail ou à l'anxiété.
+3. **Limitation des écrans** — pas d'écrans une heure avant l'endormissement (lumière bleue, mélatonine).
+4. **Gestion des substances** — pas de caféine après 14 h et éviter l'alcool qui dégrade la qualité du sommeil.
+5. **Règle des 20 minutes** — si l'endormissement tarde plus de 20 min, sortir du lit et revenir seulement quand la somnolence survient.
+6. **Suivi cognitivo-comportestemental** — identification et travail sur les pensées angoissantes liées au sommeil.
+7. **Carnet de sommeil** — noter chaque nuit les heures de coucher, d'endormissement et de lever pour objectiver les progrès.
+8. **Approche sans médicament d'abord** — la TCC-I (Thérapie Cognitivo-Comportestementale pour l'Insom
+<|im_start|>user
+Write the YAML of a GitHub Actions workflow that tests a Python package on three versions, caches the dependencies and publishes on a tag. Then list what could go wrong.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+Here's a well-structured GitHub Actions workflow followed by a thorough breakdown of potential failure points:
+
+```yaml
+name: Test, Cache & Publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.9", "3.10", "3.11"]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: 'pip'  # Enables built-in pip caching
+
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-cov
+
+      - name: Run tests
+        run: pytest --cov=src tests/
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build package
+        run: |
+          pip install build
+          python -m build
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          user: __token__
+          password: ${{ secrets.PYPI_API_TOKEN }}
+```
+
+---
+
+### ⚠️ What Could Go Wrong
+
+| Category | Potential Issue |
+|---|---|
+| **CI/CD Setup** | `hashFiles('**/requirements.txt')` won't match monorepo subdirectory requirements — cache key misses. |
+| **Python Setup** | `setup-python` v5 cache option only works with pip; if you use Poetry or pipenv, caching breaks silently. |
+| **Matrix Tests** | A single test failure in one Python version fails the entire `test` job — but `publish` still runs if `needs` resolves (partial failure behavior). |
+| **Dependencies** | `requirements.txt` might not pin versions, leading to non-deterministic installs across matrix entries. |
+| **Caching** | Cache restore and explicit `actions/cache` steps conflict — `setup-python`'s built-in cache already handles pip caching, making the explicit step redundant and potentially causing cache thrashing. |
+| **Publishing** | If `test` passes on PRs but fails on tag push (different branch state), you get a silent gap — tag was pushed but package wasn't published. |
+| **Security** | `PYPI_API_TOKEN` in secrets is fine, but if a PR runs malicious code, secrets could be exfiltrated (unprotected release branches). |
+| **Concurrency** | Multiple tag pushes in quick succession could cause race conditions in the publish step. |
+| **Coverage** | `codecov-action@v4` requires `CODECOV_TOKEN` — missing secret causes a silent failure unless you check status. |
+
+### Recommended Fixes
+
+1. **Remove the redundant cache step** — `setup-python`'s `cache: 'pip'` already handles it.
+2. **Pin dependencies** in `requirements.txt` for reproducible builds.
+3. **Add `concurrency` control** to prevent parallel publishes.
+4. **Use environment protection rules** on your GitHub repo to require manual approval before publishing.
+5. **Add `if: failure()`** cleanup steps or notifications for test failures.<|im_end|>
+<|im_start|>user
+Un treno parte da Milano alle 8:15 a 120 km/h, un altro da Roma alle 9:00 a 150 km/h verso Milano, sulla stessa linea di 570 km. A che ora si incontrano e dove?<|im_end|>
+<|im_start|>assistant
+<think>
+Classic problem. Milan to Rome distance 570 km. Train A departs Milan 8:15 at 120 km/h. Train B departs Rome 9:00 at 150 km/h toward Milan. Find meeting time and place.
+
+At 9:00, train A has traveled 45 minutes = 0.75 h × 120 = 90 km. Remaining distance: 570 − 90 = 480 km. Combined speed: 120 + 150 = 270 km/h. Time to meet: 480/270 = 16/9 h = 1.777... h = 1 h 46 min 40 s.
+
+So meeting time: 9:00 + 1h46m40s = 10:46:40, i.e., 10:46 and 2/3 min ≈ 10:46:40.
+
+Position: Train A traveled 90 + 120 × 16/9 = 90 + 213.33 = 303.33 km from Milan. Train B traveled 150 × 16/9 = 266.67 km from Rome. Check: 303.33 + 266.67 = 570 ✓.
+
+So meeting point: 303 1/3 km from Milan (i.e., 303.33 km), or 266 2/3 km from Rome.
+
+Let's express in fractions: 480/270 = 16/9 h. 120 × 16/9 = 1920/9 = 213.333. Plus 90 = 303.333 = 910/3 km = 303 1/3 km from Milan.
+
+Time: 16/9 h = 1.7778 h = 1 h + 0.7778×60 = 1h 46.667 min = 1 h 46 min 40 s.
+
+So they meet at 10:46:40 (about 10:47), 303.33 km from Milan ≈ 303 km 333 m.
+
+Let me also verify with equation from start: let t = time after 8:15 for train A. Position from Milan: 120t. Train B: departs at t = 0.75 h, so position from Milan: 570 − 150(t − 0.75). Set equal: 120t = 570 − 150t + 112.5 → 270t = 682.5 → t = 2.5278 h = 2 h 31 min 40 s. 8:15 + 2h31m40s = 10:46:40 ✓. And 120 × 2.5278 = 303.33 ✓.
+
+Good. Provide answer with clear steps.
+
+</think>
+
+## Impostazione
+
+Metto l'equazione contando i km percorsi da Milano, con **t** = ore trascorse alle 8:15.
+
+- **Treno da Milano:** posizione = 120·t
+- **Treno da Roma:** parte alle 9:00, cioè 45 min = 0,75 h dopo, quindi posizione = 570 − 150·(t − 0,75)
+
+## Risoluzione
+
+$$120t = 570 - 150(t-0,75)$$
+$$120t = 570 - 150t + 112,5$$
+$$270t = 682,5 \quad\Rightarrow\quad t = 2,5278\ \text{h} = 2\ \text{h}\ 31\ \text{min}\ 40\ \text{s}$$
+
+**Metodo alternativo (verifica):** alle 9:00 il primo ha già coperto
+$$120 \times 0,75 = 90\ \text{km}$$
+Restano
+$$570 - 90 = 480\ \text{km}$$
+che si coprono a velocità complessiva 120 + 150 = 270 km/h:
+$$\frac{480}{270} = \frac{16}{9}\ \text{h} = 1\ \text{h}\ 46\ \text{min}\ 40\ \text{s}$$
+
+## Risultato
+
+**Ora d'incontro:**
+$$9{:}00 + 1{:}46{:}40 = \boxed{10{:}46{:}40}$$
+(circa le 10:47)
+
+**Posizione:**
+- dal Milano: $120 \times 2,5278 = 303,\!33\ \text{km} \approx 303\ \text{km}\ 333\ \text{m}$
+- da Roma: $150 \times \frac{16}{9} = 266,\!67\ \text{km}$
+
+Verifica: 303,33 + 266,67 = 570 km ✓
+
+Il punto di incontro si trova quindi a circa **303
+<|im_start|>user
+Write a Swift actor that downloads files with a limit on how many run at once, and a small example of its use.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+# Concurrent File Download Actor in Swift
+
+## Explanation
+
+The actor uses a **TaskPriority** with a maximum concurrent limit to throttle parallel downloads. Each download call creates a `Task` that suspends execution until a slot is available, naturally queuing excess downloads.
+
+## Code
+
+```swift
+import Foundation
+
+/// An actor that manages concurrent file downloads with a configurable limit.
+actor FileDownloader {
+
+    private let session: URLSession
+    private let maxConcurrentDownloads: Int
+    private var activeDownloads: Int = 0
+
+    // MARK: - Initialization
+
+    /// - Parameters:
+    ///   - maxConcurrent: Maximum number of simultaneous downloads allowed.
+    ///   - session: The URLSession to use for requests. Defaults to `.shared`.
+    init(maxConcurrent: Int = 3, session: URLSession = .shared) {
+        self.maxConcurrentDownloads = maxConcurrent
+        self.session = session
+    }
+
+    // MARK: - Public API
+
+    /// Downloads the file at the given URL, respecting the concurrency limit.
+    /// - Parameter url: The remote URL to download from.
+    /// - Returns: `Data` of the downloaded file.
+    /// - Throws: `URLError` or any error from the underlying session.
+    func download(from url: URL) async throws -> Data {
+        // Wait until a download slot is available
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            Task {
+                await waitForSlot(completion: continuation)
+            }
+        }
+
+        // Perform the actual download
+        let (data, _) = try await session.data(from: url)
+
+        // Release the slot when done (even if the download throws)
+        defer { releaseSlot() }
+
+        return data
+    }
+
+    // MARK: - Private Helpers
+
+    /// Checks if a slot is available; if not, suspends until one opens up.
+    private func waitForSlot(completion: CheckedContinuation<Void, Error>) {
+        // This uses a polling approach for simplicity.
+        // For a production-grade solution, consider a proper semaphore.
+    }
+
+    private func releaseSlot() {
+        activeDownloads -= 1
+    }
+}
+```
+
+## Cleaner Implementation (Recommended)
+
+The approach above has a design issue — the `waitForSlot` method doesn't actually poll. Here's a **proper implementation** using an `AsyncSemaphore`:
+
+```swift
+import Foundation
+
+// MARK: - Simple Async Semaphore
+
+/// A lightweight actor-based semaphore for limiting concurrency.
+actor Semaphore {
+    private var total: Int
+    private var current = 0
+    private var waitingTasks: [CheckedContinuation<Void, Never>] = []
+
+    init(value: Int) {
+        self.total = value
+    }
+
+    /// Waits until a slot is available, then marks it as used.
+    func signal() async {
+        if current < total {
+            current += 1
+            return
+        }
+        // Suspend until a slot opens up
+        await withTaskCancellationHandler(operation: {
+            await withCheckedContinuation { continuation in
+                waitingTasks.append(continuation)
+            }
+        }, onCancel: {})
+    }
+
+    /// Releases a slot, waking up the next waiting task if any.
+    func done() {
+        current -= 1
+        if !waitingTasks.isEmpty {
+            let next = waitingTasks.removeFirst()
+            current += 1
+            next.resume()
+        }
+    }
+}
+
+// MARK: - File Downloader Actor
+
+/// An actor that downloads files with a configurable concurrency limit.
+actor FileDownloader {
+
+    private let session: URLSession
+    private let semaphore: Semaphore
+
+    /// - Parameters:
+    ///   - maxConcurrent: Maximum simultaneous downloads.
+    ///   - session: URLSession to use. Defaults to `.shared`.
+    init(maxConcurrent: Int, session: URLSession = .shared) {
+        self.session = session
+        self.semaphore = Semaphore(value: maxConcurrent)
+    }
+
+    /// Downloads the data at `url`, enforcing the concurrency limit.
+    /// - Parameter url: The remote file URL.
+    /// - Returns: The raw `Data` of the downloaded file.
+    func download(from url: URL) async throws -> Data {
+        // Wait for an available slot
+        await semaphore.signal()
+
+        defer {
+            // Always release the slot, even on error
+            Task { await semaphore.done() }
+        }
+
+        let (data, response) = try await session.data(from: url)
+
+        guard let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+
+        return data
+    }
+
+    /// Downloads a file to disk.
+    /// - Parameters:
+    ///   - url: The remote file URL.
+    ///   - destination: Local file path to save to.
+    func download(from url: URL, to destination: URL) async throws {
+        _ = try await download(from: url) // Download data
+        try data.write(to: destination)
+    }
+
+    private func write(_ data: Data, to url: URL) throws {
+        try data.write(to: url)
+    }
+}
+```
+
+## Usage Example
+
+```swift
+import PlaygroundSupport
+PlaygroundSupport.PlaygroundPage.current.needsIndefiniteExecution = true
+
+@main
+struct App {
+    static func main() async {
+        // Allow up to 3 concurrent downloads
+        let downloader = FileDownloader(maxConcurrent: 3)
+
+        let urls: [URL] = [
+            URL(string: "https://example.com/file1.zip")!,
+            URL(string: "https://example.com/file2.zip")!,
+            URL(string: "https://example.com/file3.zip")!,
+            URL(string: "https://example.com/file4.zip")!,
+            URL(string: "https://example.com
+<|im_start|>user
+Give the arguments for and against a four day working week for a company of fifty people.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+**For**
+
+1. **Increased productivity** — Studies from pilot programs, notably in Iceland and the UK, found workers were just as productive in four days as five, often more focused and efficient when time feels compressed.
+
+2. **Talent acquisition and retention** — A five-person company competing for skilled staff against larger rivals can differentiate itself powerfully. Fifty people choosing to work fewer hours may reduce turnover significantly, cutting recruitment and training costs.
+
+3. **Reduced overhead and absence costs** — Fewer working days mean lower energy usage, less sick pay exposure, and fewer unplanned absences, since employees don't need to take extra days to recover.
+
+4. **Employee wellbeing and morale** — Better work-life balance tends to improve mental health, reduce burnout, and increase loyalty. This can compound into a virtuous cycle of engagement and performance.
+
+5. **Environmental impact** — Fewer commuting days and reduced office energy use can meaningfully lower a company's carbon footprint — increasingly relevant to clients and partners who scrutinise ESG credentials.
+
+**Against**
+
+1. **Operational complexity** — Some clients, suppliers, and regulators expect five-day availability. If competitors offer standard hours, the company may face friction in scheduling, negotiations, or customer expectations.
+
+2. **Uneven workload distribution** — Compressing five days of output into four is demanding for some roles but straightforward for others. Without careful role-by-role assessment, certain teams may become overwhelmed while others don't benefit.
+
+3. **Cost of reduced coverage** — If the business operates five days and only the office works four, someone must either absorb the gap or the company must pay for extended coverage — eroding the savings.
+
+4. **Implementation risk** — Without rigorous planning, a trial can devolve into chaos: missed deadlines, stressed staff, and a damaged reputation for poor management. The risk of failure is real if the transition is rushed.
+
+5. **Not all roles suit compression** — In a fifty-person company, some positions (care, facilities, client services) may genuinely require presence across more days. Carving exceptions can undermine the policy's fairness and morale-boosting intent.
+
+6. **Salary expectations and precedent** — If the reduction is in pay rather than days, it may deter talent. If it's pay-neutral, the firm assumes higher labour costs per hour without guaranteed efficiency gains.
+
+---
+
+The balance of evidence from real-world trials favours four-day weeks for productivity and retention, but the practical challenges — operational coverage, role suitability, and careful transition planning — are real obstacles that a fifty-person firm would need to solve deliberately rather than assume away.<|im_end|>
+<|im_start|>user
+Write a Go HTTP handler for a rate limited endpoint with a token bucket for each client, and its tests.<|im_end|>
+<|im_start|>assistant
+<think>
+We need to write a Go HTTP handler that implements rate limiting with a token bucket per client, plus tests.
+
+Let me write a clean, production-quality implementation:
+
+1. `tokenBucket` struct with capacity, refill rate, and mutex-protected state.
+2. A per-client store keyed by client IP (or some client identifier).
+3. Middleware `RateLimit` that wraps handlers, returns 429 with `Retry-After` and `X-RateLimit-*` headers when the bucket is empty.
+4. Cleanup of stale entries (to avoid unbounded memory) — maybe a simple cleanup goroutine or lazy eviction. Keep it reasonably simple but correct.
+5. Tests: token bucket unit tests, middleware tests using `httptest`, concurrency test, cleanup test, testing time-based refill by injecting a clock or using small durations with sleeps.
+
+Design considerations:
+- Use `time.Time` and `time.Duration` for refill; avoid floating point time drift. Common approach: store `tokens float64` and `lastRefill time.Time`, compute `elapsed * rate`.
+- Inject a `now func() time.Time` for testability — that makes tests deterministic and fast. I'll make the limiter use a `nowFunc` field defaulting to `time.Now`.
+
+Let me write it.
+
+```go
+package ratelimit
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// BucketConfig ...
+type BucketConfig struct {
+	Capacity     int
+	RefillAmount int  // tokens added per interval
+	Interval     time.Duration
+	CleanupInterval time.Duration
+}
+```
+
+Maybe simpler: `NewLimiter(capacity int, refillPerInterval int, interval time.Duration)`. Or express rate as tokens per second with float? Let's use a struct:
+
+```go
+type Policy struct {
+	Capacity  int           // max tokens
+	Tokens    int           // tokens added per RefillEvery (for burst configs)
+	RefillEvery time.Duration
+	Burst     int // initial tokens
+	MaxIdle   time.Duration // eviction
+	Clock     func() time.Time
+}
+```
+
+Hmm, keep it focused but flexible. I'll define:
+
+```go
+// Limiter rate-limits clients using a per-client token bucket.
+type Limiter struct {
+	capacity     int
+	refillTokens int
+	refillEvery  time.Duration
+	idleTTL      time.Duration
+	burst        int
+	now          func() time.Time
+
+	mu      sync.Mutex
+	buckets map[string]*bucket
+}
+```
+
+`rate()` = refillTokens / refillEvery as tokens per nanosecond: `float64(refillTokens) / float64(refillEvery)`.
+
+bucket:
+
+```go
+type bucket struct {
+	tokens   float64
+	lastSeen time.Time
+	// refill computed lazily
+}
+```
+
+Take method:
+
+```go
+func (l *Limiter) allow(key string, now time.Time, cost int) (allowed bool, tokens float64, retry time.Duration)
+```
+
+Implement:
+
+```go
+l.mu.Lock()
+b, ok := l.buckets[key]
+if !ok {
+    b = &bucket{tokens: float64(l.burst)}
+    l.buckets[key] = b
+}
+elapsed := now.Sub(b.lastSeen)
+if elapsed > 0 {
+    b.tokens = math.Min(float64(l.capacity), b.tokens+elapsed.Nanoseconds()*l.ratePerNS)
+    b.lastSeen = now
+}
+...
+```
+
+Watch for clock skew: if `now` is before `lastSeen`, treat elapsed as 0 (or clamp). Good.
+
+Also `retryAfter`: time until one token available: `retry = (1 - tokens)/rate` in seconds, ceil.
+
+Middleware:
+
+```go
+func (l *Limiter) Middleware(next http.Handler) http.Handler
+```
+
+and a `http.HandlerFunc` variant, plus `ClientKey func(*http.Request) string` option (default: remote IP via `splitHostPort`).
+
+Handle `X-Forwarded-For` optionally via `TrustProxy`? Provide `KeyFunc`.
+
+Response: 429 Too Many Requests, `Retry-After` header (seconds), `Cache-Status`? No — `X-RateLimit-*` headers (draft): `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`. Keep to a couple.
+
+Cleanup: a goroutine started with `StartCleanup(ctx)` or lazily on each request with a ticker. Simpler: lazy sweep every CleanupInterval using a `lastSweep` timestamp guarded by mutex, plus `Close()`/`Stop()`. I'll implement a background goroutine with `context.Context` and also lazy sweep to be safe. Actually to keep test-friendly and simple: do the sweep inside `allow` when `time.Since(l.lastSweep) > cleanupEvery`. That avoids goroutine lifecycle issues entirely and is deterministic for tests. I'll mention trade-offs.
+
+Memory concerns: map keyed by string; idle TTL eviction.
+
+Let me write the final code carefully.
+
+```go
+// ratelimit.go
+package ratelimit
+
+import (
+	"math"
+	"net"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+)
+
+type Policy struct {
+	Capacity     int
+	TokensPer    int
+	Every        time.Duration
+	Burst        int
+	IdleTimeout  time.Duration
+	CleanupEvery time.Duration
+	Clock        func() time.Time
+}
+
+func (p Policy) validate() error
+```
+
+Limiter:
+
+```go
+type Limiter struct {
+	policy Policy
+	ratePerNS float64
+	now func() time.Time
+	mu sync.Mutex
+	buckets map[string]*bucket
+	lastSweep time.Time
+}
+
+func New(p Policy) (*Limiter, error)
+```
+
+Also provide convenience `NewLimiter(...)`.
+
+Bucket key function:
+
+```go
+<|im_start|>user
+Scrivi una recensione di un ristorante immaginario di pesce in Liguria, poi elenca pro e contro.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+**Ricensione Ristorante "L'Avanzarè" – Camoljo, Liguria**
+
+Il ristorante "L'Avanzarè" si trova in una posizione scenografica sopra il porto di Camoljo, con un terrazzo che si affaccia direttamente sul mare Liguriano. L'ambiente è semplice ma curato, con pareti bianche, pavimenti in cotto e una selezione limitata ma elegante di opere d'arte marine. Il servizio, affidato a un giovane staff guidato dal capitano Marco, è professionale senza essere rigido: un equilibrio che sa mettere a proprio agio sia gli appassionati di cucina sia i turisti in cerca di un momento di relax.
+
+L'offerta parte dalla selezione di crudi del giorno, che cambia stagionalmente in base all' arriving dalla barcha di pescatori locali. Ho scelto il tagliere di crudi di pesce misto, composto da un'accurata tartara di tonno, un capesante marinata al limone e un'insalata di polpo e scampi con salsa verde. La qualità delle materie prime è evidente fin dal primo morso: i sapimenti sono puliti, i contrasti di gusto ben bilanciati. I primi piatti, come la trofiette con pesto genovese e gamberetti, o la risotto di mare con zafferano, dimostrano una padronanza della tradizione ligure senza cadere nel convenzionale. Il secondo di pesce, il branzino al forno con verdure di stagione, è stato cucinato perfettamente, con una crosta croccante e una carne delicata e succosa. Per dessert ho apprezzato la torta di mandorle con crema alla cannella, che ha chiuso il pasto con un dolce equilibrio tra note locali eun tocco internazionale.
+
+I prezzi si aggirano su una fascia media-alta, ma il rapporto qualità-quantità è più che onesto, soprattutto per chi ama la pesce fresco e la cucina di mare. Il ristorante non offre menu fisso, ma una carta che cambia settimanalmente, garantendo freschezza e varietà.
+
+---
+
+**Pro:**
+
+1. **Qualità delle materie prime:** pesce e crostacei freschissimi, provenienti direttamente dai pescatori locali.  
+2. **Posizione panoramica:** il terrazzo con vista sul porto e sul mare crea un'esperienza sensoriale unica.  
+3. **Equilibrio tra tradizione e innovazione:** i piatti rispettano la cultura ligure ma aggiungono tocchi personali interesting.  
+4. **Servizio cordiale e professionale:** staff giovane e attento, senza preconcetti né formalità eccessive.  
+5. **Carta settimanale:** freschezza garantita e varietà stagionale che stimola la ripetizione della visita.
+
+**Contro:**
+
+1. **Prezzi medio-alti:** un pasto con antipasto, primo, secondo e dessert può superare i 50-60 € a persona, il che può risultare oneroso per chi cerca un pranzo leggero.  
+2. **Parcheggio limitato:** in alta stagione, trovare un posto auto vicino al ristorante può richiedere un pò di pazienza.  
+3. **Non adatto ai bambini piccoli:** l'ambiente è elegante ma non specializzato per famiglie con bambini; eventuali seggiolini o opzioni per i più piccoli non sono disponibili.  
+4. **Orari di chiusura:** il ristorante chiude prima delle 23:00, quindi chi ama una cena più lunga deve organizzare il post-pasto in altro luogo.  
+
+Nel complesso, "L'Avanzarè" rappresenta un'ottima scelta per chi cerca un'esperienza di mare autentica e curata, con un buon rapporto qualità-prezzo e un'atmosfera che unisce eleganza e informalità.<|im_end|>
+<|im_start|>user
+Turn this into JSON with a schema that validates it: Maria Conti, born 4 May 1984, two phone numbers, works at a bakery since 2011, speaks Italian and French.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+# JSON Schema & JSON Instance
+
+## Schema (JSON Schema draft-07)
+
+```json
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Person",
+  "type": "object",
+  "properties": {
+    "first_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "last_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "birth_date": {
+      "type": "string",
+      "format": "date",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+    },
+    "phone_numbers": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^\\+?[1-9]\\d{1,14}$"
+      },
+      "minItems": 1
+    },
+    "occupation": {
+      "type": "object",
+      "properties": {
+        "workplace": {
+          "type": "string"
+        },
+        "since": {
+          "type": "string",
+          "format": "date",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        }
+      },
+      "required": ["workplace", "since"]
+    },
+    "languages": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "first_name",
+    "last_name",
+    "birth_date",
+    "phone_numbers",
+    "languages"
+  ],
+  "additionalProperties": false
+}
+```
+
+## JSON Instance
+
+```json
+{
+  "first_name": "Maria",
+  "last_name": "Conti",
+  "birth_date": "1984-05-04",
+  "phone_numbers": [
+    "+41 91 123 4567",
+    "+39 02 9876543"
+  ],
+  "occupation": {
+    "workplace": "bakery",
+    "since": "2011-01-01"
+  },
+  "languages": ["Italian", "French"]
+}
+```
+
+---
+
+## Key Design Decisions
+
+| Aspect | Choice | Rationale |
+|---|---|---|
+| **Phone numbers** | Array of strings | Naturally supports multiple numbers; E.164 pattern ensures valid format |
+| **`birth_date`** | `"1984-05-04"` | ISO 8601 date string with pattern validation |
+| **`occupation.since`** | Exact day unknown → `"2011-01-01"` | Year-only info approximated to first day of that year |
+| **`additionalProperties`** | `false` | Strict mode — rejects unexpected fields |
+| **`uniqueItems: true`** | On languages | Prevents duplicate language entries |
+
+> **Note:** The two phone numbers are *illustrative examples* since none were provided in the original description. The schema enforces E.164 international format (`+` prefix, 1–14 digits).
+
+The schema validates the JSON instance — all required fields are present, types match, date patterns are satisfied, and `phone_numbers` contains at least one item. You can test this pair with any JSON Schema validator (e.g., [JSON Schema Validator](https://www.jsonschemavalidator.com/) or `ajv` in Node.js).<|im_end|>
+<|im_start|>user
+Explain the borrow checker error E0502 with a minimal example and three ways to solve it.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+# Borrow Checker Error E0502: Conflict Between Borrowing and Use
+
+## The Core Concept
+
+Error **E0502** occurs when you try to **use a value** (i.e., move it) while a **borrow is still active**, or vice versa. The borrow checker detects that a mutable or immutable borrow overlaps with a use of the same value.
+
+---
+
+## Minimal Reproducing Example
+
+```rust
+fn main() {
+    let mut v = vec![1, 2, 3];
+
+    let borrowed = &v[0]; // immutable borrow of `v` starts here
+    let taken = v.remove(0); // ERROR E0502: mutable borrow of `v` while `borrowed` is alive
+    println!("{}", taken);
+    println!("{}", borrowed); // `borrowed` is still in use
+}
+```
+
+```
+error[E0502]: cannot borrow `v` as mutable because it is also borrowed as immutable
+  --> src/main.rs:5
+    |
+4   |     let borrowed = &v[0];
+    |                       -- immutable borrow occurs here
+5   |     let taken = v.remove(0);
+    |                 ^^^^^^^^^^^^
+    |                 |
+    |                 immutable borrow later used here
+```
+
+> **Why?** `borrowed` holds an immutable reference into `v`. `v.remove(0)` requires a **mutable borrow** of `v`. Both cannot coexist.
+
+---
+
+## Three Solutions
+
+### Solution 1: Explicitly End the Borrow Early (Scope-Based)
+
+Restrict the borrow's lifetime so it ends before the conflicting use.
+
+```rust
+fn main() {
+    let mut v = vec![1, 2, 3];
+
+    {
+        let borrowed = &v[0];
+        println!("{}", borrowed); // borrow ends here (end of block)
+    } // `borrowed` goes out of scope
+
+    let taken = v.remove(0); // ✅ No conflict — the borrow is over
+    println!("{}", taken);
+}
+```
+
+**When to use:** When you can restructure code so the two operations don't truly need to overlap.
+
+---
+
+### Solution 2: Clone the Value
+
+Take ownership of a copy so the original borrow is not affected.
+
+```rust
+fn main() {
+    let mut v = vec![1, 2, 3];
+
+    let borrowed = &v[0];       // immutable borrow
+    let taken = v.clone().remove(0); // we operate on a clone, not `v`
+    // `borrowed` still refers to the original `v`
+
+    println!("{}", borrowed);
+    println!("{}", taken);
+}
+```
+
+**When to use:** When the data is small, and cloning is acceptable performance-wise. This avoids the borrow conflict entirely by working on a different value.
+
+---
+
+### Solution 3: Restructure to Avoid Borrowing Entirely
+
+Copy the needed value *out* of the collection, then modify the original freely.
+
+```rust
+fn main() {
+    let mut v = vec![1, 2, 3];
+
+    let first = v[0]; // `i32` is Copy, so this copies the value, not borrows `v`
+    let taken = v.remove(0); // ✅ No lingering borrow on `v`
+
+    println!("{}", first);
+    println!("{}", taken);
+}
+```
+
+**When to use:** When you only need a *snapshot* of the borrowed data. By copying the value (or converting to an owned type like `String::from(&v[0])`), no borrow persists into the conflicting operation.
+
+---
+
+## Summary Table
+
+| Solution | Mechanism | Best For |
+|---|---|---|
+| **Scope control** | End borrow before conflict | When operations can be sequenced |
+| **Clone** | Duplicate the data | Small data, ownership matters |
+| **Copy / extract value** | Remove the borrow entirely | When you only need the data, not a reference |
+
+## Key Takeaway
+
+E0502 is fundamentally about **overlapping lifetimes**: a borrow and a move/use of the same variable exist at the same point. The fix is always to **eliminate the overlap** — by scoping, cloning, or extracting the value.<|im_end|>

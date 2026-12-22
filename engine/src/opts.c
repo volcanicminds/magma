@@ -22,12 +22,12 @@
 #define ENGINE                                                                                                     \
     (B(KL) | B(GENERATE) | B(SPEED) | B(REPLAY) | SERVED | B(PREFILLCHECK) | B(OVERHEAD) | B(STEPCOST) |          \
      B(STEPCHECK) | B(QUEUECHECK) | B(RESTORECHECK) | B(SEQCHECK) | B(SEQSPEED) | B(KERNELTIME) | B(MTPCHECK) |     \
-     B(DFLASHCHECK) | B(KVKL))
+     B(DFLASHCHECK) | B(KVKL) | B(AHEAD))
 // Every command but those that print or write settings themselves.
 #define ALL (((1ull << MAGMA_CMD_COUNT) - 1) & ~(B(HELP) | B(WIZARD)))
 #define PROFILED                                                                                                   \
     (B(KL) | B(GENERATE) | B(SPEED) | B(REPLAY) | SERVED | B(LOAD) | B(REF) | B(RECOMMEND) | B(PREFILLCHECK) |    \
-     B(OVERHEAD) | B(STEPCOST) | B(SEQSPEED) | B(KERNELTIME))
+     B(OVERHEAD) | B(STEPCOST) | B(SEQSPEED) | B(KERNELTIME) | B(AHEAD) | B(SETUP))
 #define DEF MAGMA_OF_DEFAULT
 #define DIAG MAGMA_OPT_DIAGNOSTIC
 
@@ -123,6 +123,11 @@ const magma_opt_def magma_opts[MAGMA_OPT_COUNT] = {
     [MAGMA_OPT_DENSE_ATTENTION] = {"--dense-attention", NULL, MAGMA_T_FLAG, 1, B(KL) | B(PREFILLCHECK), 0, 0, 0, 0,
                                    NULL, NULL, DIAG, NULL, "turns qwen4exp's sparse attention selection off", NULL},
 
+    [MAGMA_OPT_YES] = {"--yes", "-y", MAGMA_T_FLAG, 0, B(SETUP) | B(UNINSTALL), 0, 0, 0, 0, NULL, NULL,
+                       MAGMA_OPT_CURRENT, NULL, "takes every question's default without asking", NULL},
+    [MAGMA_OPT_TEXT] = {"--text", NULL, MAGMA_T_TEXT, 0, B(AHEAD), 0, 0, 0, 0, NULL, NULL, MAGMA_OPT_CURRENT, "<file>",
+                        "the text the model reads in place of magma's own: one like those it will write fits best",
+                        NULL},
     [MAGMA_OPT_CTX] = {"--ctx", "-c", MAGMA_T_UINT, 0, SERVED, 16, 1 << 20, DEF, 32768, NULL, NULL,
                        MAGMA_OPT_CURRENT, "<positions>", "the context every conversation shares",
                        "Context: the positions a conversation holds"},
@@ -320,6 +325,12 @@ const magma_cmd_def magma_cmds[MAGMA_CMD_COUNT] = {
                          "the OpenAI-compatible server, on a model's name with the options kept for it; with none, on "
                          "the default model",
                          0, 1, 0},
+    [MAGMA_CMD_SETUP] = {"setup", "[<name or gguf>]",
+                         "prepares a model by questions: found or downloaded, with its drafter, this Mac's measures and "
+                         "the server's options; run again, it goes on or changes an answer",
+                         0, 1, 0},
+    [MAGMA_CMD_UNINSTALL] = {"uninstall", "", "deletes what magma made on this Mac; the models downloaded only after "
+                             "asking", 0, 0, 0},
     [MAGMA_CMD_LS] = {"ls", "", "the models added, the default marked, with their files and options", 0, 0, 0},
     [MAGMA_CMD_ADD] = {"add", "<gguf> [<name>]",
                        "adds a model under a short name, with the options its server starts with", 1, 2, 0},
@@ -331,6 +342,10 @@ const magma_cmd_def magma_cmds[MAGMA_CMD_COUNT] = {
     [MAGMA_CMD_DRAFTER] = {"drafter", "<checkpoint folder> <out gguf>",
                            "converts a DFlash 2 drafter's config.json and model.safetensors to the GGUF magma reads", 2, 2,
                            0},
+    [MAGMA_CMD_AHEAD] = {"ahead", "<gguf> [<out>]",
+                         "fits the read-ahead's matrices on the model reading a text, into <gguf>.ahead: fewer waits on "
+                         "the SSD while decoding",
+                         1, 2, 0},
     [MAGMA_CMD_PREFILLCHECK] = {"prefillcheck", "<gguf> <llama-perplexity base file> <prompt tokens> [first call tokens]",
                                 "the batched prompt's logits against the base file's", 3, 4, 0},
     [MAGMA_CMD_OVERHEAD] = {"overhead", "<gguf> <token ids file>", "the GPU overhead the budget counts", 2, 2, 0},
@@ -670,13 +685,28 @@ static void print_opt_help(FILE *out, magma_opt o) {
     fprintf(out, "\n");
 }
 
+static void print_cmd(FILE *out, magma_cmd c, char listed[MAGMA_CMD_COUNT]) {
+    const magma_cmd_def *d = &magma_cmds[c];
+    fprintf(out, "  %s%s%s: %s\n", d->name, *d->args ? " " : "", d->args, d->help);
+    listed[c] = 1;
+}
+
 void magma_help(FILE *out, int cmd) {
     if (cmd < 0 || cmd >= MAGMA_CMD_COUNT) {
+        // Everyday use first, then the steps of setup one by one; every other command comes last.
+        static const magma_cmd use[] = {MAGMA_CMD_SETUP,     MAGMA_CMD_SERVE,  MAGMA_CMD_LS,  MAGMA_CMD_ADD, MAGMA_CMD_RM,
+                                        MAGMA_CMD_UNINSTALL, MAGMA_CMD_WIZARD, MAGMA_CMD_RUN, MAGMA_CMD_HELP},
+                               steps[] = {MAGMA_CMD_REALIGN, MAGMA_CMD_DRAFTER, MAGMA_CMD_PROFILE, MAGMA_CMD_AHEAD,
+                                          MAGMA_CMD_RECOMMEND};
+        char listed[MAGMA_CMD_COUNT] = {0};
         fprintf(out, "usage: magma [options] <command> <arguments> [options]\n");
+        for (size_t k = 0; k < sizeof use / sizeof *use; k++) print_cmd(out, use[k], listed);
+        fprintf(out, "\nthe steps of setup, one by one:\n");
+        for (size_t k = 0; k < sizeof steps / sizeof *steps; k++) print_cmd(out, steps[k], listed);
+        fprintf(out, "\nmeasures and checks of the engine:\n");
         for (int c = 0; c < MAGMA_CMD_COUNT; c++)
-            fprintf(out, "  %s%s%s: %s\n", magma_cmds[c].name, *magma_cmds[c].args ? " " : "", magma_cmds[c].args,
-                    magma_cmds[c].help);
-        fprintf(out, "magma help <command>: its arguments and options\n");
+            if (!listed[c]) print_cmd(out, (magma_cmd)c, listed);
+        fprintf(out, "\nmagma help <command>: its arguments and options\n");
         return;
     }
     fprintf(out, "usage: magma [options] %s%s%s [options]\n%s\n", magma_cmds[cmd].name,

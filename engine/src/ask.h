@@ -9,7 +9,9 @@
 typedef struct {
     FILE *in, *out;
     int echo;      // the input is no terminal: the answers are written after their questions
-    char line[4096];
+    int defaults;  // every question takes its default and in is not read; one with none, or asked twice in a
+                   // row as its default was refused, ends the questions
+    char line[4096];  // the answer, or with defaults the last question
 } magma_ask_io;
 
 magma_ask_io magma_ask_open(FILE *in, FILE *out);

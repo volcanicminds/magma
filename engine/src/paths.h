@@ -9,6 +9,10 @@
 // install's path, which the open then names as missing. Never NULL.
 const char *magma_kernel_dir(void);
 
+// The text magma ahead reads when given none, beside the kernels: "../text/ahead.txt" in a build tree,
+// "../share/magma/text/ahead.txt" in an install. Never NULL.
+const char *magma_ahead_text(void);
+
 // The user's folder, made by magma_home_make only. Never NULL; "" when neither MAGMA_HOME nor HOME is
 // set, which magma_home_make refuses.
 const char *magma_home(void);

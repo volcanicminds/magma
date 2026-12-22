@@ -14,6 +14,13 @@ const char *magma_ask(magma_ask_io *io, const char *question, const char *def) {
         if (def && *def) fprintf(io->out, "%s [%s]: ", question, def);
         else fprintf(io->out, "%s: ", question);
         fflush(io->out);
+        if (io->defaults) {
+            // The same question again: its default was refused, and would be for ever.
+            const int refused = strcmp(io->line, question) == 0;
+            snprintf(io->line, sizeof io->line, "%s", question);
+            fprintf(io->out, "%s\n", def && !refused ? def : "");
+            return refused ? NULL : def;
+        }
         if (!fgets(io->line, sizeof io->line, io->in)) {
             fputc('\n', io->out);
             return NULL;

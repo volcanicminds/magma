@@ -381,6 +381,10 @@ struct magma_fwd {
     uint64_t route_stride, router_in, router_in_stride;
     uint8_t routed[MAGMA_MAX_LAYER_SLOTS], predicted[MAGMA_MAX_LAYER_SLOTS];  // set when encoded, the MTP layer at n_layer
     int router_inputs;
+    // The batched prompt's (magma_fwd_keep_prompt_inputs): layer il's kept rows at
+    // il * kept_rows * n_embd halves, the token at kept_from + k * kept_every in row k; NULL when off.
+    magma_buf *kept;
+    uint32_t kept_every, kept_rows, kept_from;
     uint32_t n_pos;  // magma_fwd_position
     // A reset's or restore's number, from seq_ctr, which counts them over every sequence: a
     // checkpoint is valid only within its own, so only on the sequence it was saved from.
@@ -466,8 +470,7 @@ static uint64_t ple_bytes(const magma_fwd *f) {
     return f->q4 && hp->ple_layer >= 0 ? (uint64_t)(hp->ple_conv - 1) * hp->ple_ngram * f->res_len * sizeof(float) : 0;
 }
 
-// The model's key (magma_fwd_model_key), which ties read-ahead matrices and prompt states to it.
-static uint64_t model_key(const magma_model *m) {
+uint64_t magma_model_key(const magma_model *m) {
     const magma_tensor *r = m->layers[1].router;
     return magma_fnv64(magma_tensor_data(m, r), r->size < MAGMA_AHEAD_FIT_KEY_BYTES ? r->size : MAGMA_AHEAD_FIT_KEY_BYTES);
 }
@@ -1554,7 +1557,7 @@ int magma_fwd_set_ahead_fit(magma_fwd *f, const char *path, char *err, size_t er
     if (f->ahead_fit) return 0;
     uint64_t bytes, stride, n_mat;
     if (ahead_fit_layout(hp, &bytes, &stride, &n_mat, err, err_len) != 0) return -1;
-    const uint64_t key = model_key(m);
+    const uint64_t key = magma_model_key(m);
     FILE *fp = fopen(path, "rb");
     if (!fp) {
         magma_errf(err, err_len, "%s: %s", path, strerror(errno));
@@ -1969,7 +1972,7 @@ int magma_fwd_restore(magma_fwd *f, magma_fwd_checkpoint *c, char *err, size_t e
     return 0;
 }
 
-uint64_t magma_fwd_model_key(const magma_fwd *f) { return model_key(f->m); }
+uint64_t magma_fwd_model_key(const magma_fwd *f) { return magma_model_key(f->m); }
 
 static uint64_t head_hash(const magma_model *m, const magma_tensor *t) {
     return magma_fnv64(magma_tensor_data(m, t), t->size < MAGMA_AHEAD_FIT_KEY_BYTES ? t->size : MAGMA_AHEAD_FIT_KEY_BYTES);
@@ -1977,7 +1980,7 @@ static uint64_t head_hash(const magma_model *m, const magma_tensor *t) {
 
 uint64_t magma_fwd_states_key(const magma_fwd *f) {
     const magma_model *m = f->m;
-    const uint64_t parts[3] = {model_key(m), head_hash(m, m->layers[0].exps[MAGMA_PROJ_GATE]),
+    const uint64_t parts[3] = {magma_model_key(m), head_hash(m, m->layers[0].exps[MAGMA_PROJ_GATE]),
                                m->ple_embd ? head_hash(m, m->ple_embd) : 0};
     return magma_fnv64(parts, sizeof parts);
 }
@@ -2116,8 +2119,30 @@ const _Float16 *magma_fwd_router_input(const magma_fwd *f, uint32_t il) {
     return (const _Float16 *)((const uint8_t *)magma_buf_ptr(f->route) + f->router_in + il * f->router_in_stride);
 }
 
+int magma_fwd_keep_prompt_inputs(magma_fwd *f, uint32_t every, uint32_t rows, char *err, size_t err_len) {
+    const magma_hparams *hp = &f->m->hp;
+    if (f->kept || every == 0 || rows == 0) {
+        magma_errf(err, err_len, f->kept ? "the prompt's router inputs are kept already" : "no router inputs to keep");
+        return -1;
+    }
+    const uint64_t bytes = (uint64_t)hp->n_layer * rows * hp->n_embd * sizeof(_Float16);
+    if (!(f->kept = magma_buf_new(f->gpu, bytes))) {
+        magma_errf(err, err_len, "out of memory for %llu MB of router inputs", (unsigned long long)(bytes >> 20));
+        return -1;
+    }
+    f->kept_every = every;
+    f->kept_rows = rows;
+    return 0;
+}
+
+const _Float16 *magma_fwd_prompt_inputs(const magma_fwd *f, uint32_t il) {
+    if (!f->kept || il >= f->m->hp.n_layer) return NULL;
+    return (const _Float16 *)magma_buf_ptr(f->kept) + (uint64_t)il * f->kept_rows * f->m->hp.n_embd;
+}
+
 void magma_fwd_free(magma_fwd *f) {
     if (!f) return;
+    if (f->kept) magma_buf_free(f->kept);
     if (f->st.on) {
         pthread_mutex_lock(&f->st.lock);
         atomic_store(&f->st.stop, 1);
@@ -4355,12 +4380,26 @@ static int shared_gate_up(magma_batch *b, const magma_layer *L, const ffn_layer 
     return rc;
 }
 
+// The rows of u's MoE input in that magma_fwd_keep_prompt_inputs asks for, into f->kept.
+static int prompt_keep(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_unit *u, magma_arg in, char *err,
+                       size_t err_len) {
+    const uint32_t n = f->m->hp.n_embd, at = u->pos - f->kept_from, every = f->kept_every;
+    for (uint32_t t = (every - at % every) % every; t < u->n_tok; t += every) {
+        const uint64_t row = (uint64_t)il * f->kept_rows + (at + t) / every;
+        if (magma_k_to_f16(b, n, arg_at(in, (uint64_t)t * n * sizeof(float)),
+                           (magma_arg){f->kept, row * n * sizeof(_Float16)}, err, err_len))
+            return -1;
+    }
+    return 0;
+}
+
 // The MoE block's routes of u's tokens, from its normed input in into u's eids and ew.
 static int prompt_route(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_unit *u, magma_arg in, char *err,
                         size_t err_len) {
     const magma_hparams *hp = &f->m->hp;
     const magma_arg logits = p_arg(f, f->p.logits);
-    return router_matmul(f, b, il, u->n_tok, in, logits, err, err_len) ||
+    return (f->kept && prompt_keep(f, b, il, u, in, err, err_len)) ||
+                   router_matmul(f, b, il, u->n_tok, in, logits, err, err_len) ||
                    magma_k_route(b, hp->n_expert, hp->n_expert_used, u->n_tok, logits, u->eids, u->ew, err, err_len)
                ? -1
                : 0;
@@ -4804,6 +4843,14 @@ static int prompt_run(magma_fwd *f, const uint32_t *tokens, uint32_t n, uint32_t
         magma_errf(err, err_len, "a batched prompt needs the expert cache, without %s",
                  !f->x ? "the experts mapped from the file" : "router inputs");
         return -1;
+    }
+    if (f->kept) {
+        if ((n - 1) / f->kept_every >= f->kept_rows) {
+            magma_errf(err, err_len, "a prompt of %u tokens, more than the %u router inputs kept of one in %u", n,
+                     f->kept_rows, f->kept_every);
+            return -1;
+        }
+        f->kept_from = pos;
     }
     // A guess describes the micro-batch before in the same prompt: decode steps since then replaced
     // cached experts.

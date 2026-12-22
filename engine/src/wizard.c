@@ -30,8 +30,6 @@
 // The deepest folder level searched: LM Studio's publisher/repo/file puts a model at 3, Ollama's
 // blobs at 2.
 #define MAX_DEPTH 5
-// Room for the command line the answers make: the asked options and those carried from the file.
-#define MAX_ARGS 256
 
 // The contexts offered, those over the model's own left out.
 static const uint32_t ctx_offer[] = {8192, 16384, 32768, 65536, 131072, 262144};
@@ -52,12 +50,7 @@ static void opt_text(const magma_args *prev, magma_opt o, char *buf, size_t len)
     else snprintf(buf, len, "%.15g", d->def);
 }
 
-typedef struct {
-    char **v;
-    size_t n, cap;
-} paths;
-
-static int paths_push(paths *p, const char *s) {
+static int paths_push(magma_paths *p, const char *s) {
     if (p->n == p->cap) {
         const size_t cap = p->cap ? 2 * p->cap : 16;
         char **v = realloc(p->v, cap * sizeof *v);
@@ -70,7 +63,7 @@ static int paths_push(paths *p, const char *s) {
     return 0;
 }
 
-static void paths_free(paths *p) {
+void magma_paths_free(magma_paths *p) {
     for (size_t k = 0; k < p->n; k++) free(p->v[k]);
     free(p->v);
     memset(p, 0, sizeof *p);
@@ -94,9 +87,7 @@ static int is_runnable(const char *path) {
     return 1;
 }
 
-// The models magma runs under the folders of dirs (':' separated), sorted, and the count of other
-// GGUF files to *skipped; a folder that cannot be read is skipped. 0, or -1 out of memory.
-static int find_models(const char *dirs, paths *out, int *skipped) {
+int magma_find_models(const char *dirs, magma_paths *out, int *skipped) {
     *skipped = 0;
     char *copy = strdup(dirs);
     if (!copy) return -1;
@@ -190,53 +181,20 @@ static void free_argv(int argc, char **argv) {
 }
 
 static int push(char **argv, int *argc, const char *s) {
-    if (*argc >= MAX_ARGS) return -1;
+    if (*argc >= MAGMA_SERVER_ARGS) return -1;
     argv[(*argc)++] = (char *)s;
     return 0;
 }
 
-int magma_wizard(const char *path, const char *argv0, const char *profile_path, FILE *in, FILE *out) {
-    magma_ask_io io = magma_ask_open(in, out);
-    char err[512];
-    int rc = 1, prev_argc = 0, model_open = 0, parsed = 0, prev_parsed = 0, argc = 0;
-    char **prev_argv = NULL, *argv[MAX_ARGS];
-    magma_args prev_args, a;
-    const magma_args *prev = NULL;
-    paths models = {0};
+int magma_ask_server(magma_ask_io *io, const char *model_path, const char *profile_path, const magma_args *prev,
+                     int drafter, const char *argv0, magma_server *s_out) {
+    FILE *const out = io->out;
+    char err[512], **const argv = s_out->argv;
+    int rc = 1, model_open = 0, argc = 0;
     magma_model m;
-
-    // An existing file: its answers as the defaults, or a reset; it is kept as path.bak either way.
-    const int exists = access(path, F_OK) == 0;
-    if (exists) {
-        int valid = magma_settings_argv(path, argv0, &prev_argc, &prev_argv, err, sizeof err) == 0;
-        if (!valid) fprintf(out, "%s: %s\n", path, err);
-        else if (!(prev_parsed = magma_args_parse(prev_argc, prev_argv, &prev_args) == 0) && (valid = 0, 1))
-            fprintf(out, "%s: its settings do not parse (above)\n", path);
-        else if (prev_args.cmd != MAGMA_CMD_SERVE && (valid = 0, 1))
-            fprintf(out, "%s: it runs %s; the wizard writes serve's settings\n", path,
-                    magma_cmds[prev_args.cmd].name);
-        static const char *const words[] = {"edit", "reset", "quit"};
-        static const char *const notes[] = {"ask again with its values as the defaults",
-                                            "ask again from the defaults", "leave it as it is"};
-        fprintf(out, "%s holds settings already.\n", path);
-        int k = valid ? magma_ask_choice(&io, "Edit, reset or quit", words, notes, 3, 0)
-                      : magma_ask_choice(&io, "Reset or quit", words + 1, notes + 1, 2, 0);
-        if (k >= 0 && !valid) k++;
-        if (k < 0 || k == 2) {
-            rc = 2;
-            goto done;
-        }
-        if (k == 1) {
-            char q[PATH_MAX + 64];
-            snprintf(q, sizeof q, "Reset to the defaults? The file is kept as %s.bak", path);
-            if (magma_ask_yes(&io, q, 0) != 1) {
-                rc = 2;
-                goto done;
-            }
-        } else {
-            prev = &prev_args;
-        }
-    }
+    memset(s_out, 0, sizeof *s_out);
+    char *const model = s_out->model;
+    snprintf(model, sizeof s_out->model, "%s", model_path);
 
     wplan p;
     memset(&p, 0, sizeof p);
@@ -244,47 +202,12 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
         fprintf(out, "%s; magma profile writes it\n", err);
         goto done;
     }
-    if (magma_memory_free_percent(&p.free_percent, err, sizeof err) != 0) {
+    if (magma_memory_free_percent(&p.free_percent, err, sizeof err) != 0 ||
+        magma_model_open(&m, model, err, sizeof err) != 0) {
         fprintf(out, "%s\n", err);
         goto done;
     }
-
-    // The model.
-    const char *dirs = magma_model_dirs();
-    int skipped;
-    if (find_models(dirs, &models, &skipped) != 0) {
-        fprintf(out, "out of memory\n");
-        goto done;
-    }
-    fprintf(out, "Models magma runs, found in %s (MAGMA_MODEL_DIRS):\n", *dirs ? dirs : "no folder");
-    for (size_t k = 0; k < models.n; k++) {
-        struct stat st;
-        fprintf(out, "  %zu) %s (%.1f GB)\n", k + 1, models.v[k], stat(models.v[k], &st) == 0 ? st.st_size / 1e9 : 0);
-    }
-    if (!models.n) fprintf(out, "  none: answer a model file's path\n");
-    if (skipped) fprintf(out, "  (%d other GGUF files of an architecture or a type magma does not take)\n", skipped);
-    char model[PATH_MAX];
-    const char *model_def = prev ? prev->pos[0] : models.n ? "1" : NULL;
-    for (;;) {
-        const char *s = magma_ask(&io, "Model: its number or its path", model_def);
-        if (!s) {
-            rc = 2;
-            goto done;
-        }
-        char *end;
-        const unsigned long k = strtoul(s, &end, 10);
-        const char *pick = *s && !*end && k >= 1 && k <= models.n ? models.v[k - 1] : s;
-        if (!realpath(pick, model)) {
-            fprintf(out, "%s: %s\n", pick, strerror(errno));
-            continue;
-        }
-        if (magma_model_open(&m, model, err, sizeof err) != 0) {
-            fprintf(out, "%s\n", err);
-            continue;
-        }
-        model_open = 1;
-        break;
-    }
+    model_open = 1;
     p.c = magma_profile_find_cache(&p.prof, model);
     char beside[PATH_MAX + 8];
     snprintf(beside, sizeof beside, "%s.ahead", model);
@@ -305,18 +228,20 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
         fprintf(out, "This model has no measured cache in the profile: magma recommend measures it.\n");
 
     int mode;
-    char budget_val[64] = "";
-    if (ask_budget(&io, &p, prev, &mode, budget_val, sizeof budget_val) != 0) {
+    char *const budget_val = s_out->budget;
+    if (ask_budget(io, &p, prev, &mode, budget_val, sizeof s_out->budget) != 0) {
         rc = 2;
         goto done;
     }
 
     // MTP, then the KV cache it decides.
     int mtp = 0;
-    if (m.has_mtp) {
+    if (drafter) {
+        // The drafter drafts, and only one of the two can.
+    } else if (m.has_mtp) {
         fprintf(out, "\nThis model has an MTP layer: it drafts a token a step, checked with the next, for a faster "
                      "decode; it needs the KV cache at f16, which takes more memory at long contexts.\n");
-        mtp = magma_ask_yes(&io, magma_opts[MAGMA_OPT_MTP].question, prev && magma_args_has(prev, MAGMA_OPT_MTP));
+        mtp = magma_ask_yes(io, magma_opts[MAGMA_OPT_MTP].question, prev && magma_args_has(prev, MAGMA_OPT_MTP));
         if (mtp < 0) {
             rc = 2;
             goto done;
@@ -336,7 +261,7 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
         const char *const notes[] = {auto_note, "8 bits (q8_0 blocks): about half the KV memory", "f16"};
         const int def = prev ? magma_args_kv(prev) == 1 ? 1 : magma_args_kv(prev) == 0 ? 2 : 0 : 0;
         fprintf(out, "\n");
-        const int k = magma_ask_choice(&io, magma_opts[MAGMA_OPT_KV_Q8].question, words, notes, 3, def);
+        const int k = magma_ask_choice(io, magma_opts[MAGMA_OPT_KV_Q8].question, words, notes, 3, def);
         if (k < 0) {
             rc = 2;
             goto done;
@@ -345,14 +270,14 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
     }
 
     // Experts a token: the model's own, or fewer with a warning; the plans take the count.
-    char experts[16], experts_def[16];
+    char *const experts = s_out->experts, experts_def[16];
     if (prev && magma_args_has(prev, MAGMA_OPT_EXPERTS)) opt_text(prev, MAGMA_OPT_EXPERTS, experts_def, sizeof experts_def);
     else snprintf(experts_def, sizeof experts_def, "%u", own_experts);
     fprintf(out, "\n");
     uint32_t n_experts;
     for (;;) {
-        if (magma_ask_opt(&io, MAGMA_OPT_EXPERTS, magma_opts[MAGMA_OPT_EXPERTS].question, experts_def, experts,
-                          sizeof experts) != 0) {
+        if (magma_ask_opt(io, MAGMA_OPT_EXPERTS, magma_opts[MAGMA_OPT_EXPERTS].question, experts_def, experts,
+                          sizeof s_out->experts) != 0) {
             rc = 2;
             goto done;
         }
@@ -378,7 +303,7 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
     // The context: the offers that fit, with the expert cache each leaves; nothing fitting asks the
     // memory again.
     const uint64_t ctx_max = model_ctx ? model_ctx : (uint64_t)magma_opts[MAGMA_OPT_CTX].max;
-    char ctx[16];
+    char *const ctx = s_out->ctx;
     for (;;) {
         const magma_budget_opt bo = budget_of(mode, budget_val);
         uint32_t fit[N_CTX_OFFER];
@@ -399,8 +324,17 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
         }
         if (*why) fprintf(out, "  (%s)\n", why);
         if (!n_fit) {
+            // The defaults alone would give the same budget for ever.
+            if (io->defaults) {
+                fprintf(out, "No context fits this memory: close some apps, or answer the questions to give another.\n");
+                goto done;
+            }
             fprintf(out, "No context fits this memory: choose another.\n");
-            if (ask_budget(&io, &p, prev, &mode, budget_val, sizeof budget_val) != 0) {
+            if (magma_memory_free_percent(&p.free_percent, err, sizeof err) != 0) {
+                fprintf(out, "%s\n", err);
+                goto done;
+            }
+            if (ask_budget(io, &p, prev, &mode, budget_val, sizeof s_out->budget) != 0) {
                 rc = 2;
                 goto done;
             }
@@ -412,7 +346,7 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
         for (int k = 0; k < n_fit; k++) def_fits |= fit[k] == strtoul(def, NULL, 10);
         if (!def_fits) snprintf(def, sizeof def, "%u", fit[n_fit - 1]);
         for (;;) {
-            const char *s = magma_ask(&io, "Context: a number of the list, or the positions", def);
+            const char *s = magma_ask(io, "Context: a number of the list, or the positions", def);
             if (!s) {
                 rc = 2;
                 goto done;
@@ -420,7 +354,7 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
             char *end;
             const unsigned long k = strtoul(s, &end, 10);
             if (*s && !*end && k >= 1 && k <= (unsigned long)n_fit) {
-                snprintf(ctx, sizeof ctx, "%u", fit[k - 1]);
+                snprintf(ctx, sizeof s_out->ctx, "%u", fit[k - 1]);
                 break;
             }
             magma_budget b;
@@ -430,7 +364,7 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
             } else if (plan_ctx(&p, &m, &bo, (uint32_t)k, kv, mtp, &b, err, sizeof err) != 0) {
                 fprintf(out, "%lu does not fit: %s\n", k, err);
             } else {
-                snprintf(ctx, sizeof ctx, "%lu", k);
+                snprintf(ctx, sizeof s_out->ctx, "%lu", k);
                 break;
             }
         }
@@ -438,25 +372,26 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
     }
 
     // The server.
-    char port[16], def[PATH_MAX];
+    char *const port = s_out->port, def[PATH_MAX];
     opt_text(prev, MAGMA_OPT_PORT, def, sizeof def);
     fprintf(out, "\n");
-    if (magma_ask_opt(&io, MAGMA_OPT_PORT, magma_opts[MAGMA_OPT_PORT].question, def, port, sizeof port) != 0) {
+    if (magma_ask_opt(io, MAGMA_OPT_PORT, magma_opts[MAGMA_OPT_PORT].question, def, port, sizeof s_out->port) != 0) {
         rc = 2;
         goto done;
     }
-    char state_dir[PATH_MAX] = "", convs[16], gb[32], idle[16];
+    char *const state_dir = s_out->state_dir, *const convs = s_out->convs, *const gb = s_out->gb,
+                *const idle = s_out->idle;
     opt_text(prev, MAGMA_OPT_STATE_DIR, def, sizeof def);
     fprintf(out, "\nPrompt states on disk let a conversation that comes back, after another or a restart, skip its "
-                 "prompt.\n");
+                 "prompt. They hold what was written in it, in a folder made readable by you alone.\n");
     for (;;) {
-        const char *s = magma_ask(&io, magma_opts[MAGMA_OPT_STATE_DIR].question, *def ? def : "none");
+        const char *s = magma_ask(io, magma_opts[MAGMA_OPT_STATE_DIR].question, *def ? def : "none");
         if (!s) {
             rc = 2;
             goto done;
         }
         if (strcmp(s, "none") == 0) break;
-        if (magma_opt_valid(MAGMA_OPT_STATE_DIR, s) && strlen(s) < sizeof state_dir) {
+        if (magma_opt_valid(MAGMA_OPT_STATE_DIR, s) && strlen(s) < sizeof s_out->state_dir) {
             memcpy(state_dir, s, strlen(s) + 1);
             break;
         }
@@ -465,10 +400,10 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
     if (*state_dir) {
         static const magma_opt so[] = {MAGMA_OPT_STATE_CONVS, MAGMA_OPT_STATE_GB, MAGMA_OPT_STATE_IDLE};
         char *const sv[] = {convs, gb, idle};
-        const size_t sl[] = {sizeof convs, sizeof gb, sizeof idle};
+        const size_t sl[] = {sizeof s_out->convs, sizeof s_out->gb, sizeof s_out->idle};
         for (int k = 0; k < 3; k++) {
             opt_text(prev, so[k], def, sizeof def);
-            if (magma_ask_opt(&io, so[k], magma_opts[so[k]].question, def, sv[k], sl[k]) != 0) {
+            if (magma_ask_opt(io, so[k], magma_opts[so[k]].question, def, sv[k], sl[k]) != 0) {
                 rc = 2;
                 goto done;
             }
@@ -477,7 +412,7 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
 
     // The command line the answers make, checked by the parser as a typed one; the file's options
     // the wizard does not ask go along unchanged, but the diagnostic ones.
-    char *after[MAX_ARGS];
+    char *after[MAGMA_SERVER_ARGS];
     int n_after = 0, full = 0;
     full |= push(argv, &argc, argv0);
     if (mode > 0) {
@@ -523,11 +458,99 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
         fprintf(out, "too many options\n");
         goto done;
     }
-    if (magma_args_parse(argc, argv, &a) != 0) {
-        fprintf(out, "the answers make no valid command (above): a wizard bug\n");
+    if (magma_args_parse(argc, argv, &s_out->a) != 0) {
+        fprintf(out, "the answers make no valid command (above): a bug of these questions\n");
         goto done;
     }
-    parsed = 1;
+    rc = 0;
+
+done:
+    if (model_open) magma_model_close(&m);
+    return rc;
+}
+
+int magma_wizard(const char *path, const char *argv0, const char *profile_path, FILE *in, FILE *out) {
+    magma_ask_io io = magma_ask_open(in, out);
+    char err[512];
+    int rc = 1, prev_argc = 0, prev_parsed = 0, answered = 0;
+    char **prev_argv = NULL;
+    magma_args prev_args;
+    const magma_args *prev = NULL;
+    magma_paths models = {0};
+    static magma_server s;
+
+    // An existing file: its answers as the defaults, or a reset; it is kept as path.bak either way.
+    const int exists = access(path, F_OK) == 0;
+    if (exists) {
+        int valid = magma_settings_argv(path, argv0, &prev_argc, &prev_argv, err, sizeof err) == 0;
+        if (!valid) fprintf(out, "%s: %s\n", path, err);
+        else if (!(prev_parsed = magma_args_parse(prev_argc, prev_argv, &prev_args) == 0) && (valid = 0, 1))
+            fprintf(out, "%s: its settings do not parse (above)\n", path);
+        else if (prev_args.cmd != MAGMA_CMD_SERVE && (valid = 0, 1))
+            fprintf(out, "%s: it runs %s; the wizard writes serve's settings\n", path,
+                    magma_cmds[prev_args.cmd].name);
+        static const char *const words[] = {"edit", "reset", "quit"};
+        static const char *const notes[] = {"ask again with its values as the defaults",
+                                            "ask again from the defaults", "leave it as it is"};
+        fprintf(out, "%s holds settings already.\n", path);
+        int k = valid ? magma_ask_choice(&io, "Edit, reset or quit", words, notes, 3, 0)
+                      : magma_ask_choice(&io, "Reset or quit", words + 1, notes + 1, 2, 0);
+        if (k >= 0 && !valid) k++;
+        if (k < 0 || k == 2) {
+            rc = 2;
+            goto done;
+        }
+        if (k == 1) {
+            char q[PATH_MAX + 64];
+            snprintf(q, sizeof q, "Reset to the defaults? The file is kept as %s.bak", path);
+            if (magma_ask_yes(&io, q, 0) != 1) {
+                rc = 2;
+                goto done;
+            }
+        } else {
+            prev = &prev_args;
+        }
+    }
+
+    // The model.
+    const char *dirs = magma_model_dirs();
+    int skipped;
+    if (magma_find_models(dirs, &models, &skipped) != 0) {
+        fprintf(out, "out of memory\n");
+        goto done;
+    }
+    fprintf(out, "Models magma runs, found in %s (MAGMA_MODEL_DIRS):\n", *dirs ? dirs : "no folder");
+    for (size_t k = 0; k < models.n; k++) {
+        struct stat st;
+        fprintf(out, "  %zu) %s (%.1f GB)\n", k + 1, models.v[k], stat(models.v[k], &st) == 0 ? st.st_size / 1e9 : 0);
+    }
+    if (!models.n) fprintf(out, "  none: answer a model file's path\n");
+    if (skipped) fprintf(out, "  (%d other GGUF files of an architecture or a type magma does not take)\n", skipped);
+    char model[PATH_MAX];
+    const char *model_def = prev ? prev->pos[0] : models.n ? "1" : NULL;
+    for (;;) {
+        const char *given = magma_ask(&io, "Model: its number or its path", model_def);
+        if (!given) {
+            rc = 2;
+            goto done;
+        }
+        char *end;
+        const unsigned long k = strtoul(given, &end, 10);
+        const char *pick = *given && !*end && k >= 1 && k <= models.n ? models.v[k - 1] : given;
+        magma_model m;
+        if (!realpath(pick, model)) {
+            fprintf(out, "%s: %s\n", pick, strerror(errno));
+        } else if (magma_model_open(&m, model, err, sizeof err) != 0) {
+            fprintf(out, "%s\n", err);
+        } else {
+            magma_model_close(&m);
+            break;
+        }
+    }
+    rc = magma_ask_server(&io, model, profile_path, prev, 0, argv0, &s);
+    if (rc) goto done;
+    answered = 1;
+    rc = 1;
 
     if (exists) {
         char bak[PATH_MAX + 8];
@@ -538,7 +561,7 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
         }
         fprintf(out, "\nThe old settings are kept in %s.\n", bak);
     }
-    if (magma_settings_write(path, &a, err, sizeof err) != 0) {
+    if (magma_settings_write(path, &s.a, err, sizeof err) != 0) {
         fprintf(out, "%s\n", err);
         goto done;
     }
@@ -555,10 +578,9 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
     rc = 0;
 
 done:
-    if (parsed) magma_args_free(&a);
-    if (model_open) magma_model_close(&m);
+    if (answered) magma_args_free(&s.a);
     if (prev_parsed) magma_args_free(&prev_args);
     if (prev_argv) free_argv(prev_argc, prev_argv);
-    paths_free(&models);
+    magma_paths_free(&models);
     return rc;
 }

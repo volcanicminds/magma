@@ -10,7 +10,7 @@ The engine is written in C, with a thin Objective-C layer over Metal (`src/gpu.m
 make -C engine
 ```
 
-The build uses `-Werror` and targets macOS 15.0 or later. Every link first runs `check_opts.sh`, which fails when an option is read anywhere but `src/opts.c`. The kernels are compiled from `kernels/` when the engine starts, so a kernel change needs no rebuild. The paths of `kernels/` and of the hardware profile are fixed at build time.
+The build uses `-Werror` and targets macOS 15.0 or later. Every link first runs `check_opts.sh`, which fails when an option is read anywhere but `src/opts.c`. The kernels are compiled from `kernels/` when the engine starts, so a kernel change needs no rebuild. The binary finds `kernels/` and `text/` from its own place (`src/paths.h`).
 
 Run the binary where the Metal GPU is visible: a sandbox that hides the device makes it stop with `no Metal device`.
 
@@ -18,7 +18,8 @@ Run the binary where the Metal GPU is visible: a sandbox that hides the device m
 
 | Files in `src/` | What they do |
 |---|---|
-| `main.c`, `opts.c`, `wizard.c` | commands, the one registry of options, the settings wizard |
+| `main.c`, `opts.c` | commands, the one registry of options |
+| `setup.c`, `models.c`, `wizard.c`, `ask.c`, `paths.c`, `fileio.c` | `magma setup` and `uninstall`, the map of the user's models, the settings wizard, their questions, the folders, the small files kept in them |
 | `gguf.c`, `model.c`, `weights.c` | the GGUF reader, the models' tensors, the weights handed to Metal without copies |
 | `fwd.c`, `kernels.c`, `gpu.m` | the GPU forward, the kernels' dispatches, the Metal interface |
 | `experts.c`, `cache.c`, `budget.c` | the expert weights and their cache, the memory budget |
@@ -29,16 +30,16 @@ Run the binary where the Metal GPU is visible: a sandbox that hides the device m
 | `chat.c`, `reply.c`, `tokenizer.c`, `unicode.c`, `json.c`, `sampler.c` | chat prompts, replies and tool calls, tokens, sampling |
 | `schema.c`, `schemagbnf.c`, `grammar.c` | tool schemas turned into grammars, and the grammars' matcher |
 | `ref.c`, `refgpu.c`, `quant.c`, `dfref.c` | the CPU reference the kernels are checked against |
-| `realign.c`, `dfconvert.c` | a model's copy aligned to 4 KiB, a DFlash 2 drafter's checkpoint converted to the GGUF magma reads |
+| `realign.c`, `dfconvert.c`, `aheadfit.c` | a model's copy aligned to 4 KiB, a DFlash 2 drafter's checkpoint converted to the GGUF magma reads, the read-ahead's matrices fitted on a text |
 | `selftest.c`, `kcheck.c`, `kld.c`, `qsacheck.c` | the checks |
 
-In `kernels/`, the files named `ggml*` hold kernels taken from llama.cpp, `rtile.metal` holds the register tile of the fast mode, `dflash.metal` the drafter's kernels and `ops.metal` the smaller kernels of the engine's own. The headers are shared between the C code and the kernels.
+`text/` holds the text `magma ahead` reads. In `kernels/`, the files named `ggml*` hold kernels taken from llama.cpp, `rtile.metal` holds the register tile of the fast mode, `dflash.metal` the drafter's kernels and `ops.metal` the smaller kernels of the engine's own. The headers are shared between the C code and the kernels.
 
 ## Checks
 
 `engine/build/magma selftest` needs no model. Each comparison in it is also run against a planted defect, which it must catch. `magma kernels <gguf>` compares the matrix products on a model's own weights with the CPU reference. `magma kl <gguf> <base file>` measures the KL divergence and perplexity against the logits that llama.cpp's `llama-perplexity --kl-divergence-base` writes. After a change to a kernel or to the arithmetic of the forward, run all three.
 
-`magma help` lists every command, including those that time kernels and replay routes, and `magma help <command>` its options. A few commands and options read files that no tool in this repository writes: `replyparse`, `toolgrammar` and the fitted read-ahead matrices.
+`magma help` lists every command, including those that time kernels and replay routes, and `magma help <command>` its options. Two commands read files that no tool in this repository writes: `replyparse` and `toolgrammar`.
 
 ## Tools
 

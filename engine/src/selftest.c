@@ -21,7 +21,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "aheadfit.h"
 #include "anthropic.h"
+#include "ask.h"
 #include "budget.h"
 #include "cache.h"
 #include "bytes.h"
@@ -3287,6 +3289,31 @@ static int text_is(const magma_args *a, magma_opt o, const char *want) {
     return s && strcmp(s, want) == 0;
 }
 
+// The questions (ask.h) with every default taken: other questions go on, one asked again ends them, as
+// its default was refused; the same question asked twice of an input takes both answers.
+static int test_ask(void) {
+    FILE *out = fopen("/dev/null", "w"), *in = tmpfile();
+    if (!out || !in) {
+        if (out) fclose(out);
+        if (in) fclose(in);
+        return report(0, "questions: a temporary file");
+    }
+    magma_ask_io io = magma_ask_open(in, out);
+    io.defaults = 1;
+    const char *a = magma_ask(&io, "Folder", "x"), *b = magma_ask(&io, "Port", "y"), *c = magma_ask(&io, "Port", "y");
+    int ok = a && !strcmp(a, "x") && b && !strcmp(b, "y") && !c;
+    fputs("1\n2\n", in);
+    rewind(in);
+    io = magma_ask_open(in, out);
+    for (int k = 1; k <= 2; k++) {
+        const char *s = magma_ask(&io, "Port", "y");
+        ok &= s && atoi(s) == k;
+    }
+    fclose(in);
+    fclose(out);
+    return report(ok, "questions: a default refused ends them, an answer refused is asked again");
+}
+
 // The files magma prepares: a drafter's Q4_K blocks (dfconvert.h) and the realigned copy (realign.h).
 static int test_convert(void) {
     int failed = 0;
@@ -3335,6 +3362,45 @@ static int test_convert(void) {
     unlink(in);
     unlink(out);
     rmdir(dir);
+    return failed;
+}
+
+// The read-ahead's fit (aheadfit.h): the solution w meets the ridge's own equation, (x'x + a I) w' =
+// x'y with a the ridge's share of x'x's mean diagonal, summed here row by row over more rows than the
+// fit takes at a time.
+static int test_aheadfit(void) {
+    enum { N = 1100, IN = 24, OUT = 3 };
+    static float x[N * IN], y[N * OUT];
+    uint32_t u = 7;
+    for (int i = 0; i < N * IN; i++) {
+        u = u * 1103515245u + 12345u;
+        x[i] = (float)((int)(u >> 16 & 0x7fff) - 16384) / 8192.0f;
+    }
+    for (int r = 0; r < N; r++)
+        for (int o = 0; o < OUT; o++) y[r * OUT + o] = x[r * IN + o] - 2 * x[r * IN + 5 + o] + (r % 3 == 0 ? 0.5f : 0);
+    double w[OUT * IN], mean = 0, worst[2] = {0};
+    char err[200] = "";
+    int ok = 1;
+    for (int i = 0; i < N * IN; i++) mean += (double)x[i] * x[i] / IN;
+    // The second fit, a row short, is the defect the equation must find.
+    for (int short_by = 0; ok && short_by < 2; short_by++) {
+        ok = magma_aheadfit_ridge(x, y, N - (uint32_t)short_by, IN, OUT, w, err, sizeof err) == 0;
+        for (int o = 0; ok && o < OUT; o++)
+            for (int i = 0; i < IN; i++) {
+                double left = MAGMA_AHEADFIT_RIDGE * mean * w[o * IN + i];
+                for (int r = 0; r < N; r++) {
+                    double guess = 0;
+                    for (int j = 0; j < IN; j++) guess += w[o * IN + j] * x[r * IN + j];
+                    left += x[r * IN + i] * (guess - y[r * OUT + o]);
+                }
+                worst[short_by] = fmax(worst[short_by], fabs(left) / mean);
+            }
+    }
+    if (!ok) printf("  %s\n", err);
+    int failed = report(ok && worst[0] < 1e-12 && worst[1] > 1e-6, "the read-ahead's fit solves its ridge equation");
+    memset(x, 0, sizeof x);
+    failed |= report(magma_aheadfit_ridge(x, y, N, IN, OUT, w, err, sizeof err) != 0 && *err,
+                     "rows of zeros refused by the read-ahead's fit");
     return failed;
 }
 
@@ -5186,6 +5252,8 @@ int magma_selftest(void) {
     failed |= test_thermal_awake();
     failed |= test_profile();
     failed |= test_convert();
+    failed |= test_aheadfit();
+    failed |= test_ask();
     failed |= test_models();
     failed |= test_budget();
     failed |= test_draft();
