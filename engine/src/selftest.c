@@ -3320,6 +3320,16 @@ static int test_convert(void) {
     FILE *null = fopen("/dev/null", "w");
     uint64_t slices, on_grid;
     magma_gguf g;
+    // A source named as the copy's temporary file is refused, and still whole after it.
+    size_t kept_len = 0;
+    char *kept = NULL;
+    const int refused = null && magma_file_replace(part, b.data, b.len, err, sizeof err) == 0 &&
+                        magma_realign(part, out, null, err, sizeof err) != 0 && strstr(err, "is the file read") &&
+                        (kept = magma_file_read(part, b.len, &kept_len, err, sizeof err)) != NULL &&
+                        kept_len == b.len && memcmp(kept, b.data, b.len) == 0;
+    failed |= report(refused, "a GGUF named as its copy's temporary file refused and left whole");
+    free(kept);
+    unlink(part);
     int ok = null && magma_file_replace(in, b.data, b.len, err, sizeof err) == 0 &&
              magma_realign(in, out, null, err, sizeof err) == 0 && magma_gguf_open(&g, out, NULL, err, sizeof err) == 0;
     if (ok) {

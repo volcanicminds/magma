@@ -19,8 +19,10 @@ int magma_file_replace(const char *path, const void *data, size_t len, char *err
 
 // A large file written in one pass: <out>.part, begun anew (its name goes to part, PATH_MAX bytes),
 // becomes out only when whole and synced, so a file named out is never a cut one. An existing out is
-// refused, before the first byte and again at the rename. NULL, or -1, with the reason in err.
-FILE *magma_part_open(const char *out, char *part, char *err, size_t err_len);
+// refused, before the first byte and again at the rename, and so is a <out>.part that is the file open
+// as src, the one out is made from (-1: none): beginning it anew would cut the source. NULL, or -1,
+// with the reason in err.
+FILE *magma_part_open(const char *out, int src, char *part, char *err, size_t err_len);
 // Closes f in either case; on a failure the part is removed.
 int magma_part_keep(FILE *f, const char *part, const char *out, char *err, size_t err_len);
 void magma_part_drop(FILE *f, const char *part);

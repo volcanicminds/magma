@@ -92,7 +92,7 @@ int magma_aheadfit_write(const magma_model *m, const _Float16 *rows, uint32_t n_
         return -1;
     }
     char part[PATH_MAX];
-    FILE *f = magma_part_open(out, part, err, err_len);
+    FILE *f = magma_part_open(out, m->gguf.fd, part, err, err_len);
     if (!f) return -1;
     const size_t cells = (size_t)ne * d;
     float *x = malloc((size_t)n_rows * d * sizeof *x), *next = malloc((size_t)n_rows * d * sizeof *next),

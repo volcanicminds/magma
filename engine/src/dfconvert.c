@@ -684,7 +684,7 @@ int magma_dfconvert(const char *dir, const char *out, FILE *show, char *err, siz
         goto end;
     }
 
-    if (!(f = magma_part_open(out, part, err, err_len))) goto end;
+    if (!(f = magma_part_open(out, -1, part, err, err_len))) goto end;
     int bad = fwrite(h.b.p, 1, h.b.n, f) != h.b.n;
     for (size_t k = 0; !bad && k < v->n; k++) {
         uint8_t *mem;

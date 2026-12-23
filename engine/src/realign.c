@@ -140,7 +140,7 @@ int magma_realign(const char *in, const char *out, FILE *show, char *err, size_t
         goto end;
     }
     if (new_header(&g, &h, off, &data_len, err, err_len)) goto end;
-    if (!(f = magma_part_open(out, part, err, err_len))) goto end;
+    if (!(f = magma_part_open(out, g.fd, part, err, err_len))) goto end;
     const int fd = fileno(f);
     struct statfs fs;
     const uint64_t need = h.n + data_len, room = fstatfs(fd, &fs) == 0 ? (uint64_t)fs.f_bavail * fs.f_bsize : UINT64_MAX;
