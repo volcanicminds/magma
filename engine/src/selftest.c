@@ -230,6 +230,7 @@ static int test_gguf(void) {
         { MAGMA_T_Q6_K, 420 }, { MAGMA_T_IQ2_XS, 148 }, { MAGMA_T_IQ3_XXS, 196 }, { MAGMA_T_IQ3_S, 220 },
         { MAGMA_T_BF16, 1024 }, { MAGMA_T_F16, 1024 }, { MAGMA_T_IQ4_NL, 288 }, { MAGMA_T_IQ4_XS, 272 },
         { MAGMA_T_IQ2_XXS, 132 }, { MAGMA_T_IQ2_S, 164 }, { MAGMA_T_IQ1_S, 100 }, { MAGMA_T_IQ1_M, 112 },
+        { MAGMA_T_Q2_K, 168 },
     };
     int ok = 1;
     for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
@@ -241,14 +242,14 @@ static int test_gguf(void) {
             magma_gguf_close(&g);
         }
     }
-    failed |= report(ok, "synthetic GGUF parses with the seventeen readable types and their sizes");
+    failed |= report(ok, "synthetic GGUF parses with the eighteen readable types and their sizes");
 
     // Refusals: an unknown type id, a known type with no reader, a tensor past the end, a cut header.
     // The header is 57 bytes of preamble and metadata, then 41 of tensor info: keeping 90 cuts the info.
     // A row of 2^62 F32 values is 2^64 bytes: the size must not wrap to 0 and pass the bounds check.
     const struct { uint32_t type; uint64_t ne0, bytes; size_t keep; const char *what; } bad[] = {
         { 99, 256, 2048, 0, "unknown type id 99" },
-        { 10, 256, 2048, 0, "Q2_K, a type the engine cannot read" },
+        { 11, 256, 2048, 0, "Q3_K, a type the engine cannot read" },
         { MAGMA_T_F32, 256, 2047, 0, "tensor one byte past the end" },
         { MAGMA_T_F32, 256, 2048, 90, "file cut inside the tensor info" },
         { MAGMA_T_F32, 1ull << 62, 2048, 0, "a row whose byte size overflows 64 bits" },
@@ -282,14 +283,14 @@ static int test_gguf(void) {
                               "type, by the type when none is asked for; a file without one refused, qwen35moe and "
                               "qwen4exp files taken");
 
-    // The model's type switch accepts exactly the fifteen weight types among all ids.
+    // The model's type switch accepts exactly the sixteen weight types among all ids.
     int accepted = 0, iq4_nl = magma_weight_type_ok(MAGMA_T_IQ4_NL);
     for (uint32_t t = 0; t < 256; t++) accepted += magma_weight_type_ok(t);
-    failed |= report(accepted == 15 && !iq4_nl && magma_weight_type_ok(MAGMA_T_BF16) && magma_weight_type_ok(MAGMA_T_IQ4_XS) &&
+    failed |= report(accepted == 16 && !iq4_nl && magma_weight_type_ok(MAGMA_T_BF16) && magma_weight_type_ok(MAGMA_T_IQ4_XS) &&
                          magma_weight_type_ok(MAGMA_T_Q4_0) && magma_weight_type_ok(MAGMA_T_IQ1_S) &&
                          magma_weight_type_ok(MAGMA_T_IQ1_M) && magma_weight_type_ok(MAGMA_T_IQ2_XXS) &&
-                         magma_weight_type_ok(MAGMA_T_IQ2_S),
-                     "weight type switch accepts exactly fifteen types, BF16, IQ4_XS, Q4_0 and GSQ-RCO's IQ1_S, IQ1_M, "
+                         magma_weight_type_ok(MAGMA_T_IQ2_S) && magma_weight_type_ok(MAGMA_T_Q2_K),
+                     "weight type switch accepts exactly sixteen types, BF16, IQ4_XS, Q4_0, Q2_K and GSQ-RCO's IQ1_S, IQ1_M, "
                      "IQ2_XXS, IQ2_S among them, IQ4_NL (CPU only) not");
 
     // Ornith's shapes pass; each planted one would index out of bounds or divide by zero later.
@@ -1266,8 +1267,8 @@ static int test_quant(void) {
     }
     const int partial = magma_dequant(MAGMA_T_Q8_0, block, y, 31) == -1 && magma_act_like_llama_cpu(MAGMA_T_Q4_K, x, out, 255) == -1 &&
                         magma_act_like_llama_cpu(MAGMA_T_Q8_0, x, out, 33) == -1;
-    failed |= report(decoded == 17 && rounded == 17 && !magma_dequant_ok(3) && partial,
-                     "decoding and activation rounding take seventeen types, refuse Q4_1 and partial blocks");
+    failed |= report(decoded == 18 && rounded == 18 && !magma_dequant_ok(3) && partial,
+                     "decoding and activation rounding take eighteen types, refuse Q4_1 and partial blocks");
 
     // Q4_0: low nibbles give the first 16 values, high nibbles the next 16, each q - 8 times d; the
     // plant reads the nibbles interleaved (value 2j from the low nibble, 2j + 1 from the high one).
@@ -1280,6 +1281,28 @@ static int test_quant(void) {
         planted += y[2 * (j / 2) + (j & 1)] != ((j & 1) ? (7 - j / 2) : (j / 2 - 8)) * 0.5f;
     }
     failed |= report(rc_q4 == 0 && bad == 0 && planted > 0, "Q4_0 block decodes as worked by hand; a planted interleaved order differs");
+
+    // Q2_K: the hash is of the values llama.cpp's dequantize_row_q2_K gives for these four blocks; the
+    // plant exchanges a block's first two scale bytes.
+    uint8_t q2[4 * 84];
+    static float y2[4 * 256];
+    uint32_t u = 1;
+    for (size_t i = 0; i < sizeof q2; i++) {
+        u = u * 1103515245u + 12345u;
+        q2[i] = (uint8_t)(u >> 16);
+    }
+    for (int i = 0; i < 4; i++) {
+        const _Float16 d[2] = { (_Float16)((i * 37 - 300) / 4096.0f), (_Float16)(i * 91 / 2048.0f) };
+        memcpy(q2 + 84 * i + 80, d, sizeof d);
+    }
+    const int rc_q2 = magma_dequant(MAGMA_T_Q2_K, q2, y2, 4 * 256);
+    const int q2_ok = magma_fnv64(y2, sizeof y2) == 0x7f12b84da185a9abull;
+    const uint8_t first = q2[0];
+    q2[0] = q2[1];
+    q2[1] = first;
+    const int rc_q2p = magma_dequant(MAGMA_T_Q2_K, q2, y2, 4 * 256);
+    failed |= report(rc_q2 == 0 && q2_ok && rc_q2p == 0 && magma_fnv64(y2, sizeof y2) != 0x7f12b84da185a9abull,
+                     "Q2_K blocks decode to llama.cpp's values; two exchanged scales differ");
 
     // IQ4_NL: low nibbles give the first 16 values, high nibbles the next 16, both through the
     // non-linear table (ggml-common.h kvalues_iq4nl); a linear table (q - 8) * 16 is the plant.

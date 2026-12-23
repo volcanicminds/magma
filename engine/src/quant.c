@@ -201,6 +201,22 @@ static void iq3_s(const uint8_t *b, float *y) {  // 110 bytes: d, qs[64], qh[8],
     }
 }
 
+// The type of some of QUASAR's experts, ported from dequantize_row_q2_K at commit d7b2896 (ggml-quants.c).
+static void q2_k(const uint8_t *b, float *y) {  // 84 bytes: scales[16], qs[64], d, dmin
+    const uint8_t *sc = b, *q = b + 16;
+    const float d = magma_f16(b + 80), min = magma_f16(b + 82);
+    for (int n = 0; n < QK_K; n += 128) {
+        for (int j = 0; j < 4; ++j) {
+            for (int half = 0; half < 2; ++half) {
+                const float dl = d * (*sc & 0xF), ml = min * (*sc >> 4);
+                sc++;
+                for (int l = 0; l < 16; ++l) *y++ = dl * ((q[l + 16 * half] >> 2 * j) & 3) - ml;
+            }
+        }
+        q += 32;
+    }
+}
+
 // The four types of GSQ-RCO's experts not decoded above, ported from
 // dequantize_row_iq2_xxs, _iq2_s, _iq1_s and _iq1_m at commit d7b2896 (ggml-quants.c).
 static void iq2_xxs(const uint8_t *b, float *y) {  // 66 bytes: d, qs[32] (uint16)
@@ -331,6 +347,7 @@ static block_fn decoder(uint32_t type) {
     case MAGMA_T_IQ4_XS: return iq4_xs;
     case MAGMA_T_Q8_0: return q8_0;
     case MAGMA_T_Q4_0: return q4_0;
+    case MAGMA_T_Q2_K: return q2_k;
     case MAGMA_T_Q4_K: return q4_k;
     case MAGMA_T_Q5_K: return q5_k;
     case MAGMA_T_Q6_K: return q6_k;
@@ -434,6 +451,7 @@ int magma_act_like_llama_cpu(uint32_t weight_type, const float *x, float *y, uin
     case MAGMA_T_Q4_0:
     case MAGMA_T_IQ4_NL: fn = act_q8_0; block = 32; break;
     case MAGMA_T_IQ4_XS:
+    case MAGMA_T_Q2_K:
     case MAGMA_T_Q4_K:
     case MAGMA_T_Q5_K:
     case MAGMA_T_Q6_K:

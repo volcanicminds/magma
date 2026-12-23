@@ -13,6 +13,7 @@ enum {
     MAGMA_T_F16 = 1,
     MAGMA_T_Q4_0 = 2,
     MAGMA_T_Q8_0 = 8,
+    MAGMA_T_Q2_K = 10,
     MAGMA_T_Q4_K = 12,
     MAGMA_T_Q5_K = 13,
     MAGMA_T_Q6_K = 14,

@@ -4,7 +4,8 @@
 // d7b28968306207fd176e7ff10796ccb6be607865 (lines 58-105, 118-123, 133-135, 146-147, 154-155,
 // 421-501, 515-534, 545-565, 594-602, 611-650, 1004-1041), for the types of Ornith only, and
 // N_R0_Q4_0 and N_SG_Q4_0 (lines 46-47) for their MTP layers' Q4_0, and those of
-// IQ1_S, IQ1_M, IQ2_XXS and IQ2_S (lines 79-89, 95-97) for GSQ-RCO's experts. The magma_kargs structs are this engine's.
+// IQ1_S, IQ1_M, IQ2_XXS and IQ2_S (lines 79-89, 95-97) for GSQ-RCO's experts, and of
+// Q2_K (lines 64-65) for QUASAR's. The magma_kargs structs are this engine's.
 // Changed: N_R0_IQ2_XS is 8 (upstream 4), so each simdgroup reads the input once for 8 rows; 16 is slower on the M1 Pro.
 //
 // MIT License
@@ -45,6 +46,9 @@
 // many rows, and those vector reads bound such rows from 2 vectors up; on shorter rows the fewer
 // threadgroups cost more than the reads save.
 #define N_R0_Q8_0_WIDE 4
+
+#define N_R0_Q2_K 4
+#define N_SG_Q2_K 2
 
 // Rows per simdgroup of the 1-vector Q4_K and Q5_K kernels:
 // llama.cpp's 2 and 1 leave the M1 Pro's GPU launching several times the threadgroups it needs.

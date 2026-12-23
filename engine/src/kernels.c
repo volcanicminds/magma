@@ -33,6 +33,9 @@ static const mv_type MV_TYPES[] = {
     // Gathered too for GSQ-RCO's MTP layer, whose experts are Q4_K.
     {MAGMA_T_Q4_K, "kernel_mul_mv_q4_K_f32", "kernel_mul_mv_id_q4_K_f32", N_SG_Q4_K, N_R0_Q4_K, 0, 0, 1, 256,
      "kernel_mul_mm_q4_K_f32", "kernel_mul_mm_id_q4_K_f32", NULL, "kernel_mul_mv_id_pair_q4_K_f32"},
+    // The type of some of QUASAR's experts.
+    {MAGMA_T_Q2_K, "kernel_mul_mv_q2_K_f32", "kernel_mul_mv_id_q2_K_f32", N_SG_Q2_K, N_R0_Q2_K, 0, 0, 1, 256,
+     "kernel_mul_mm_q2_K_f32", "kernel_mul_mm_id_q2_K_f32", NULL, "kernel_mul_mv_id_pair_q2_K_f32"},
     {MAGMA_T_Q5_K, "kernel_mul_mv_q5_K_f32", NULL, N_SG_Q5_K, N_R0_Q5_K, 0, 0, 1, 256, "kernel_mul_mm_q5_K_f32", NULL,
      NULL, NULL},
     {MAGMA_T_Q6_K, "kernel_mul_mv_q6_K_f32", NULL, N_SG_Q6_K, N_R0_Q6_K, 0, 0, 1, 256, "kernel_mul_mm_q6_K_f32", NULL,
@@ -1329,6 +1332,7 @@ static const struct {
     {MAGMA_T_IQ4_XS, "kernel_mul_mm_id_iq4_xs_f16", "kernel_mul_mm_id_h_iq4_xs"},
     {MAGMA_T_Q4_0, "kernel_mul_mm_id_q4_0_f16", NULL},
     {MAGMA_T_Q4_K, "kernel_mul_mm_id_q4_K_f16", NULL},
+    {MAGMA_T_Q2_K, "kernel_mul_mm_id_q2_K_f16", NULL},
 };
 
 // The down kernel's tile: MM_H_NSG simdgroups of 32 matrix rows, each staging 32 inputs of its rows

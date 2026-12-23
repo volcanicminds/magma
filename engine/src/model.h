@@ -118,7 +118,7 @@ void magma_model_set_experts(uint32_t n);
 // option --ple sets it (GSQ-RCO's file ships its table apart).
 void magma_model_set_ple(const char *path);
 
-// 1 for the fifteen weight types the GPU multiplies by (F32, BF16, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K,
+// 1 for the sixteen weight types the GPU multiplies by (F32, BF16, Q4_0, Q8_0, Q2_K, Q4_K, Q5_K, Q6_K,
 // IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS), 0 for any other.
 int magma_weight_type_ok(uint32_t type);
 

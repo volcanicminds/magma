@@ -10,13 +10,14 @@ const char *const magma_arch_names[] = { "qwen35moe", "qwen4exp", NULL };
 
 int magma_weight_type_ok(uint32_t type) {
     // The types of Ornith's and Qwen4's compute layers, Q4_0 that of their MTP layers,
-    // IQ2_XXS, IQ2_S, IQ1_S and IQ1_M those of GSQ-RCO's experts; IQ4_NL and F16 are
+    // IQ2_XXS, IQ2_S, IQ1_S and IQ1_M those of GSQ-RCO's experts, Q2_K one of QUASAR's; IQ4_NL and F16 are
     // only in Qwen4's n-gram table and convolution, which the CPU decodes.
     switch (type) {
     case MAGMA_T_F32:
     case MAGMA_T_Q4_0:
     case MAGMA_T_BF16:
     case MAGMA_T_IQ4_XS:
+    case MAGMA_T_Q2_K:
     case MAGMA_T_Q4_K:
     case MAGMA_T_Q5_K:
     case MAGMA_T_Q6_K:
