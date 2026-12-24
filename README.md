@@ -77,7 +77,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 ## Good to know
 
-- **Models.** magma was tried with Qwen4-35B-A3B and Ornith-1.5-35B-A3B at IQ2_S, both as bartowski's GGUF. `setup` also takes the path of another GGUF of the same architectures (`qwen4exp`, `qwen35moe`) and fits its matrices to it; the drafter is for Qwen4 models only.
+- **Models.** The ones magma was tried with are in [Tested models](#tested-models). `setup` also takes the path of another GGUF of the same architectures (`qwen4exp`, `qwen35moe`) and fits its matrices to it; the drafter is for Qwen4 models only.
 - **Where things are.** Everything magma makes is in `~/.magma` (`MAGMA_HOME` names another folder), the downloads too unless you name another place. Models are looked for in `~/.magma/models`, `models/`, `~/.lmstudio/models` and `~/.ollama/models`, or in `MAGMA_MODEL_DIRS`. A model of yours is never changed: magma works on an aligned copy, if you want one.
 - **Moving the folder.** The binary finds its files from its own place, so the clone can be moved. To install it elsewhere, copy `engine/build/magma` to `<folder>/bin`, and `engine/kernels` and `engine/text` to `<folder>/share/magma/`.
 - **GPU memory limit.** macOS caps the memory the GPU can use. On a Mac with 16 GB, `sudo sysctl iogpu.wired_limit_mb=13312` raises the cap to 13 GiB, the value behind the figures above, and `sudo sysctl iogpu.wired_limit_mb=0` brings macOS's default back. Give the command before `magma setup`, which measures the Mac with the limit it finds. A reboot resets it: the server then refuses to start until you give the command again, or run `setup` again and have the measures repeated.
@@ -120,6 +120,33 @@ Qwen4 thinks before it answers; `"chat_template_kwargs": {"enable_thinking": fal
 | `--memory <GiB>` | the most the engine holds; by default it follows the free memory |
 | `--state-dir <dir>` | keeps prompt states on disk, so a resumed conversation skips its prompt; `setup` proposes `~/.magma/states`. Keep the folder private |
 | `--no-draft` | turns the drafter off |
+
+## Tested models
+
+These files have been run with magma on an M1 Pro with 16 GB. Each name links to the page the file is downloaded from.
+
+| Model | Download | Prompt read, tokens a second | Decode, tokens a second | Agreement with Q5_K_M | Notes |
+| --- | --- | --- | --- | --- | --- |
+| [Qwen4-35B-A3B, IQ2_S](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF) | 24.5 GB | 519 | 72 | 90.2% | the model `setup` proposes |
+| [Qwen4-35B-A3B QUASAR, IQ2_S](https://huggingface.co/QUASAR-QAT/Qwen4-35B-A3B-GGUF) | 13.4 GB | 502 | 72 | 92.0% | separate n-gram table; needs magma 0.1.4 |
+| [Qwen4-35B-A3B GSQ-RCO, IQ2_S](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | 13.4 GB | 514 | 70 | 91.4% | separate n-gram table |
+| [Qwen4-35B-A3B GSQ-RCO, IQ3_XXS](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | 15.5 GB | not measured | not measured | 93.1% | separate n-gram table; slower than the IQ2_S files on an earlier version |
+| [Swift-Qwen4-35B-A3B, IQ2_S](https://huggingface.co/bartowski/ukisai_Swift-Qwen4-35B-A3B-GGUF) | 24.5 GB | not measured | not measured | not measured | fine-tune of Qwen4-35B-A3B; within 3% of its speed on magma 0.1.3 |
+| [Ornith-1.5-35B-A3B, IQ2_S](https://huggingface.co/bartowski/Ornith-1.5-35B-A3B-GGUF) | 11.5 GB | 563 | 50 | not measured | no drafter, which is for Qwen4 models only |
+
+The speeds are magma 0.1.4's on 24 December 2026, with a code prompt of 7,936 tokens, 256 tokens decoded, a memory budget of 10.4 GB and the GPU wired limit at 13,312 MiB. Every model decoded the same text, the one Splash wrote for the 8K column under [Performance](#performance), whose figures are of magma 0.1.2. Each speed is the middle of two runs less than 1% apart.
+
+Agreement is how often the model's most likely next token is also the first choice of Qwen4-35B-A3B at Q5_K_M, a much less compressed copy, over 15,345 tokens of code. It measures how much of the original the compression keeps. How well each model does a task has not been compared here.
+
+The QUASAR and GSQ-RCO files come without the n-gram table that Qwen4 needs. The figures above were taken with the table inside the first file of this list, which `--ple` names. `setup` does not prepare these files yet, so they are added by hand, with the drafter that `setup` made for Qwen4:
+
+```sh
+magma add <QUASAR or GSQ-RCO gguf, part 00001> quasar \
+  --ple <Qwen4-35B-A3B-IQ2_S.gguf> \
+  --dflash ~/.magma/drafters/qwen4-35b-a3b-dflash2-q4_k.gguf
+magma ahead quasar
+magma serve quasar
+```
 
 ## Claude Code
 
