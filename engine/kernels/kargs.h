@@ -101,6 +101,21 @@
 #define N_R0_IQ4_XS 2
 #define N_SG_IQ4_XS 2
 
+// iq_rows.metal's gathered kernels: rows per simdgroup, simdgroups per threadgroup, and each
+// format's threadgroup memory in bytes (its grid and sign masks).
+#define N_R0_IQR 8
+#define N_SG_IQR 4
+#define IQR_SMEM_IQ2_XS  (512*8 + 128*8)
+#define IQR_SMEM_IQ2_S   0
+#define IQR_SMEM_IQ2_S_BOTH (1024*8 + 256*8)  // the fused kernel's, gate and up both IQ2_S
+#define IQR_SMEM_IQ2_XXS (256*8 + 128*8)
+#define IQR_SMEM_IQ3_S   (512*4 + 256*8)
+#define IQR_SMEM_IQ3_XXS (256*4 + 128*8)
+#define IQR_SMEM_IQ4_XS  (256*4)
+#define IQR_SMEM_IQ1_S   0
+#define IQR_SMEM_IQ1_M   0
+#define IQR_SMEM_Q2_K    0
+
 #define N_R0_Q4_0 4
 #define N_SG_Q4_0 2
 

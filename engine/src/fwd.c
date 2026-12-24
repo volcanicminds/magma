@@ -3058,29 +3058,20 @@ static int experts_gate_up(magma_batch *b, const magma_fwd *f, uint32_t il, uint
                                 s.pool[MAGMA_PROJ_UP], x, ids, s.table, f->m->hp.n_expert, yg, yu, err, err_len);
 }
 
-// silu(gate) * up of the experts into yg: one launch where the pair's type has the fused kernel
-// or the gate and up types have the mixed one, the pair and
-// magma_k_swiglu otherwise, bit for bit the same; yu is then left as it was.
+// silu(gate) * up of the experts into yg: one launch where the two types have the fused kernel, the
+// pair and magma_k_swiglu otherwise, bit for bit the same; yu is then left as it was.
 static int experts_swiglu(magma_batch *b, const magma_fwd *f, uint32_t il, uint32_t n_tok, magma_arg x, magma_arg ids,
                           magma_arg yg, magma_arg yu, char *err, size_t err_len) {
     const magma_layer *L = magma_layer_at(f->m, il);
     const magma_tensor *g = L->exps[MAGMA_PROJ_GATE], *u = L->exps[MAGMA_PROJ_UP];
     const uint32_t nu = f->m->hp.n_expert_used;
-    if (g->type == u->type && g->ne[0] == u->ne[0] && g->ne[1] == u->ne[1] &&
-        L->expert_bytes[MAGMA_PROJ_GATE] == L->expert_bytes[MAGMA_PROJ_UP] &&
-        magma_k_matvec_id_swiglu_has(g->type, (uint32_t)g->ne[0], (uint32_t)g->ne[1])) {
-        const expert_src s = experts_of(f, il);
-        return magma_k_matvec_id_swiglu(b, g->type, (uint32_t)g->ne[0], (uint32_t)g->ne[1], s.n_slot,
-                                      L->expert_bytes[MAGMA_PROJ_GATE], nu, n_tok, s.pool[MAGMA_PROJ_GATE],
-                                      s.pool[MAGMA_PROJ_UP], x, ids, s.table, f->m->hp.n_expert, yg, err, err_len);
-    }
     if (g->ne[0] == u->ne[0] && g->ne[1] == u->ne[1] &&
-        magma_k_matvec_id_swiglu_mixed_has(g->type, u->type, (uint32_t)g->ne[0], (uint32_t)g->ne[1])) {
+        magma_k_matvec_id_swiglu_has(g->type, u->type, (uint32_t)g->ne[0], (uint32_t)g->ne[1])) {
         const expert_src s = experts_of(f, il);
-        return magma_k_matvec_id_swiglu_mixed(b, g->type, u->type, (uint32_t)g->ne[0], (uint32_t)g->ne[1], s.n_slot,
-                                            L->expert_bytes[MAGMA_PROJ_GATE], L->expert_bytes[MAGMA_PROJ_UP], nu,
-                                            n_tok, s.pool[MAGMA_PROJ_GATE], s.pool[MAGMA_PROJ_UP], x, ids, s.table,
-                                            f->m->hp.n_expert, yg, err, err_len);
+        return magma_k_matvec_id_swiglu(b, g->type, u->type, (uint32_t)g->ne[0], (uint32_t)g->ne[1], s.n_slot,
+                                      L->expert_bytes[MAGMA_PROJ_GATE], L->expert_bytes[MAGMA_PROJ_UP], nu, n_tok,
+                                      s.pool[MAGMA_PROJ_GATE], s.pool[MAGMA_PROJ_UP], x, ids, s.table,
+                                      f->m->hp.n_expert, yg, err, err_len);
     }
     return experts_gate_up(b, f, il, n_tok, x, ids, yg, yu, err, err_len) ||
                    magma_k_swiglu(b, n_tok * nu * f->m->hp.n_ff_exp, yg, yu, yg, err, err_len)

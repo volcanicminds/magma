@@ -59,23 +59,15 @@ int magma_k_matvec_id_pair(magma_batch *b, uint32_t type, uint32_t ncols, uint32
 int magma_k_matvec_swiglu_has(uint32_t type, uint32_t ncols, uint32_t nrows);
 int magma_k_matvec_swiglu(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, magma_arg w, magma_arg w_b,
                         magma_arg x, magma_arg y, char *err, size_t err_len);
-// The pair's two products and the SwiGLU after them in one launch: y gets
-// silu(w x) * (w_b x) per expert row, bit for bit magma_k_matvec_id_pair then magma_k_swiglu, an
-// expert outside the pool zeros. Only where magma_k_matvec_id_swiglu_has(type, ncols, nrows); an
-// error otherwise.
-int magma_k_matvec_id_swiglu_has(uint32_t type, uint32_t ncols, uint32_t nrows);
-int magma_k_matvec_id_swiglu(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_slot,
-                           uint64_t expert_bytes, uint32_t n_ids, uint32_t n_tok, magma_arg w, magma_arg w_b,
-                           magma_arg x, magma_arg ids, magma_arg slots, uint32_t n_table, magma_arg y, char *err,
-                           size_t err_len);
-// The same for an IQ2_XS gate and an IQ3_S up of the same shape: g_bytes
-// and u_bytes each tensor's bytes an expert, wg and wu their pools; bit for bit magma_k_matvec_id
-// of each then magma_k_swiglu. Only where magma_k_matvec_id_swiglu_mixed_has; an error otherwise.
-int magma_k_matvec_id_swiglu_mixed_has(uint32_t gtype, uint32_t utype, uint32_t ncols, uint32_t nrows);
-int magma_k_matvec_id_swiglu_mixed(magma_batch *b, uint32_t gtype, uint32_t utype, uint32_t ncols, uint32_t nrows,
-                                 uint32_t n_slot, uint64_t g_bytes, uint64_t u_bytes, uint32_t n_ids, uint32_t n_tok,
-                                 magma_arg wg, magma_arg wu, magma_arg x, magma_arg ids, magma_arg slots,
-                                 uint32_t n_table, magma_arg y, char *err, size_t err_len);;
+// The gate's and up's products and the SwiGLU after them in one launch: y gets silu(wg x) * (wu x)
+// per expert row, bit for bit magma_k_matvec_id of each then magma_k_swiglu, an expert outside the
+// pool zeros. g_bytes and u_bytes are each tensor's bytes an expert, equal for one type and packed
+// rows for two. Only where magma_k_matvec_id_swiglu_has; an error otherwise.
+int magma_k_matvec_id_swiglu_has(uint32_t gtype, uint32_t utype, uint32_t ncols, uint32_t nrows);
+int magma_k_matvec_id_swiglu(magma_batch *b, uint32_t gtype, uint32_t utype, uint32_t ncols, uint32_t nrows,
+                           uint32_t n_slot, uint64_t g_bytes, uint64_t u_bytes, uint32_t n_ids, uint32_t n_tok,
+                           magma_arg wg, magma_arg wu, magma_arg x, magma_arg ids, magma_arg slots, uint32_t n_table,
+                           magma_arg y, char *err, size_t err_len);
 
 // The batched prompt's products: y[t][0..nrows) = W x[t] for each of n_tok token
 // vectors, W as magma_k_matvec's but rows a multiple of 32 values and any nrows. The matrix and the

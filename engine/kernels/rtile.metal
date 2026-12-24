@@ -19,6 +19,9 @@
 // fragments 0 (bytes 0, 2) and 1 (bytes 1, 3), its last 4 fragments 2 and 3, and the B lane of row
 // fm reads inputs b, b + 1, b + G, b + G + 1 with b = H (fm >> 1) + 2 (fm & 1).
 //
+// IQ4_XS takes the split order too: a byte holds inputs j and 16 + j of its group in its two nibbles,
+// so one word gives the lane all 8. Its 16 values are integers, which enter as themselves.
+//
 // Codes enter as half(1 + q / 64): the bits 0x3C00 | q << 4, built from the code bytes with masks
 // and shifts. A chain c = sum (1 + q/64) x then gives sum q x = 64 (c - sum x); the sums of each
 // group's inputs come from the B lanes (three shuffles). Q8_0's signed codes and BF16's values
@@ -41,6 +44,7 @@ using namespace metal;
 #define RT_Q6_K 2
 #define RT_Q8_0 3
 #define RT_BF16 4
+#define RT_IQ4_XS 5
 
 template <typename TA>
 static inline void rt_mma(thread float2 & c, vec<TA, 2> a, float2 b) {
@@ -86,6 +90,54 @@ static inline half2 rt_hi02(uint u) { return as_type<half2>((u & RT_NIB) | RT_ON
 static inline half2 rt_hi13(uint u) { return as_type<half2>(((u >> 8) & RT_NIB) | RT_ONE); }
 static inline half2 rt_or(half2 a, uint bits) { return as_type<half2>(as_type<uint>(a) | bits); }
 
+// IQ4_XS's values (ggml.metal's kvalues_iq4nl_f) of a byte's low and high nibble.
+constexpr constant static half2 rt_iq4b[256] = {
+    {-127, -127}, {-104, -127}, {-83, -127}, {-65, -127}, {-49, -127}, {-35, -127}, {-22, -127}, {-10, -127},
+    {1, -127}, {13, -127}, {25, -127}, {38, -127}, {53, -127}, {69, -127}, {89, -127}, {113, -127},
+    {-127, -104}, {-104, -104}, {-83, -104}, {-65, -104}, {-49, -104}, {-35, -104}, {-22, -104}, {-10, -104},
+    {1, -104}, {13, -104}, {25, -104}, {38, -104}, {53, -104}, {69, -104}, {89, -104}, {113, -104},
+    {-127, -83}, {-104, -83}, {-83, -83}, {-65, -83}, {-49, -83}, {-35, -83}, {-22, -83}, {-10, -83},
+    {1, -83}, {13, -83}, {25, -83}, {38, -83}, {53, -83}, {69, -83}, {89, -83}, {113, -83},
+    {-127, -65}, {-104, -65}, {-83, -65}, {-65, -65}, {-49, -65}, {-35, -65}, {-22, -65}, {-10, -65},
+    {1, -65}, {13, -65}, {25, -65}, {38, -65}, {53, -65}, {69, -65}, {89, -65}, {113, -65},
+    {-127, -49}, {-104, -49}, {-83, -49}, {-65, -49}, {-49, -49}, {-35, -49}, {-22, -49}, {-10, -49},
+    {1, -49}, {13, -49}, {25, -49}, {38, -49}, {53, -49}, {69, -49}, {89, -49}, {113, -49},
+    {-127, -35}, {-104, -35}, {-83, -35}, {-65, -35}, {-49, -35}, {-35, -35}, {-22, -35}, {-10, -35},
+    {1, -35}, {13, -35}, {25, -35}, {38, -35}, {53, -35}, {69, -35}, {89, -35}, {113, -35},
+    {-127, -22}, {-104, -22}, {-83, -22}, {-65, -22}, {-49, -22}, {-35, -22}, {-22, -22}, {-10, -22},
+    {1, -22}, {13, -22}, {25, -22}, {38, -22}, {53, -22}, {69, -22}, {89, -22}, {113, -22},
+    {-127, -10}, {-104, -10}, {-83, -10}, {-65, -10}, {-49, -10}, {-35, -10}, {-22, -10}, {-10, -10},
+    {1, -10}, {13, -10}, {25, -10}, {38, -10}, {53, -10}, {69, -10}, {89, -10}, {113, -10},
+    {-127, 1}, {-104, 1}, {-83, 1}, {-65, 1}, {-49, 1}, {-35, 1}, {-22, 1}, {-10, 1},
+    {1, 1}, {13, 1}, {25, 1}, {38, 1}, {53, 1}, {69, 1}, {89, 1}, {113, 1},
+    {-127, 13}, {-104, 13}, {-83, 13}, {-65, 13}, {-49, 13}, {-35, 13}, {-22, 13}, {-10, 13},
+    {1, 13}, {13, 13}, {25, 13}, {38, 13}, {53, 13}, {69, 13}, {89, 13}, {113, 13},
+    {-127, 25}, {-104, 25}, {-83, 25}, {-65, 25}, {-49, 25}, {-35, 25}, {-22, 25}, {-10, 25},
+    {1, 25}, {13, 25}, {25, 25}, {38, 25}, {53, 25}, {69, 25}, {89, 25}, {113, 25},
+    {-127, 38}, {-104, 38}, {-83, 38}, {-65, 38}, {-49, 38}, {-35, 38}, {-22, 38}, {-10, 38},
+    {1, 38}, {13, 38}, {25, 38}, {38, 38}, {53, 38}, {69, 38}, {89, 38}, {113, 38},
+    {-127, 53}, {-104, 53}, {-83, 53}, {-65, 53}, {-49, 53}, {-35, 53}, {-22, 53}, {-10, 53},
+    {1, 53}, {13, 53}, {25, 53}, {38, 53}, {53, 53}, {69, 53}, {89, 53}, {113, 53},
+    {-127, 69}, {-104, 69}, {-83, 69}, {-65, 69}, {-49, 69}, {-35, 69}, {-22, 69}, {-10, 69},
+    {1, 69}, {13, 69}, {25, 69}, {38, 69}, {53, 69}, {69, 69}, {89, 69}, {113, 69},
+    {-127, 89}, {-104, 89}, {-83, 89}, {-65, 89}, {-49, 89}, {-35, 89}, {-22, 89}, {-10, 89},
+    {1, 89}, {13, 89}, {25, 89}, {38, 89}, {53, 89}, {69, 89}, {89, 89}, {113, 89},
+    {-127, 113}, {-104, 113}, {-83, 113}, {-65, 113}, {-49, 113}, {-35, 113}, {-22, 113}, {-10, 113},
+    {1, 113}, {13, 113}, {25, 113}, {38, 113}, {53, 113}, {69, 113}, {89, 113}, {113, 113}};
+// A word's 8 values, its bytes' low nibbles in lo; tab: rt_iq4b or its threadgroup copy.
+template <typename T>
+static inline void rt_iq4_word(uint w, T tab, thread half4 & lo, thread half4 & hi) {
+    const uchar4 b = as_type<uchar4>(w);
+    const half2 t0 = tab[b.x], t1 = tab[b.y], t2 = tab[b.z], t3 = tab[b.w];
+    lo = half4(t0.x, t1.x, t2.x, t3.x);
+    hi = half4(t0.y, t1.y, t2.y, t3.y);
+}
+
+static inline float rt_iq4_scale(uint head, uint scales_l, short g) {
+    const uint ls = ((scales_l >> (4 * g)) & 0xF) | (((head >> (16 + 2 * g)) & 3) << 4);
+    return (float)as_type<half>((ushort)(head & 0xFFFF)) * ((int)ls - 32);
+}
+
 // One threadgroup: 8 NF rows (tgpig.x), NF fragments of 8, by up to 8 vectors, its simdgroups each
 // over a contiguous run of the rows' blocks, their partial sums added in simdgroup order through
 // shmem (nsg * NF * 64 floats). NF = 1 doubles the threadgroups of a matrix with few rows.
@@ -117,7 +169,7 @@ static inline void rt_tile(
     static_assert(!SW || NF == 2, "the SwiGLU tile pairs the gate's 8 rows with the up's");
     static_assert(!HC || NF == 2 || NF == 4, "the mixed stream's tile takes 2 NF channels of each of 4 streams");
     constexpr int QK = FMT == RT_Q8_0 || FMT == RT_BF16 ? 32 : 256;
-    constexpr int H = FMT == RT_Q6_K ? 4 : 8, G = FMT == RT_Q6_K ? 16 : 4;
+    constexpr int H = FMT == RT_Q6_K || FMT == RT_IQ4_XS ? 4 : 8, G = FMT == RT_Q6_K || FMT == RT_IQ4_XS ? 16 : 4;
     constexpr int T = NF * 64;
     const int ne0 = args.ne0, ne1 = args.ne1;
     const ushort fm = ((tiisg >> 2) & 4) | ((tiisg >> 1) & 3);
@@ -240,6 +292,28 @@ static inline void rt_tile(
                     acc[nf] = fma(s.xy, -1.5f * ka, acc[nf]);
                     acc[nf] = fma(cb, kb, acc[nf]);
                     acc[nf] = fma(s.zw, -1.5f * kb, acc[nf]);
+                }
+            }
+        } else if constexpr (FMT == RT_IQ4_XS) {
+            uint q[NF][8];
+            uint2 hd[NF];
+            for (short nf = 0; nf < NF; ++nf) {
+                device const block_iq4_xs * xb = (device const block_iq4_xs *)xr[nf] + ib;
+                hd[nf] = *(device const uint2 *)xb;
+                FOR_UNROLL (short g = 0; g < 8; ++g) q[nf][g] = *(device const uint *)(xb->qs + 16 * g + 4 * c);
+            }
+            FOR_UNROLL (short g = 0; g < 8; ++g) {
+                float2 b[4];
+                rt_load_b<G>(y0, y1, ib * QK + 32 * g, b);
+                for (short nf = 0; nf < NF; ++nf) {
+                    half4 l, h;
+                    rt_iq4_word(q[nf][g], rt_iq4b, l, h);
+                    float2 ch = 0;
+                    rt_mma(ch, l.xz, b[0]);
+                    rt_mma(ch, l.yw, b[1]);
+                    rt_mma(ch, h.xz, b[2]);
+                    rt_mma(ch, h.yw, b[3]);
+                    acc[nf] = fma(ch, rt_iq4_scale(hd[nf].x, hd[nf].y, g), acc[nf]);
                 }
             }
         } else if constexpr (FMT == RT_Q8_0) {
@@ -381,11 +455,13 @@ template [[host_name("kernel_mul_rt8_q5_K_f32")]] kernel kernel_mul_rt8_t kernel
 template [[host_name("kernel_mul_rt8_q6_K_f32")]] kernel kernel_mul_rt8_t kernel_mul_rt8<RT_Q6_K, 2>;
 template [[host_name("kernel_mul_rt8_q8_0_f32")]] kernel kernel_mul_rt8_t kernel_mul_rt8<RT_Q8_0, 2>;
 template [[host_name("kernel_mul_rt8_bf16_f32")]] kernel kernel_mul_rt8_t kernel_mul_rt8<RT_BF16, 2>;
+template [[host_name("kernel_mul_rt8_iq4_xs_f32")]] kernel kernel_mul_rt8_t kernel_mul_rt8<RT_IQ4_XS, 2>;
 template [[host_name("kernel_mul_rt8_q4_K_f32_r8")]] kernel kernel_mul_rt8_t kernel_mul_rt8<RT_Q4_K, 1>;
 template [[host_name("kernel_mul_rt8_q5_K_f32_r8")]] kernel kernel_mul_rt8_t kernel_mul_rt8<RT_Q5_K, 1>;
 template [[host_name("kernel_mul_rt8_q6_K_f32_r8")]] kernel kernel_mul_rt8_t kernel_mul_rt8<RT_Q6_K, 1>;
 template [[host_name("kernel_mul_rt8_q8_0_f32_r8")]] kernel kernel_mul_rt8_t kernel_mul_rt8<RT_Q8_0, 1>;
 template [[host_name("kernel_mul_rt8_bf16_f32_r8")]] kernel kernel_mul_rt8_t kernel_mul_rt8<RT_BF16, 1>;
+template [[host_name("kernel_mul_rt8_iq4_xs_f32_r8")]] kernel kernel_mul_rt8_t kernel_mul_rt8<RT_IQ4_XS, 1>;
 
 // The tile's product of one vector, bit for bit the tile's, at about one multiply-add
 // a weight instead of the tile's 8 vectors' worth. It rests on the GPU's 8x8 product adding its 8
@@ -450,13 +526,18 @@ static inline void rt1_codes(uint e, thread half * hc) {
 // group c of 32, two chains of 16, each with its factor; the first lane reads their sums itself and
 // makes their factors, halving the shuffles, which Q4_K's and Q5_K's one sum does not repay (8 reads
 // a step cost more than 8 shuffles). Q8_0: block ib, a chain
-// of 32 and d. xs holds the group's inputs, ts the step's group sums.
-static constexpr short rt1_nw(int fmt) { return fmt == RT_Q8_0 ? 2 : 4; }
+// of 32 and d. IQ4_XS: block ib's group c of 32, its chain and its factor. xs holds the group's
+// inputs, ts the step's group sums.
+static constexpr short rt1_nw(int fmt) { return fmt == RT_Q8_0 || fmt == RT_IQ4_XS ? 2 : 4; }
+
+// Whether a format's products need the group sums: those whose codes enter as 1 + q / 64.
+static constexpr bool rt1_has_sums(int fmt) { return fmt != RT_Q8_0 && fmt != RT_IQ4_XS; }
 
 // The words of lane c's share of block ib (rt1_step's). Reading them a step ahead, to overlap the
 // step before, cost time on Qwen4: twice the words held. Q4_K and Q5_K: q
 // the group's quants, h Q5_K's high bits, m the scales' 3 words and d, dmin. Q6_K: q the low quants, h the high, m[0] d, m[1] the 2 scales.
-// Q8_0: q the quants, m[0] d.
+// Q8_0: q the quants, m[0] d. IQ4_XS: q[0] to q[3] the group's codes, m[0] d and the scales' high
+// bits, m[1] their low.
 struct rt1_raw {
     uint q[8];
     uint h[8];
@@ -493,6 +574,13 @@ static inline void rt1_fetch(device const char * row, int ib, short c, thread rt
         }
         r.m[0] = as_type<ushort>(xb->d);
         r.m[1] = *(device const ushort *)(xb->scales + 8 * n + 2 * i);
+    } else if constexpr (FMT == RT_IQ4_XS) {
+        device const block_iq4_xs * xb = (device const block_iq4_xs *)row + ib;
+        const uint4 t = uint4(*(device const packed_uint4 *)(xb->qs + 16 * c));
+        FOR_UNROLL (short w = 0; w < 4; ++w) r.q[w] = t[w];
+        const uint2 hd = *(device const uint2 *)xb;
+        r.m[0] = hd.x;
+        r.m[1] = hd.y;
     } else {
         static_assert(FMT == RT_Q8_0, "a format of the 1-vector product");
         device const block_q8_0 * xb = (device const block_q8_0 *)row + ib;
@@ -550,6 +638,18 @@ static inline void rt1_step(thread const rt1_raw & r, short c, thread const floa
         w[1] = d * sc.x;
         w[2] = cb;
         w[3] = d * sc.y;
+    } else if constexpr (FMT == RT_IQ4_XS) {
+        half4 v[2][4];
+        FOR_UNROLL (short k = 0; k < 4; ++k) rt_iq4_word(r.q[k], (threadgroup const half2 *)ts, v[0][k], v[1][k]);
+        float ch = 0.0f;
+        FOR_UNROLL (short f = 0; f < 4; ++f) {
+            FOR_UNROLL (short kk = 0; kk < 8; ++kk) {
+                const short i = rt1_in(4, 16, f, kk);
+                ch = fma((float)v[i >> 4][(i >> 2) & 3][i & 3], xs[i], ch);
+            }
+        }
+        w[0] = ch;
+        w[1] = rt_iq4_scale(r.m[0], r.m[1], c);
     } else {
         float ch = 0.0f;
         FOR_UNROLL (short f = 0; f < 4; ++f) {
@@ -606,7 +706,7 @@ static inline void rt1_rows(constant magma_kargs_rt1 & args, device const char *
     // the group sums of the group's blocks kb0 to kb0 + kn - 1, shared by all its rows: NS a group of 32
     constexpr short NS = FMT == RT_Q6_K ? 2 : 1;
     threadgroup float * sums = part + (SW ? 2 : 1) * jobs * 4;
-    if constexpr (FMT != RT_Q8_0) {
+    if constexpr (rt1_has_sums(FMT)) {
         for (int t = tiitg; t < kn * 8; t += 32 * nsgtg) {
             float xs[32];
             rt1_load(x + kb0 * 256 + 32 * t, xs);
@@ -617,6 +717,11 @@ static inline void rt1_rows(constant magma_kargs_rt1 & args, device const char *
                 sums[t] = rt1_sum<8, 4, false>(xs, z);
             }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else if constexpr (FMT == RT_IQ4_XS) {
+        // no sums: a copy of the values' table, which the lanes read faster here than as a constant
+        threadgroup half2 * tab = (threadgroup half2 *)sums;
+        for (int t = tiitg; t < 256; t += 32 * nsgtg) tab[t] = rt_iq4b[t];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     for (int j = sgitg; j < jobs; j += nsgtg) {
@@ -631,7 +736,7 @@ static inline void rt1_rows(constant magma_kargs_rt1 & args, device const char *
             rt1_fetch<FMT>(src0 + off, jb, c, rg);
             if (SW) rt1_fetch<FMT>(src0u + off, jb, c, ru);
             float xs[32], wg[4], wu[4];
-            threadgroup const float * ts = sums + (FMT == RT_Q8_0 ? 0 : NS * (ib - kb0) * 8);
+            threadgroup const float * ts = sums + (rt1_has_sums(FMT) ? NS * (ib - kb0) * 8 : 0);
             rt1_load(x + (FMT == RT_Q8_0 ? jb * 32 : ib * 256 + 32 * c), xs);
             rt1_step<FMT>(rg, c, xs, ts, wg);
             if (SW) rt1_step<FMT>(ru, c, xs, ts, wu);
@@ -681,8 +786,8 @@ static inline void rt1_rows(constant magma_kargs_rt1 & args, device const char *
 }
 
 // Grid: (groups of nrs sets of 4 rows, groups along K); threadgroup memory: 4 nrs nsg floats, twice
-// with the up's, then the group's sums (8 a block, 16 for Q6_K, none for Q8_0). A row's sum goes to
-// dst[y][row] (the tile's [y][ne1][ne0] at ne1 = 1).
+// with the up's, then the group's sums (8 a block, 16 for Q6_K, none for Q8_0; IQ4_XS: its table,
+// 256 floats). A row's sum goes to dst[y][row] (the tile's [y][ne1][ne0] at ne1 = 1).
 template <int FMT>
 kernel void kernel_mul_rt1(
         constant magma_kargs_rt1 & args,
@@ -737,6 +842,7 @@ template [[host_name("kernel_mul_rt1_q4_K_f32")]] kernel kernel_mul_rt1_t kernel
 template [[host_name("kernel_mul_rt1_q5_K_f32")]] kernel kernel_mul_rt1_t kernel_mul_rt1<RT_Q5_K>;
 template [[host_name("kernel_mul_rt1_q6_K_f32")]] kernel kernel_mul_rt1_t kernel_mul_rt1<RT_Q6_K>;
 template [[host_name("kernel_mul_rt1_q8_0_f32")]] kernel kernel_mul_rt1_t kernel_mul_rt1<RT_Q8_0>;
+template [[host_name("kernel_mul_rt1_iq4_xs_f32")]] kernel kernel_mul_rt1_t kernel_mul_rt1<RT_IQ4_XS>;
 
 typedef decltype(kernel_mul_rt1_swiglu<RT_Q4_K>) kernel_mul_rt1_swiglu_t;
 template [[host_name("kernel_mul_rt1_swiglu_q4_K_f32")]] kernel kernel_mul_rt1_swiglu_t kernel_mul_rt1_swiglu<RT_Q4_K>;

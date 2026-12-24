@@ -12,7 +12,7 @@
 typedef struct {
     uint32_t type;
     const char *kernel;
-    const char *kernel_id;  // the gathered variant, NULL when not built
+    const char *kernel_id;  // the gathered variant, NULL when not built or ID_ROWS has it
     short nsg;              // simdgroups per threadgroup; 0: min(4, (ncols + 127) / 128) (F32)
     short nr0;              // rows per simdgroup, or per threadgroup when !per_sg
     short nr0_split;        // rows when the row is split across the simdgroup, 0 if no split variant
@@ -22,7 +22,7 @@ typedef struct {
     const char *kernel_mm;     // the matrix-matrix kernel (ggml_mm.metal)
     const char *kernel_mm_id;  // its gathered variant, NULL when not built
     const char *kernel_r1;     // one row per simdgroup for matrices with few rows (per_sg types), NULL when not built
-    const char *kernel_id_pair;  // two gathered products in one launch, built with every kernel_id
+    const char *kernel_id_pair;  // two gathered products in one launch, with every kernel_id
 } mv_type;
 
 static const mv_type MV_TYPES[] = {
@@ -34,35 +34,35 @@ static const mv_type MV_TYPES[] = {
     {MAGMA_T_Q4_K, "kernel_mul_mv_q4_K_f32", "kernel_mul_mv_id_q4_K_f32", N_SG_Q4_K, N_R0_Q4_K, 0, 0, 1, 256,
      "kernel_mul_mm_q4_K_f32", "kernel_mul_mm_id_q4_K_f32", NULL, "kernel_mul_mv_id_pair_q4_K_f32"},
     // The type of some of QUASAR's experts.
-    {MAGMA_T_Q2_K, "kernel_mul_mv_q2_K_f32", "kernel_mul_mv_id_q2_K_f32", N_SG_Q2_K, N_R0_Q2_K, 0, 0, 1, 256,
-     "kernel_mul_mm_q2_K_f32", "kernel_mul_mm_id_q2_K_f32", NULL, "kernel_mul_mv_id_pair_q2_K_f32"},
+    {MAGMA_T_Q2_K, "kernel_mul_mv_q2_K_f32", NULL, N_SG_Q2_K, N_R0_Q2_K, 0, 0, 1, 256,
+     "kernel_mul_mm_q2_K_f32", "kernel_mul_mm_id_q2_K_f32", NULL, NULL},
     {MAGMA_T_Q5_K, "kernel_mul_mv_q5_K_f32", NULL, N_SG_Q5_K, N_R0_Q5_K, 0, 0, 1, 256, "kernel_mul_mm_q5_K_f32", NULL,
      NULL, NULL},
     {MAGMA_T_Q6_K, "kernel_mul_mv_q6_K_f32", NULL, N_SG_Q6_K, N_R0_Q6_K, 0, 0, 1, 256, "kernel_mul_mm_q6_K_f32", NULL,
      "kernel_mul_mv_q6_K_r1_f32", NULL},
-    {MAGMA_T_IQ2_XS, "kernel_mul_mv_iq2_xs_f32", "kernel_mul_mv_id_iq2_xs_f32", N_SG_IQ2_XS, N_R0_IQ2_XS,
+    {MAGMA_T_IQ2_XS, "kernel_mul_mv_iq2_xs_f32", NULL, N_SG_IQ2_XS, N_R0_IQ2_XS,
      N_R0_IQ2_XS_SPLIT, 512 * 8 + 128 * 8, 1, 256, "kernel_mul_mm_iq2_xs_f32", "kernel_mul_mm_id_iq2_xs_f32", NULL,
-     "kernel_mul_mv_id_pair_iq2_xs_f32"},
+     NULL},
     // GSQ-RCO's expert types: ggml_iq1_iq2.metal's matrix-vector kernels, ggml_mm.metal's
     // matrix-matrix ones.
-    {MAGMA_T_IQ2_XXS, "kernel_mul_mv_iq2_xxs_f32", "kernel_mul_mv_id_iq2_xxs_f32", N_SG_IQ2_XXS, N_R0_IQ2_XXS,
+    {MAGMA_T_IQ2_XXS, "kernel_mul_mv_iq2_xxs_f32", NULL, N_SG_IQ2_XXS, N_R0_IQ2_XXS,
      N_R0_IQ2_XXS_SPLIT, 256 * 8 + 128, 1, 256, "kernel_mul_mm_iq2_xxs_f32", "kernel_mul_mm_id_iq2_xxs_f32", NULL,
-     "kernel_mul_mv_id_pair_iq2_xxs_f32"},
-    {MAGMA_T_IQ2_S, "kernel_mul_mv_iq2_s_f32", "kernel_mul_mv_id_iq2_s_f32", N_SG_IQ2_S, N_R0_IQ2_S, N_R0_IQ2_S_SPLIT, 0,
-     1, 256, "kernel_mul_mm_iq2_s_f32", "kernel_mul_mm_id_iq2_s_f32", NULL, "kernel_mul_mv_id_pair_iq2_s_f32"},
-    {MAGMA_T_IQ1_S, "kernel_mul_mv_iq1_s_f32", "kernel_mul_mv_id_iq1_s_f32", N_SG_IQ1_S, N_R0_IQ1_S, N_R0_IQ1_S_SPLIT, 0,
-     1, 256, "kernel_mul_mm_iq1_s_f32", "kernel_mul_mm_id_iq1_s_f32", NULL, "kernel_mul_mv_id_pair_iq1_s_f32"},
-    {MAGMA_T_IQ1_M, "kernel_mul_mv_iq1_m_f32", "kernel_mul_mv_id_iq1_m_f32", N_SG_IQ1_M, N_R0_IQ1_M, N_R0_IQ1_M_SPLIT, 0,
-     1, 256, "kernel_mul_mm_iq1_m_f32", "kernel_mul_mm_id_iq1_m_f32", NULL, "kernel_mul_mv_id_pair_iq1_m_f32"},
-    {MAGMA_T_IQ3_XXS, "kernel_mul_mv_iq3_xxs_f32", "kernel_mul_mv_id_iq3_xxs_f32", N_SG_IQ3_XXS, N_R0_IQ3_XXS,
+     NULL},
+    {MAGMA_T_IQ2_S, "kernel_mul_mv_iq2_s_f32", NULL, N_SG_IQ2_S, N_R0_IQ2_S, N_R0_IQ2_S_SPLIT, 0,
+     1, 256, "kernel_mul_mm_iq2_s_f32", "kernel_mul_mm_id_iq2_s_f32", NULL, NULL},
+    {MAGMA_T_IQ1_S, "kernel_mul_mv_iq1_s_f32", NULL, N_SG_IQ1_S, N_R0_IQ1_S, N_R0_IQ1_S_SPLIT, 0,
+     1, 256, "kernel_mul_mm_iq1_s_f32", "kernel_mul_mm_id_iq1_s_f32", NULL, NULL},
+    {MAGMA_T_IQ1_M, "kernel_mul_mv_iq1_m_f32", NULL, N_SG_IQ1_M, N_R0_IQ1_M, N_R0_IQ1_M_SPLIT, 0,
+     1, 256, "kernel_mul_mm_iq1_m_f32", "kernel_mul_mm_id_iq1_m_f32", NULL, NULL},
+    {MAGMA_T_IQ3_XXS, "kernel_mul_mv_iq3_xxs_f32", NULL, N_SG_IQ3_XXS, N_R0_IQ3_XXS,
      N_R0_IQ3_XXS_SPLIT, 256 * 4 + 128, 1, 256, "kernel_mul_mm_iq3_xxs_f32", "kernel_mul_mm_id_iq3_xxs_f32", NULL,
-     "kernel_mul_mv_id_pair_iq3_xxs_f32"},
-    {MAGMA_T_IQ3_S, "kernel_mul_mv_iq3_s_f32", "kernel_mul_mv_id_iq3_s_f32", N_SG_IQ3_S, N_R0_IQ3_S, N_R0_IQ3_S_SPLIT,
-     512 * 4, 1, 256, "kernel_mul_mm_iq3_s_f32", "kernel_mul_mm_id_iq3_s_f32", NULL, "kernel_mul_mv_id_pair_iq3_s_f32"},
+     NULL},
+    {MAGMA_T_IQ3_S, "kernel_mul_mv_iq3_s_f32", NULL, N_SG_IQ3_S, N_R0_IQ3_S, N_R0_IQ3_S_SPLIT,
+     512 * 4, 1, 256, "kernel_mul_mm_iq3_s_f32", "kernel_mul_mm_id_iq3_s_f32", NULL, NULL},
     {MAGMA_T_BF16, "kernel_mul_mv_bf16_f32_4", NULL, 0, 2, 0, 32 * 4 * 2, 0, 1, "kernel_mul_mm_bf16_f32", NULL, NULL,
      NULL},
-    {MAGMA_T_IQ4_XS, "kernel_mul_mv_iq4_xs_f32", "kernel_mul_mv_id_iq4_xs_f32", N_SG_IQ4_XS, N_R0_IQ4_XS, 0, 32 * 4, 1,
-     256, "kernel_mul_mm_iq4_xs_f32", "kernel_mul_mm_id_iq4_xs_f32", NULL, "kernel_mul_mv_id_pair_iq4_xs_f32"},
+    {MAGMA_T_IQ4_XS, "kernel_mul_mv_iq4_xs_f32", NULL, N_SG_IQ4_XS, N_R0_IQ4_XS, 0, 32 * 4, 1,
+     256, "kernel_mul_mm_iq4_xs_f32", "kernel_mul_mm_id_iq4_xs_f32", NULL, NULL},
     {MAGMA_T_Q4_0, "kernel_mul_mv_q4_0_f32", "kernel_mul_mv_id_q4_0_f32", N_SG_Q4_0, N_R0_Q4_0, 0, 0, 1, 32,
      "kernel_mul_mm_q4_0_f32", "kernel_mul_mm_id_q4_0_f32", NULL, "kernel_mul_mv_id_pair_q4_0_f32"},
 };
@@ -160,6 +160,41 @@ static mv_launch launch_of(const mv_type *t, uint32_t ncols, uint32_t nrows, uin
     return l;
 }
 
+// The gathered products of the experts' low-bit types (iq_rows.metal): one row loop for all of them,
+// N_R0_IQR rows a simdgroup and N_SG_IQR simdgroups. swiglu[u] is the fused gate, up and SwiGLU with
+// this type's gate and the up of ID_ROWS[u]'s type.
+#define ID_N_ROWS 9
+#define ID_SWIGLU(g, u) "kernel_mul_mv_id_swiglu_" #g "_" #u
+#define ID_ROW(T, g)                                                                                        \
+    {MAGMA_T_##T, IQR_SMEM_##T, "kernel_mul_mv_id_iqr_" #g, "kernel_mul_mv_id_pair_iqr_" #g,                 \
+     {ID_SWIGLU(g, iq2_xs), ID_SWIGLU(g, iq2_s), ID_SWIGLU(g, iq2_xxs), ID_SWIGLU(g, iq3_s),                 \
+      ID_SWIGLU(g, iq3_xxs), ID_SWIGLU(g, iq4_xs), ID_SWIGLU(g, iq1_s), ID_SWIGLU(g, iq1_m), ID_SWIGLU(g, q2_K)}}
+typedef struct {
+    uint32_t type, smem;
+    const char *kernel, *pair, *swiglu[ID_N_ROWS];
+} id_rows;
+static const id_rows ID_ROWS[ID_N_ROWS] = {
+    ID_ROW(IQ2_XS, iq2_xs),   ID_ROW(IQ2_S, iq2_s),   ID_ROW(IQ2_XXS, iq2_xxs), ID_ROW(IQ3_S, iq3_s),
+    ID_ROW(IQ3_XXS, iq3_xxs), ID_ROW(IQ4_XS, iq4_xs), ID_ROW(IQ1_S, iq1_s),     ID_ROW(IQ1_M, iq1_m),
+    ID_ROW(Q2_K, q2_K)};
+
+static const id_rows *id_rows_of(uint32_t type) {
+    for (size_t i = 0; i < ID_N_ROWS; i++)
+        if (ID_ROWS[i].type == type) return &ID_ROWS[i];
+    return NULL;
+}
+
+// A gathered product's launch: its kernels' own on those types, launch_of's default on the others.
+static mv_launch launch_id(const mv_type *t, uint32_t ncols) {
+    const id_rows *r = id_rows_of(t->type);
+    if (!r) return launch_of(t, ncols, 0, 1);
+    mv_launch l = {.kernel = r->kernel, .nsg = N_SG_IQR, .nr0 = N_R0_IQR, .nrep = 1,
+                   .rows_per_group = N_R0_IQR * N_SG_IQR};
+    const uint32_t nb32 = ncols / 32;  // split as in launch_of
+    if (nb32 < 32 && 32 % nb32 == 0 && N_R0_IQR % (32 / nb32) == 0) l.nrep = (short)(32 / nb32);
+    return l;
+}
+
 uint32_t magma_k_rows_per_group(uint32_t type, uint32_t ncols) {
     const mv_type *t = mv_type_of(type);
     return t ? launch_of(t, ncols, 0, 1).rows_per_group : 0;
@@ -167,7 +202,7 @@ uint32_t magma_k_rows_per_group(uint32_t type, uint32_t ncols) {
 
 int magma_k_matvec_id_has(uint32_t type) {
     const mv_type *t = mv_type_of(type);
-    return t && t->kernel_id && t->kernel_mm_id;
+    return t && (t->kernel_id || id_rows_of(type)) && t->kernel_mm_id;
 }
 
 const char *magma_k_matvec_kernel(uint32_t type, uint32_t ncols, uint32_t nrows) {
@@ -215,7 +250,7 @@ static int mv_shape(uint32_t type, uint32_t ncols, uint32_t nrows, int gathered,
                  ncols, type, multiple);
         return -1;
     }
-    *l = launch_of(*t, ncols, gathered ? 0 : nrows, n_tok);
+    *l = gathered ? launch_id(*t, ncols) : launch_of(*t, ncols, nrows, n_tok);
     *row_bytes = (uint64_t)ncols / block * bytes;
     const uint64_t groups = ((uint64_t)nrows + l->rows_per_group - 1) / l->rows_per_group;
     if (__builtin_mul_overflow(groups * l->rows_per_group, *row_bytes, read_bytes)) {
@@ -409,24 +444,18 @@ int magma_k_matvec_n(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nro
     return rc;
 }
 
-// The gathered gate and up with their SwiGLU in one launch, by type; NULL
-// when not built. The kernel takes whole rows only (no split launch), the gate's in the first of
-// two simdgroups and the same rows of the up in the second, their sums passed through the type's
-// own threadgroup memory.
-static const char *id_swiglu_kernel(uint32_t type) {
-    switch (type) {
-    case MAGMA_T_IQ2_XS: return "kernel_mul_mv_id_swiglu_iq2_xs_f32";
-    default: return NULL;
-    }
+// The gathered gate and up with their SwiGLU in one launch (kernel_mul_mv_id_swiglu, iq_rows.metal):
+// whole rows only, the gate's in the first half of the simdgroups and the same rows of the up in the
+// second half, their sums passed through the threadgroup memory of the types' tables.
+static const char *id_swiglu_kernel(uint32_t gtype, uint32_t utype) {
+    const id_rows *g = id_rows_of(gtype), *u = id_rows_of(utype);
+    return g && u ? g->swiglu[u - ID_ROWS] : NULL;
 }
 
-int magma_k_matvec_id_swiglu_has(uint32_t type, uint32_t ncols, uint32_t nrows) {
-    const mv_type *t = mv_type_of(type);
-    if (!t || !id_swiglu_kernel(type)) return 0;
-    const mv_launch l = launch_of(t, ncols, 0, 1);
-    // The kernel is instantiated with the type's own rows a simdgroup and its two simdgroups are
-    // the gate and the up.
-    return l.nrep == 1 && l.nsg == 2 && l.nr0 == t->nr0 && nrows % l.rows_per_group == 0;
+int magma_k_matvec_id_swiglu_has(uint32_t gtype, uint32_t utype, uint32_t ncols, uint32_t nrows) {
+    if (!id_swiglu_kernel(gtype, utype) || ncols == 0 || ncols % 256 || nrows == 0) return 0;
+    const mv_launch l = launch_id(mv_type_of(gtype), ncols);
+    return l.nrep == 1 && nrows % l.rows_per_group == 0;
 }
 
 // The dense gate and up with their SwiGLU in one launch: Q8_0 rows that
@@ -481,34 +510,50 @@ int magma_k_matvec_swiglu(magma_batch *b, uint32_t type, uint32_t ncols, uint32_
 
 // magma_k_matvec_id's launch, or with w_b and y_b magma_k_matvec_id_pair's: the pair kernel computes
 // w's product into y and w_b's into y_b, the same slots and inputs, in one launch of twice the grid.
-// With w_b and swiglu, magma_k_matvec_id_swiglu's: silu(w's product) times w_b's into y, the grid
-// of one product with a threadgroup's rows those of one simdgroup.
-// kernel_k, when not NULL, is a swiglu launch's kernel in place of the type's and shmem_add the
-// threadgroup memory it takes past the type's (the mixed-type swiglu, step 17).
-static int matvec_id_k(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_slot,
-                       uint64_t expert_bytes, uint32_t n_ids, uint32_t n_tok, int shared_x, magma_arg w,
-                       const magma_arg *w_b, int swiglu, magma_arg x, magma_arg ids, magma_arg slots,
-                       uint32_t n_table, magma_arg y, const magma_arg *y_b, const char *kernel_k, uint32_t shmem_add,
-                       char *err, size_t err_len) {
+// With w_b and utype, magma_k_matvec_id_swiglu's: silu(w's product) times w_b's, of type *utype and
+// u_bytes an expert, into y, the grid of one product with a threadgroup's rows those of half its simdgroups.
+static int matvec_id(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_slot,
+                     uint64_t expert_bytes, uint32_t n_ids, uint32_t n_tok, int shared_x, magma_arg w,
+                     const magma_arg *w_b, const uint32_t *utype, uint64_t u_bytes, magma_arg x, magma_arg ids,
+                     magma_arg slots, uint32_t n_table, magma_arg y, const magma_arg *y_b, char *err, size_t err_len) {
     const mv_type *t;
     mv_launch l;
     uint64_t row_bytes, read_bytes;
     if (mv_shape(type, ncols, nrows, 1, n_tok, &t, &l, &row_bytes, &read_bytes, err, err_len) != 0) return -1;
-    const int pair = w_b != NULL && !swiglu;
-    const char *kernel = swiglu ? (kernel_k ? kernel_k : id_swiglu_kernel(type)) : pair ? t->kernel_id_pair : t->kernel_id;
+    const id_rows *rows = id_rows_of(type), *rows_u = utype ? id_rows_of(*utype) : NULL;
+    const int swiglu = utype != NULL, pair = w_b != NULL && !swiglu;
+    const char *kernel = swiglu ? id_swiglu_kernel(type, *utype)
+                         : rows ? (pair ? rows->pair : rows->kernel)
+                                : (pair ? t->kernel_id_pair : t->kernel_id);
     if ((swiglu ? !w_b || y_b : pair != (y_b != NULL)) || !kernel) {
         snprintf(err, err_len, "matvec_id: type %u has no gathered %s kernel", type,
                  swiglu ? "swiglu" : pair ? "pair" : "single");
         return -1;
     }
+    uint32_t shmem = rows ? rows->smem : t->smem;
     // The swiglu kernel's threadgroup takes nr0 rows of each matrix, whole single-kernel groups only
-    // (magma_k_matvec_id_swiglu_has), so its reads stay within the bounds below.
+    // (magma_k_matvec_id_swiglu_has), so its reads stay within the bounds below. An up of another type
+    // is read as packed rows and slots.
     if (swiglu) {
-        if (!magma_k_matvec_id_swiglu_has(type, ncols, nrows)) {
-            snprintf(err, err_len, "matvec_id: swiglu kernel on %u x %u of type %u", nrows, ncols, type);
+        if (!magma_k_matvec_id_swiglu_has(type, *utype, ncols, nrows)) {
+            snprintf(err, err_len, "matvec_id: swiglu kernel on %u x %u of types %u and %u", nrows, ncols, type, *utype);
             return -1;
         }
-        l.rows_per_group = (uint32_t)l.nr0;
+        uint32_t u_block, u_block_bytes;
+        magma_type_block(*utype, &u_block, &u_block_bytes);  // a type of ID_ROWS
+        const uint64_t u_packed = (uint64_t)nrows * (ncols / u_block) * u_block_bytes;
+        uint64_t u_all;
+        if (*utype == type ? u_bytes != expert_bytes : u_bytes != u_packed) {
+            snprintf(err, err_len, "matvec_id: swiglu up of %llu bytes an expert", (unsigned long long)u_bytes);
+            return -1;
+        }
+        if (__builtin_mul_overflow((uint64_t)n_slot, u_bytes, &u_all) ||
+            (*utype != type && !fits(*w_b, u_all, "matvec_id swiglu up", err, err_len)))
+            return -1;
+        if (*utype != type) shmem += rows_u->smem;
+        else if (type == MAGMA_T_IQ2_S) shmem = IQR_SMEM_IQ2_S_BOTH;
+        if (shmem < N_SG_IQR * N_R0_IQR * sizeof(float)) shmem = N_SG_IQR * N_R0_IQR * sizeof(float);  // the sums
+        l.rows_per_group /= 2;
     }
     // Each slot's matrix starts on a block boundary and the last one's group stays in the buffer.
     if (n_slot == 0 || n_slot > INT32_MAX || n_table == 0 || n_ids == 0 || n_ids > 1024 || n_tok == 0 ||
@@ -531,7 +576,7 @@ static int matvec_id_k(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t n
         !fits(ids, (uint64_t)n_tok * n_ids * sizeof(int32_t), "matvec_id ids", err, err_len) ||
         !fits(slots, (uint64_t)n_table * sizeof(int32_t), "matvec_id slot table", err, err_len) ||
         !fits(y, (uint64_t)n_tok * n_ids * nrows * sizeof(float), "matvec_id output", err, err_len) ||
-        (w_b && !fits(*w_b, w_bytes, "matvec_id second weights", err, err_len)) ||
+        (w_b && (!swiglu || *utype == type) && !fits(*w_b, w_bytes, "matvec_id second weights", err, err_len)) ||
         (pair && !fits(*y_b, (uint64_t)n_tok * n_ids * nrows * sizeof(float), "matvec_id second output", err,
                        err_len)))
         return -1;
@@ -573,62 +618,16 @@ static int matvec_id_k(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t n
         .n_args = pair ? 7 : swiglu ? 6 : 5,
         .grid = {(nrows + l.rows_per_group - 1) / l.rows_per_group, 1, (pair ? 2 : 1) * n_tok * n_ids},
         .group = {32, (uint32_t)l.nsg, 1},
-        .shmem = t->smem + shmem_add,
+        .shmem = shmem,
     };
     return magma_batch_add(b, &d, err, err_len);
-}
-
-static int matvec_id(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_slot,
-                     uint64_t expert_bytes, uint32_t n_ids, uint32_t n_tok, int shared_x, magma_arg w,
-                     const magma_arg *w_b, int swiglu, magma_arg x, magma_arg ids, magma_arg slots, uint32_t n_table,
-                     magma_arg y, const magma_arg *y_b, char *err, size_t err_len) {
-    return matvec_id_k(b, type, ncols, nrows, n_slot, expert_bytes, n_ids, n_tok, shared_x, w, w_b, swiglu, x, ids,
-                       slots, n_table, y, y_b, NULL, 0, err, err_len);
-}
-
-// The IQ2_XS gate and IQ3_S up with their SwiGLU in one launch
-// (kernel_mul_mv_id_swiglu_iq2_xs_iq3_s_f32): the gate's launch of magma_k_matvec_id_swiglu, the up
-// read with its own packed rows and slots, both types' tables in the threadgroup memory.
-#define ID_SWIGLU_MIXED_KERNEL "kernel_mul_mv_id_swiglu_iq2_xs_iq3_s_f32"
-int magma_k_matvec_id_swiglu_mixed_has(uint32_t gtype, uint32_t utype, uint32_t ncols, uint32_t nrows) {
-    if (gtype != MAGMA_T_IQ2_XS || utype != MAGMA_T_IQ3_S ||
-        !magma_k_matvec_id_swiglu_has(gtype, ncols, nrows))
-        return 0;
-    const mv_type *u = mv_type_of(utype);
-    // the up's loop takes whole rows a simdgroup, as the gate's
-    return u && ncols % u->qk == 0 && launch_of(u, ncols, 0, 1).nrep == 1;
-}
-
-int magma_k_matvec_id_swiglu_mixed(magma_batch *b, uint32_t gtype, uint32_t utype, uint32_t ncols, uint32_t nrows,
-                                 uint32_t n_slot, uint64_t g_bytes, uint64_t u_bytes, uint32_t n_ids, uint32_t n_tok,
-                                 magma_arg wg, magma_arg wu, magma_arg x, magma_arg ids, magma_arg slots,
-                                 uint32_t n_table, magma_arg y, char *err, size_t err_len) {
-    const mv_type *u;
-    mv_launch lu;
-    uint64_t u_row, u_read, u_all;
-    if (!magma_k_matvec_id_swiglu_mixed_has(gtype, utype, ncols, nrows)) {
-        snprintf(err, err_len, "matvec_id_swiglu_mixed: no kernel for types %u and %u, %u x %u", gtype, utype, nrows,
-                 ncols);
-        return -1;
-    }
-    if (mv_shape(utype, ncols, nrows, 1, n_tok, &u, &lu, &u_row, &u_read, err, err_len) != 0) return -1;
-    // The kernel takes the up's slot as ne01 packed rows of ncols/QK_K blocks and reads all of them.
-    (void)u_read;
-    if (n_slot == 0 || u_bytes != (uint64_t)nrows * u_row || __builtin_mul_overflow((uint64_t)n_slot, u_bytes, &u_all)) {
-        snprintf(err, err_len, "matvec_id_swiglu_mixed: %u up slots of %llu bytes, rows of %llu", n_slot,
-                 (unsigned long long)u_bytes, (unsigned long long)u_row);
-        return -1;
-    }
-    if (!fits(wu, u_all, "matvec_id_swiglu_mixed up", err, err_len)) return -1;
-    return matvec_id_k(b, gtype, ncols, nrows, n_slot, g_bytes, n_ids, n_tok, 1, wg, &wu, 1, x, ids, slots, n_table, y,
-                       NULL, ID_SWIGLU_MIXED_KERNEL, u->smem, err, err_len);
 }
 
 int magma_k_matvec_id(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_slot,
                     uint64_t expert_bytes, uint32_t n_ids, uint32_t n_tok, int shared_x, magma_arg w, magma_arg x,
                     magma_arg ids, magma_arg slots, uint32_t n_table, magma_arg y, char *err, size_t err_len) {
-    return matvec_id(b, type, ncols, nrows, n_slot, expert_bytes, n_ids, n_tok, shared_x, w, NULL, 0, x, ids, slots,
-                     n_table, y, NULL, err, err_len);
+    return matvec_id(b, type, ncols, nrows, n_slot, expert_bytes, n_ids, n_tok, shared_x, w, NULL, NULL, 0, x, ids,
+                     slots, n_table, y, NULL, err, err_len);
 }
 
 int magma_k_matvec_id_pair(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_slot,
@@ -636,23 +635,23 @@ int magma_k_matvec_id_pair(magma_batch *b, uint32_t type, uint32_t ncols, uint32
                          magma_arg ids, magma_arg slots, uint32_t n_table, magma_arg y, magma_arg y_b, char *err,
                          size_t err_len) {
     const mv_type *t = mv_type_of(type);
-    if (!t || !t->kernel_id_pair)  // two launches, or magma_k_matvec_id's error for the type
+    if (!t || (!t->kernel_id_pair && !id_rows_of(type)))  // two launches, or magma_k_matvec_id's error for the type
         return magma_k_matvec_id(b, type, ncols, nrows, n_slot, expert_bytes, n_ids, n_tok, 1, w, x, ids, slots,
                                n_table, y, err, err_len) ||
                        magma_k_matvec_id(b, type, ncols, nrows, n_slot, expert_bytes, n_ids, n_tok, 1, w_b, x, ids,
                                        slots, n_table, y_b, err, err_len)
                    ? -1
                    : 0;
-    return matvec_id(b, type, ncols, nrows, n_slot, expert_bytes, n_ids, n_tok, 1, w, &w_b, 0, x, ids, slots, n_table,
-                     y, &y_b, err, err_len);
+    return matvec_id(b, type, ncols, nrows, n_slot, expert_bytes, n_ids, n_tok, 1, w, &w_b, NULL, 0, x, ids, slots,
+                     n_table, y, &y_b, err, err_len);
 }
 
-int magma_k_matvec_id_swiglu(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_slot,
-                           uint64_t expert_bytes, uint32_t n_ids, uint32_t n_tok, magma_arg w, magma_arg w_b,
-                           magma_arg x, magma_arg ids, magma_arg slots, uint32_t n_table, magma_arg y, char *err,
-                           size_t err_len) {
-    return matvec_id(b, type, ncols, nrows, n_slot, expert_bytes, n_ids, n_tok, 1, w, &w_b, 1, x, ids, slots, n_table,
-                     y, NULL, err, err_len);
+int magma_k_matvec_id_swiglu(magma_batch *b, uint32_t gtype, uint32_t utype, uint32_t ncols, uint32_t nrows,
+                           uint32_t n_slot, uint64_t g_bytes, uint64_t u_bytes, uint32_t n_ids, uint32_t n_tok,
+                           magma_arg wg, magma_arg wu, magma_arg x, magma_arg ids, magma_arg slots, uint32_t n_table,
+                           magma_arg y, char *err, size_t err_len) {
+    return matvec_id(b, gtype, ncols, nrows, n_slot, g_bytes, n_ids, n_tok, 1, wg, &wu, &utype, u_bytes, x, ids, slots,
+                     n_table, y, NULL, err, err_len);
 }
 
 // The matrix-matrix kernels' tile: 64 matrix rows by 32 token vectors (or 32 entries of one
@@ -758,6 +757,7 @@ static const char *mm64_kernel(const char *mm) {
         {"kernel_mul_mm_q4_K_f32", "kernel_mul_mm64_q4_K_f32"},
         {"kernel_mul_mm_q5_K_f32", "kernel_mul_mm64_q5_K_f32"},
         {"kernel_mul_mm_q6_K_f32", "kernel_mul_mm64_q6_K_f32"},
+        {"kernel_mul_mm_iq4_xs_f32", "kernel_mul_mm64_iq4_xs_f32"},
         {"kernel_mul_mm_bf16_f32", "kernel_mul_mm64_bf16_f32"},
         {"kernel_mul_mm_bf16_f32_as_f32", "kernel_mul_mm64_bf16_f32_as_f32"},
     };
@@ -850,6 +850,7 @@ static const char *mm8_kernel(uint32_t type) {
     case MAGMA_T_Q4_K: return "kernel_mul_mm8_q4_K_f32";
     case MAGMA_T_Q5_K: return "kernel_mul_mm8_q5_K_f32";
     case MAGMA_T_Q6_K: return "kernel_mul_mm8_q6_K_f32";
+    case MAGMA_T_IQ4_XS: return "kernel_mul_mm8_iq4_xs_f32";
     case MAGMA_T_BF16: return "kernel_mul_mm8_bf16_f32";
     default: return NULL;
     }
@@ -910,6 +911,7 @@ static const char *rt_kernel(uint32_t type, int rows8, uint32_t *qk) {
     case MAGMA_T_Q6_K: *qk = 256; return rows8 ? "kernel_mul_rt8_q6_K_f32_r8" : "kernel_mul_rt8_q6_K_f32";
     case MAGMA_T_Q8_0: *qk = 32; return rows8 ? "kernel_mul_rt8_q8_0_f32_r8" : "kernel_mul_rt8_q8_0_f32";
     case MAGMA_T_BF16: *qk = 32; return rows8 ? "kernel_mul_rt8_bf16_f32_r8" : "kernel_mul_rt8_bf16_f32";
+    case MAGMA_T_IQ4_XS: *qk = 256; return rows8 ? "kernel_mul_rt8_iq4_xs_f32_r8" : "kernel_mul_rt8_iq4_xs_f32";
     default: return NULL;
     }
 }
@@ -933,6 +935,7 @@ static const char *rt1_kernel(uint32_t type, int swiglu) {
     case MAGMA_T_Q5_K: return swiglu ? "kernel_mul_rt1_swiglu_q5_K_f32" : "kernel_mul_rt1_q5_K_f32";
     case MAGMA_T_Q6_K: return swiglu ? "kernel_mul_rt1_swiglu_q6_K_f32" : "kernel_mul_rt1_q6_K_f32";
     case MAGMA_T_Q8_0: return swiglu ? "kernel_mul_rt1_swiglu_q8_0_f32" : "kernel_mul_rt1_q8_0_f32";
+    case MAGMA_T_IQ4_XS: return swiglu ? NULL : "kernel_mul_rt1_iq4_xs_f32";
     default: return NULL;
     }
 }
@@ -944,7 +947,8 @@ enum { RT_EPI_PLAIN, RT_EPI_SWIGLU, RT_EPI_HC };
 
 // A group takes nrs sets of 4 rows, each with the tile's nsg partial sums (a job a simdgroup, in
 // turn when they outnumber the simdgroups the kernel holds), at least RT1_MIN_JOBS jobs; parts groups
-// along K, each holding the group sums of its blocks (none for Q8_0). epi: the bufs as RT_EPI_*.
+// along K, each holding the group sums of its blocks (none for Q8_0; IQ4_XS's table of 256 values
+// in their place). epi: the bufs as RT_EPI_*.
 #define RT1_MIN_JOBS 4
 static int rt1_add(magma_batch *b, const char *kernel, uint32_t type, uint32_t ncols, uint32_t nrows,
                    uint64_t row_bytes, uint32_t nsg, uint32_t parts, int epi, const magma_arg *bufs, char *err,
@@ -952,7 +956,7 @@ static int rt1_add(magma_batch *b, const char *kernel, uint32_t type, uint32_t n
     const int swiglu = epi == RT_EPI_SWIGLU;
     const uint32_t nrs = nsg >= RT1_MIN_JOBS ? 1 : RT1_MIN_JOBS / nsg, jobs = nsg * nrs;
     const uint32_t blocks = type == MAGMA_T_Q8_0 ? 0 : (ncols / 256 + parts - 1) / parts;
-    const uint32_t n_sums = blocks * 8 * (type == MAGMA_T_Q6_K ? 2 : 1);
+    const uint32_t n_sums = type == MAGMA_T_IQ4_XS ? 256 : blocks * 8 * (type == MAGMA_T_Q6_K ? 2 : 1);
     const uint32_t max_threads = magma_batch_max_threads(b, kernel, err, err_len);
     if (max_threads < 32) {
         if (max_threads) snprintf(err, err_len, "matmul_rt: %s holds %u threads per group", kernel, max_threads);
@@ -1323,16 +1327,16 @@ static const struct {
     const char *tile;  // NULL when not built
 } MM_ID_H[] = {
     {MAGMA_T_IQ2_XS, "kernel_mul_mm_id_iq2_xs_f16", "kernel_mul_mm_id_h_iq2_xs"},
-    {MAGMA_T_IQ3_XXS, "kernel_mul_mm_id_iq3_xxs_f16", NULL},
+    {MAGMA_T_IQ3_XXS, "kernel_mul_mm_id_iq3_xxs_f16", "kernel_mul_mm_id_h_iq3_xxs"},
     {MAGMA_T_IQ3_S, "kernel_mul_mm_id_iq3_s_f16", "kernel_mul_mm_id_h_iq3_s"},
-    {MAGMA_T_IQ2_XXS, "kernel_mul_mm_id_iq2_xxs_f16", NULL},
-    {MAGMA_T_IQ2_S, "kernel_mul_mm_id_iq2_s_f16", NULL},
-    {MAGMA_T_IQ1_S, "kernel_mul_mm_id_iq1_s_f16", NULL},
-    {MAGMA_T_IQ1_M, "kernel_mul_mm_id_iq1_m_f16", NULL},
+    {MAGMA_T_IQ2_XXS, "kernel_mul_mm_id_iq2_xxs_f16", "kernel_mul_mm_id_h_iq2_xxs"},
+    {MAGMA_T_IQ2_S, "kernel_mul_mm_id_iq2_s_f16", "kernel_mul_mm_id_h_iq2_s"},
+    {MAGMA_T_IQ1_S, "kernel_mul_mm_id_iq1_s_f16", "kernel_mul_mm_id_h_iq1_s"},
+    {MAGMA_T_IQ1_M, "kernel_mul_mm_id_iq1_m_f16", "kernel_mul_mm_id_h_iq1_m"},
     {MAGMA_T_IQ4_XS, "kernel_mul_mm_id_iq4_xs_f16", "kernel_mul_mm_id_h_iq4_xs"},
     {MAGMA_T_Q4_0, "kernel_mul_mm_id_q4_0_f16", NULL},
-    {MAGMA_T_Q4_K, "kernel_mul_mm_id_q4_K_f16", NULL},
-    {MAGMA_T_Q2_K, "kernel_mul_mm_id_q2_K_f16", NULL},
+    {MAGMA_T_Q4_K, "kernel_mul_mm_id_q4_K_f16", "kernel_mul_mm_id_h_q4_K"},
+    {MAGMA_T_Q2_K, "kernel_mul_mm_id_q2_K_f16", "kernel_mul_mm_id_h_q2_K"},
 };
 
 // The down kernel's tile: MM_H_NSG simdgroups of 32 matrix rows, each staging 32 inputs of its rows
@@ -1382,16 +1386,19 @@ int magma_k_matmul_id_h(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t 
     return magma_batch_add(b, &d, err, err_len);
 }
 
-// The fused gate and up kernels (ggml_mm.metal, kernel_mul_mm_id_swiglu), by the gate's and the
-// up's weight types.
-static const struct {
-    uint32_t type_g, type_u;
-    const char *kernel;
-} MM_ID_SWIGLU[] = {
-    {MAGMA_T_IQ2_XS, MAGMA_T_IQ2_XS, "kernel_mul_mm_id_swiglu_iq2_xs_f16"},
-    {MAGMA_T_IQ2_XS, MAGMA_T_IQ3_S, "kernel_mul_mm_id_swiglu_iq2_xs_iq3_s"},
-    {MAGMA_T_IQ3_S, MAGMA_T_IQ4_XS, "kernel_mul_mm_id_swiglu_iq3_s_iq4_xs"},
-};
+// The fused gate and up kernels (ggml_mm.metal, kernel_mul_mm_id_swiglu): one for every gate and up
+// pair of these weight types, MM_ID_SWIGLU[gate's index][up's index].
+static const uint32_t MM_GU_TYPES[] = {MAGMA_T_IQ2_XS,  MAGMA_T_IQ2_S, MAGMA_T_IQ2_XXS, MAGMA_T_IQ3_S, MAGMA_T_IQ3_XXS,
+                                       MAGMA_T_IQ4_XS, MAGMA_T_IQ1_S, MAGMA_T_IQ1_M,   MAGMA_T_Q2_K,  MAGMA_T_Q4_K};
+#define MM_GU_N (sizeof MM_GU_TYPES / sizeof MM_GU_TYPES[0])
+#define MM_GU_PAIR(g, u) "kernel_mul_mm_id_swiglu_" #g "_" #u
+#define MM_GU_PAIRS(g)                                                                                        \
+    {MM_GU_PAIR(g, iq2_xs), MM_GU_PAIR(g, iq2_s), MM_GU_PAIR(g, iq2_xxs), MM_GU_PAIR(g, iq3_s),               \
+     MM_GU_PAIR(g, iq3_xxs), MM_GU_PAIR(g, iq4_xs), MM_GU_PAIR(g, iq1_s), MM_GU_PAIR(g, iq1_m),               \
+     MM_GU_PAIR(g, q2_K), MM_GU_PAIR(g, q4_K)}
+static const char *const MM_ID_SWIGLU[MM_GU_N][MM_GU_N] = {
+    MM_GU_PAIRS(iq2_xs), MM_GU_PAIRS(iq2_s), MM_GU_PAIRS(iq2_xxs), MM_GU_PAIRS(iq3_s), MM_GU_PAIRS(iq3_xxs),
+    MM_GU_PAIRS(iq4_xs), MM_GU_PAIRS(iq1_s), MM_GU_PAIRS(iq1_m),   MM_GU_PAIRS(q2_K),  MM_GU_PAIRS(q4_K)};
 
 // The kernel's tile: 64 matrix rows a threadgroup of two pairs of simdgroups (MM_GU_THREADS), each
 // simdgroup staging 32 inputs of its projection's 32 rows (MM_GU_LD halves an input); each pair's
@@ -1401,9 +1408,10 @@ static const struct {
 #define MM_GU_SHMEM (4 * 32 * 40 * 2)
 
 static const char *mm_id_swiglu_kernel(uint32_t type_g, uint32_t type_u) {
-    for (size_t i = 0; i < sizeof MM_ID_SWIGLU / sizeof MM_ID_SWIGLU[0]; i++)
-        if (MM_ID_SWIGLU[i].type_g == type_g && MM_ID_SWIGLU[i].type_u == type_u) return MM_ID_SWIGLU[i].kernel;
-    return NULL;
+    size_t g = 0, u = 0;
+    while (g < MM_GU_N && MM_GU_TYPES[g] != type_g) g++;
+    while (u < MM_GU_N && MM_GU_TYPES[u] != type_u) u++;
+    return g < MM_GU_N && u < MM_GU_N ? MM_ID_SWIGLU[g][u] : NULL;
 }
 
 int magma_k_matmul_id_swiglu_has(uint32_t type_g, uint32_t type_u, uint32_t ncols, uint32_t nrows) {

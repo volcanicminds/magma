@@ -1627,6 +1627,239 @@ struct mm_gu_iq4_xs {
     }
 };
 
+// The 8 signs of 7 stored bits: the bits and their parity as the 8th (ksigns_iq2xs).
+static inline uint mm_gu_sign8(uint s7) { return s7 | ((popcount(s7) & 1u) << 7); }
+
+// IQ2_S (dequantize_iq2_s): a step's 4 grid bytes, 4 sign bytes, high bits and two scale nibbles;
+// 82-byte blocks, 2-byte aligned. Half il's two grid entries and 16 signs are one ushort each.
+struct mm_gu_iq2_s {
+    typedef block_iq2_s block_q;
+    typedef uint2 grid_t;
+    enum : short { n_grid = 1024 };
+    struct payload { ushort q[2]; ushort s[2]; uchar qh; uchar sc; half d; };
+    static void fill(threadgroup grid_t * grid, ushort t, ushort n_threads) {
+        for (ushort i = t; i < n_grid; i += n_threads) {
+            grid[i] = as_type<uint2>(iq2s_grid[i]);
+        }
+    }
+    static payload load(device const block_iq2_s * xb, short ib32) {
+        device const ushort * q = (device const ushort *)(xb->qs + 4*ib32);
+        device const ushort * s = (device const ushort *)(xb->qs + QK_K/8 + 4*ib32);
+        return {{q[0], q[1]}, {s[0], s[1]}, xb->qh[ib32], xb->scales[ib32], xb->d};
+    }
+    static void decode(payload p, threadgroup const grid_t * grid, thread half4x4 & lo, thread half4x4 & hi) {
+        const float d = p.d;
+        FOR_UNROLL (short il = 0; il < 2; il++) {
+            thread half4x4 & reg = il ? hi : lo;
+            const float dl = d * (0.5f + ((p.sc >> 4*il) & 0xf)) * 0.25f;
+            const uint qh = p.qh >> 4*il;
+            const uint signs = p.s[il];
+            FOR_UNROLL (short h = 0; h < 2; h++) {
+                const uint2 gw = grid[((p.q[il] >> 8*h) & 0xff) | ((qh << (8 - 2*h)) & 0x300)];
+                const float4 g0 = float4(as_type<uchar4>(gw.x)), g1 = float4(as_type<uchar4>(gw.y));
+                FOR_UNROLL (short i = 0; i < 8; ++i) {
+                    reg[2*h + i/4][i%4] = dl * (i < 4 ? g0[i] : g1[i - 4]) * ((signs >> (8*h + i)) & 1u ? -1.f : 1.f);
+                }
+            }
+        }
+    }
+};
+
+// IQ3_XXS (dequantize_iq3_xxs): a step's 8 grid bytes and its word of 4 times 7 sign bits and the
+// scale; 98-byte blocks, 2-byte aligned.
+struct mm_gu_iq3_xxs {
+    typedef block_iq3_xxs block_q;
+    typedef uint grid_t;
+    enum : short { n_grid = 256 };
+    struct payload { ushort q[4]; uint s; half d; };
+    static void fill(threadgroup grid_t * grid, ushort t, ushort n_threads) {
+        for (ushort i = t; i < n_grid; i += n_threads) {
+            grid[i] = iq3xxs_grid[i];
+        }
+    }
+    static payload load(device const block_iq3_xxs * xb, short ib32) {
+        device const ushort * q = (device const ushort *)(xb->qs + 8*ib32);
+        device const ushort * s = (device const ushort *)(xb->qs + QK_K/4) + 2*ib32;
+        return {{q[0], q[1], q[2], q[3]}, s[0] | ((uint)s[1] << 16), xb->d};
+    }
+    static void decode(payload p, threadgroup const grid_t * grid, thread half4x4 & lo, thread half4x4 & hi) {
+        const float d = p.d;
+        const float dl = d * (0.5f + (p.s >> 28)) * 0.5f;
+        FOR_UNROLL (short il = 0; il < 2; il++) {
+            thread half4x4 & reg = il ? hi : lo;
+            const uint signs = mm_gu_sign8((p.s >> 14*il) & 127) | (mm_gu_sign8((p.s >> (14*il + 7)) & 127) << 8);
+            FOR_UNROLL (short k = 0; k < 4; k++) {
+                const float4 g = float4(as_type<uchar4>(grid[(p.q[2*il + k/2] >> 8*(k%2)) & 0xff]));
+                FOR_UNROLL (short i = 0; i < 4; i++) {
+                    reg[k][i] = dl * g[i] * ((signs >> (4*k + i)) & 1u ? -1.f : 1.f);
+                }
+            }
+        }
+    }
+};
+
+// IQ2_XXS (dequantize_iq2_xxs): a step's 4 grid bytes and its word of signs and scale, as IQ3_XXS's;
+// 66-byte blocks, 2-byte aligned.
+struct mm_gu_iq2_xxs {
+    typedef block_iq2_xxs block_q;
+    typedef uint2 grid_t;
+    enum : short { n_grid = 256 };
+    struct payload { ushort q[2]; uint s; half d; };
+    static void fill(threadgroup grid_t * grid, ushort t, ushort n_threads) {
+        for (ushort i = t; i < n_grid; i += n_threads) {
+            grid[i] = as_type<uint2>(iq2xxs_grid[i]);
+        }
+    }
+    static payload load(device const block_iq2_xxs * xb, short ib32) {
+        device const uint16_t * q2 = xb->qs + 4*ib32;
+        return {{q2[0], q2[1]}, q2[2] | ((uint)q2[3] << 16), xb->d};
+    }
+    static void decode(payload p, threadgroup const grid_t * grid, thread half4x4 & lo, thread half4x4 & hi) {
+        const float d = p.d;
+        const float dl = d * (0.5f + (p.s >> 28)) * 0.25f;
+        FOR_UNROLL (short il = 0; il < 2; il++) {
+            thread half4x4 & reg = il ? hi : lo;
+            FOR_UNROLL (short h = 0; h < 2; h++) {
+                const uint signs = mm_gu_sign8((p.s >> (14*il + 7*h)) & 127);
+                const uint2 gw = grid[(p.q[il] >> 8*h) & 0xff];
+                const float4 g0 = float4(as_type<uchar4>(gw.x)), g1 = float4(as_type<uchar4>(gw.y));
+                FOR_UNROLL (short i = 0; i < 8; ++i) {
+                    reg[2*h + i/4][i%4] = dl * (i < 4 ? g0[i] : g1[i - 4]) * ((signs >> i) & 1u ? -1.f : 1.f);
+                }
+            }
+        }
+    }
+};
+
+// IQ1_S (dequantize_iq1_s): a step's 4 grid bytes and its word of high bits, scale and shift; 50-byte
+// blocks, 2-byte aligned. A grid entry packs 8 values of 0 to 2 in the nibbles of its 4 bytes.
+struct mm_gu_iq1_s {
+    typedef block_iq1_s block_q;
+    typedef uint grid_t;
+    enum : short { n_grid = 2048 };
+    struct payload { ushort q[2]; ushort qh; half d; };
+    static void fill(threadgroup grid_t * grid, ushort t, ushort n_threads) {
+        for (ushort i = t; i < n_grid; i += n_threads) {
+            grid[i] = iq1s_grid_gpu[i];
+        }
+    }
+    static payload load(device const block_iq1_s * xb, short ib32) {
+        device const ushort * q = (device const ushort *)(xb->qs + 4*ib32);
+        return {{q[0], q[1]}, xb->qh[ib32], xb->d};
+    }
+    static void decode(payload p, threadgroup const grid_t * grid, thread half4x4 & lo, thread half4x4 & hi) {
+        const float d = p.d;
+        const float dl = d * (2*((p.qh >> 12) & 7) + 1);
+        const float ml = dl * (p.qh & 0x8000 ? -1 - IQ1S_DELTA : -1 + IQ1S_DELTA);
+        FOR_UNROLL (short il = 0; il < 2; il++) {
+            thread half4x4 & reg = il ? hi : lo;
+            const uint h = p.qh >> 6*il;
+            FOR_UNROLL (short k = 0; k < 2; k++) {
+                const uint g = grid[((p.q[il] >> 8*k) & 0xff) | ((h << (8 - 3*k)) & 0x700)];
+                const float4 g0 = float4(as_type<uchar4>(g & 0x0f0f0f0fu)), g1 = float4(as_type<uchar4>((g >> 4) & 0x0f0f0f0fu));
+                FOR_UNROLL (short i = 0; i < 4; i++) {
+                    reg[2*k][i]     = dl * g0[i] + ml;
+                    reg[2*k + 1][i] = dl * g1[i] + ml;
+                }
+            }
+        }
+    }
+};
+
+// IQ1_M (dequantize_iq1_m): a step's 4 grid bytes, its 2 bytes of high and shift bits and two 3-bit
+// scales; the block's scale sits in the top nibbles of its 4 scale words. 56-byte blocks.
+struct mm_gu_iq1_m {
+    typedef block_iq1_m block_q;
+    typedef uint grid_t;
+    enum : short { n_grid = 2048 };
+    struct payload { ushort q[2]; ushort qh; uchar sc; half d; };
+    static void fill(threadgroup grid_t * grid, ushort t, ushort n_threads) {
+        for (ushort i = t; i < n_grid; i += n_threads) {
+            grid[i] = iq1s_grid_gpu[i];
+        }
+    }
+    static payload load(device const block_iq1_m * xb, short ib32) {
+        device const ushort * q = (device const ushort *)(xb->qs + 4*ib32);
+        device const ushort * sc = (device const ushort *)xb->scales;
+        const ushort4 s = ushort4(sc[0], sc[1], sc[2], sc[3]);
+        const ushort d = (s[0] >> 12) | ((s[1] >> 8) & 0x00f0) | ((s[2] >> 4) & 0x0f00) | (s[3] & 0xf000);
+        return {{q[0], q[1]}, *(device const ushort *)(xb->qh + 2*ib32), (uchar)((s[ib32/2] >> 6*(ib32%2)) & 63),
+                as_type<half>(d)};
+    }
+    static void decode(payload p, threadgroup const grid_t * grid, thread half4x4 & lo, thread half4x4 & hi) {
+        const float d = p.d;
+        FOR_UNROLL (short il = 0; il < 2; il++) {
+            thread half4x4 & reg = il ? hi : lo;
+            const uint qh = p.qh >> 8*il;
+            const float dl = d * (2*((p.sc >> 3*il) & 7) + 1);
+            FOR_UNROLL (short k = 0; k < 2; k++) {
+                const float ml = dl * ((qh >> 4*k) & 0x08 ? -1 - IQ1M_DELTA : -1 + IQ1M_DELTA);
+                const uint g = grid[((p.q[il] >> 8*k) & 0xff) | ((qh << (8 - 4*k)) & 0x700)];
+                const float4 g0 = float4(as_type<uchar4>(g & 0x0f0f0f0fu)), g1 = float4(as_type<uchar4>((g >> 4) & 0x0f0f0f0fu));
+                FOR_UNROLL (short i = 0; i < 4; i++) {
+                    reg[2*k][i]     = dl * g0[i] + ml;
+                    reg[2*k + 1][i] = dl * g1[i] + ml;
+                }
+            }
+        }
+    }
+};
+
+// Q2_K (dequantize_q2_K): a step's 32 bytes, 2 bits of each its own, and its halves' scale and min
+// nibbles; 84-byte blocks, 4-byte aligned. No grid: one unused entry.
+struct mm_gu_q2_K {
+    typedef block_q2_K block_q;
+    typedef uchar grid_t;
+    enum : short { n_grid = 1 };
+    struct payload { uint q[8]; uchar sc[2]; uchar sh; half d; half dmin; };
+    static void fill(threadgroup grid_t * grid, ushort t, ushort n_threads) {}
+    static payload load(device const block_q2_K * xb, short ib32) {
+        device const uint * q = (device const uint *)xb->qs + 8*(ib32/4);
+        return {{q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]}, {xb->scales[2*ib32], xb->scales[2*ib32 + 1]},
+                (uchar)(2*(ib32%4)), xb->d, xb->dmin};
+    }
+    static void decode(payload p, threadgroup const grid_t * grid, thread half4x4 & lo, thread half4x4 & hi) {
+        const float d = p.d, min = p.dmin;
+        FOR_UNROLL (short il = 0; il < 2; il++) {
+            thread half4x4 & reg = il ? hi : lo;
+            const float dl = d * (p.sc[il] & 0xF), ml = min * (p.sc[il] >> 4);
+            FOR_UNROLL (short i = 0; i < 4; i++) {
+                const float4 v = float4(as_type<uchar4>((p.q[4*il + i] >> p.sh) & 0x03030303u));
+                FOR_UNROLL (short j = 0; j < 4; j++) {
+                    reg[i][j] = dl * v[j] - ml;
+                }
+            }
+        }
+    }
+};
+
+// Q4_K (dequantize_q4_K): a step's 32 bytes, a nibble of each its own, and its one scale and min.
+struct mm_gu_q4_K {
+    typedef block_q4_K block_q;
+    typedef uchar grid_t;
+    enum : short { n_grid = 1 };
+    struct payload { uint4 q[2]; uchar2 sc; uchar sh; half d; half dmin; };
+    static void fill(threadgroup grid_t * grid, ushort t, ushort n_threads) {}
+    static payload load(device const block_q4_K * xb, short ib32) {
+        device const uint4 * q = (device const uint4 *)(xb->qs + 32*(ib32/2));
+        const uint4 hd = *((device const uint4 *) xb);
+        const half2 dm = as_type<half2>(hd.x);
+        return {{q[0], q[1]}, k4_scale_min(hd, ib32), (uchar)(4*(ib32%2)), dm.x, dm.y};
+    }
+    static void decode(payload p, threadgroup const grid_t * grid, thread half4x4 & lo, thread half4x4 & hi) {
+        const float dl = (float)p.d * p.sc[0], ml = (float)p.dmin * p.sc[1];
+        FOR_UNROLL (short il = 0; il < 2; il++) {
+            thread half4x4 & reg = il ? hi : lo;
+            FOR_UNROLL (short i = 0; i < 4; i++) {
+                const float4 v = dl * float4(as_type<uchar4>((p.q[il][i] >> p.sh) & 0x0f0f0f0fu)) - ml;
+                FOR_UNROLL (short j = 0; j < 4; j++) {
+                    reg[i][j] = v[j];
+                }
+            }
+        }
+    }
+};
+
 // Whether a fused kernel's gate and up formats are one: then one grid serves both projections.
 template<typename FG, typename FU> struct mm_gu_same { enum : bool { value = false }; };
 template<typename F> struct mm_gu_same<F, F> { enum : bool { value = true }; };
@@ -1934,6 +2167,7 @@ template [[host_name("kernel_mul_mm8_q8_0_f32")]]    kernel mul_mm8_t kernel_mul
 template [[host_name("kernel_mul_mm8_q4_K_f32")]]    kernel mul_mm8_t kernel_mul_mm8<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q4_K,    QK_NL, dequantize_q4_K,    float,  float4x4,  float, float2x4>;
 template [[host_name("kernel_mul_mm8_q5_K_f32")]]    kernel mul_mm8_t kernel_mul_mm8<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q5_K,    QK_NL, dequantize_q5_K,    float,  float4x4,  float, float2x4>;
 template [[host_name("kernel_mul_mm8_q6_K_f32")]]    kernel mul_mm8_t kernel_mul_mm8<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q6_K,    QK_NL, dequantize_q6_K,    float,  float4x4,  float, float2x4>;
+template [[host_name("kernel_mul_mm8_iq4_xs_f32")]]  kernel mul_mm8_t kernel_mul_mm8<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float,  float4x4,  float, float2x4>;
 template [[host_name("kernel_mul_mm8_bf16_f32")]]    kernel mul_mm8_t kernel_mul_mm8<bfloat, bfloat4x4, simdgroup_bfloat8x8, bfloat, bfloat2x4, simdgroup_bfloat8x8, bfloat4x4,     1,     dequantize_bf16,    bfloat, bfloat4x4, float, float2x4>;
 
 // magma: the 64-vector tile for a batched prompt's dense products, each with its kernel_mul_mm
@@ -1945,6 +2179,7 @@ template [[host_name("kernel_mul_mm64_q8_0_f32")]]    kernel mul_mm64_t kernel_m
 template [[host_name("kernel_mul_mm64_q4_K_f32")]]    kernel mul_mm64_t kernel_mul_mm64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q4_K,    QK_NL, dequantize_q4_K,    float,  float4x4,  float, float2x4>;
 template [[host_name("kernel_mul_mm64_q5_K_f32")]]    kernel mul_mm64_t kernel_mul_mm64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q5_K,    QK_NL, dequantize_q5_K,    float,  float4x4,  float, float2x4>;
 template [[host_name("kernel_mul_mm64_q6_K_f32")]]    kernel mul_mm64_t kernel_mul_mm64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q6_K,    QK_NL, dequantize_q6_K,    float,  float4x4,  float, float2x4>;
+template [[host_name("kernel_mul_mm64_iq4_xs_f32")]]  kernel mul_mm64_t kernel_mul_mm64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float,  float4x4,  float, float2x4>;
 template [[host_name("kernel_mul_mm64_bf16_f32")]]    kernel mul_mm64_t kernel_mul_mm64<bfloat, bfloat4x4, simdgroup_bfloat8x8, bfloat, bfloat2x4, simdgroup_bfloat8x8, bfloat4x4,     1,     dequantize_bf16,    bfloat, bfloat4x4, float, float2x4>;
 template [[host_name("kernel_mul_mm64_bf16_f32_as_f32")]] kernel mul_mm64_t kernel_mul_mm64<half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, bfloat4x4,  1,     dequantize_bf16,    bfloat, bfloat4x4, float, float2x4>;
 
@@ -1982,9 +2217,25 @@ template [[host_name("kernel_mul_mm_id_q4_K_f16")]]    kernel mul_mm_id kernel_m
 
 typedef decltype(kernel_mul_mm_id_swiglu<mm_gu_iq2_xs, mm_gu_iq2_xs, QK_NL>) mul_mm_id_swiglu_t;
 
-template [[host_name("kernel_mul_mm_id_swiglu_iq2_xs_f16")]]    kernel mul_mm_id_swiglu_t kernel_mul_mm_id_swiglu<mm_gu_iq2_xs, mm_gu_iq2_xs, QK_NL>;
-template [[host_name("kernel_mul_mm_id_swiglu_iq2_xs_iq3_s")]]  kernel mul_mm_id_swiglu_t kernel_mul_mm_id_swiglu<mm_gu_iq2_xs, mm_gu_iq3_s,  QK_NL>;
-template [[host_name("kernel_mul_mm_id_swiglu_iq3_s_iq4_xs")]]  kernel mul_mm_id_swiglu_t kernel_mul_mm_id_swiglu<mm_gu_iq3_s,  mm_gu_iq4_xs, QK_NL>;
+// Every pair of the formats with a struct above, by name (MM_ID_SWIGLU in src/kernels.c).
+#define MM_GU_STR_(s) #s
+#define MM_GU_STR(s) MM_GU_STR_(s)
+#define MM_GU_PAIR(G, U) \
+    template [[host_name(MM_GU_STR(kernel_mul_mm_id_swiglu_##G##_##U))]] kernel mul_mm_id_swiglu_t \
+        kernel_mul_mm_id_swiglu<mm_gu_##G, mm_gu_##U, QK_NL>;
+#define MM_GU_PAIRS(G) \
+    MM_GU_PAIR(G, iq2_xs) MM_GU_PAIR(G, iq2_s) MM_GU_PAIR(G, iq2_xxs) MM_GU_PAIR(G, iq3_s) MM_GU_PAIR(G, iq3_xxs) \
+    MM_GU_PAIR(G, iq4_xs) MM_GU_PAIR(G, iq1_s) MM_GU_PAIR(G, iq1_m) MM_GU_PAIR(G, q2_K) MM_GU_PAIR(G, q4_K)
+MM_GU_PAIRS(iq2_xs)
+MM_GU_PAIRS(iq2_s)
+MM_GU_PAIRS(iq2_xxs)
+MM_GU_PAIRS(iq3_s)
+MM_GU_PAIRS(iq3_xxs)
+MM_GU_PAIRS(iq4_xs)
+MM_GU_PAIRS(iq1_s)
+MM_GU_PAIRS(iq1_m)
+MM_GU_PAIRS(q2_K)
+MM_GU_PAIRS(q4_K)
 
 #define MM_H_NSG 4 // the down kernel's simdgroups, 32 matrix rows each (MM_H_ROWS in src/kernels.c)
 
@@ -1993,3 +2244,10 @@ typedef decltype(kernel_mul_mm_id_h<mm_gu_iq2_xs, QK_NL, MM_H_NSG>) mul_mm_id_h_
 template [[host_name("kernel_mul_mm_id_h_iq2_xs")]] kernel mul_mm_id_h_t kernel_mul_mm_id_h<mm_gu_iq2_xs, QK_NL, MM_H_NSG>;
 template [[host_name("kernel_mul_mm_id_h_iq3_s")]]  kernel mul_mm_id_h_t kernel_mul_mm_id_h<mm_gu_iq3_s,  QK_NL, MM_H_NSG>;
 template [[host_name("kernel_mul_mm_id_h_iq4_xs")]] kernel mul_mm_id_h_t kernel_mul_mm_id_h<mm_gu_iq4_xs, QK_NL, MM_H_NSG>;
+template [[host_name("kernel_mul_mm_id_h_iq2_s")]] kernel mul_mm_id_h_t kernel_mul_mm_id_h<mm_gu_iq2_s, QK_NL, MM_H_NSG>;
+template [[host_name("kernel_mul_mm_id_h_iq3_xxs")]] kernel mul_mm_id_h_t kernel_mul_mm_id_h<mm_gu_iq3_xxs, QK_NL, MM_H_NSG>;
+template [[host_name("kernel_mul_mm_id_h_iq2_xxs")]] kernel mul_mm_id_h_t kernel_mul_mm_id_h<mm_gu_iq2_xxs, QK_NL, MM_H_NSG>;
+template [[host_name("kernel_mul_mm_id_h_iq1_s")]] kernel mul_mm_id_h_t kernel_mul_mm_id_h<mm_gu_iq1_s, QK_NL, MM_H_NSG>;
+template [[host_name("kernel_mul_mm_id_h_iq1_m")]] kernel mul_mm_id_h_t kernel_mul_mm_id_h<mm_gu_iq1_m, QK_NL, MM_H_NSG>;
+template [[host_name("kernel_mul_mm_id_h_q2_K")]] kernel mul_mm_id_h_t kernel_mul_mm_id_h<mm_gu_q2_K, QK_NL, MM_H_NSG>;
+template [[host_name("kernel_mul_mm_id_h_q4_K")]] kernel mul_mm_id_h_t kernel_mul_mm_id_h<mm_gu_q4_K, QK_NL, MM_H_NSG>;

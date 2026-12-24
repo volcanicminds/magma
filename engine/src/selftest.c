@@ -2590,6 +2590,39 @@ static _Float16 mm_h16(uint32_t bits) {
     return h;
 }
 
+// The gathered kernels' weight types with a tile of their own, and their block bytes.
+static const struct {
+    uint32_t type, bb;
+} MM_GU_BLOCKS[] = {
+    {MAGMA_T_IQ2_XS, 74},  {MAGMA_T_IQ2_S, 82}, {MAGMA_T_IQ2_XXS, 66}, {MAGMA_T_IQ3_S, 110}, {MAGMA_T_IQ3_XXS, 98},
+    {MAGMA_T_IQ4_XS, 136}, {MAGMA_T_IQ1_S, 50}, {MAGMA_T_IQ1_M, 56},   {MAGMA_T_Q2_K, 84},   {MAGMA_T_Q4_K, 144},
+};
+#define MM_GU_N_BLOCKS (sizeof MM_GU_BLOCKS / sizeof MM_GU_BLOCKS[0])
+
+static uint32_t mm_gu_bb(uint32_t type) {
+    for (size_t i = 0; i < MM_GU_N_BLOCKS; i++)
+        if (MM_GU_BLOCKS[i].type == type) return MM_GU_BLOCKS[i].bb;
+    return 0;
+}
+
+// Blocks of any bytes but their f16 scales, small and finite: d first, Q4_K's dmin after it, Q2_K's
+// two last, IQ1_M's in the top nibbles of its 4 last words.
+static void mm_gu_fill(uint8_t *p, uint64_t len, uint32_t type, uint64_t *s) {
+    const uint32_t bb = mm_gu_bb(type);
+    for (uint64_t i = 0; i < len; i += bb) {
+        for (uint32_t j = 0; j < bb; j++) p[i + j] = (uint8_t)mma_rng(s);
+        uint16_t d[2];
+        for (int k = 0; k < 2; k++) {
+            const _Float16 h = (_Float16)ldexpf(1.0f + (float)(mma_rng(s) & 255) / 256.0f, -10);
+            memcpy(&d[k], &h, sizeof h);
+        }
+        if (type == MAGMA_T_IQ1_M)
+            for (int k = 0; k < 4; k++) p[i + bb - 7 + 2 * k] = (uint8_t)((p[i + bb - 7 + 2 * k] & 15) | (d[0] >> 4 * k & 15) << 4);
+        else
+            memcpy(p + i + (type == MAGMA_T_Q2_K ? bb - 4 : 0), d, type == MAGMA_T_Q2_K || type == MAGMA_T_Q4_K ? 4 : 2);
+    }
+}
+
 static int test_mm_id_swiglu(void) {
     char err[512];
     magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
@@ -2597,26 +2630,32 @@ static int test_mm_id_swiglu(void) {
         printf("FAIL matmul_id swiglu gpu: %s\n", err);
         return 1;
     }
-    // the gate's and the up's types and block bytes (IQ2_XS 74, IQ3_S 110, IQ4_XS 136, test_mm_id_h)
-    const struct {
-        uint32_t type_g, bb_g, type_u, bb_u, n_tok, n_used, n_expert, ncols, nrows, n_slot;
-    } cases[] = {
-        {MAGMA_T_IQ2_XS, 74, MAGMA_T_IQ2_XS, 74, 2048, 8, 256, 2048, 512, 61},
-        {MAGMA_T_IQ2_XS, 74, MAGMA_T_IQ2_XS, 74, 37, 8, 256, 2048, 512, 61},
-        {MAGMA_T_IQ2_XS, 74, MAGMA_T_IQ2_XS, 74, 300, 4, 20, 768, 64, 7},
-        {MAGMA_T_IQ2_XS, 74, MAGMA_T_IQ2_XS, 74, 1, 8, 256, 256, 64, 3},
-        {MAGMA_T_IQ2_XS, 74, MAGMA_T_IQ3_S, 110, 2048, 8, 256, 2048, 512, 61},
-        {MAGMA_T_IQ2_XS, 74, MAGMA_T_IQ3_S, 110, 300, 4, 20, 768, 64, 7},
-        {MAGMA_T_IQ3_S, 110, MAGMA_T_IQ4_XS, 136, 37, 8, 256, 2048, 512, 61},
-        {MAGMA_T_IQ3_S, 110, MAGMA_T_IQ4_XS, 136, 300, 4, 20, 768, 64, 7},
+    // the pair in use over its shapes and one more, then every pair of types on a small one
+    typedef struct {
+        uint32_t type_g, type_u, n_tok, n_used, n_expert, ncols, nrows, n_slot;
+    } mm_gu_case;
+    static const mm_gu_case shapes[] = {
+        {MAGMA_T_IQ2_XS, MAGMA_T_IQ2_XS, 2048, 8, 256, 2048, 512, 61},
+        {MAGMA_T_IQ2_XS, MAGMA_T_IQ2_XS, 37, 8, 256, 2048, 512, 61},
+        {MAGMA_T_IQ2_XS, MAGMA_T_IQ2_XS, 300, 4, 20, 768, 64, 7},
+        {MAGMA_T_IQ2_XS, MAGMA_T_IQ2_XS, 1, 8, 256, 256, 64, 3},
+        {MAGMA_T_IQ2_XS, MAGMA_T_IQ3_S, 2048, 8, 256, 2048, 512, 61},
+        {MAGMA_T_IQ2_XS, MAGMA_T_IQ3_S, 300, 4, 20, 768, 64, 7},
+        {MAGMA_T_IQ3_S, MAGMA_T_IQ4_XS, 37, 8, 256, 2048, 512, 61},
+        {MAGMA_T_IQ3_S, MAGMA_T_IQ4_XS, 300, 4, 20, 768, 64, 7},
     };
+    const size_t n_shapes = sizeof shapes / sizeof shapes[0];
     const uint32_t guard = 0xA5A5A5A5u;
     uint64_t s = 0x5108c2;
     int failed = 0;
-    for (size_t c = 0; !failed && c < sizeof cases / sizeof cases[0]; c++) {
-        const uint32_t tyg = cases[c].type_g, tyu = cases[c].type_u, n_tok = cases[c].n_tok, nu = cases[c].n_used,
-                       ne = cases[c].n_expert, nc = cases[c].ncols, nr = cases[c].nrows, ns = cases[c].n_slot;
-        const uint64_t ebg = (uint64_t)nr * (nc / 256) * cases[c].bb_g, ebu = (uint64_t)nr * (nc / 256) * cases[c].bb_u,
+    for (size_t c = 0; !failed && c < n_shapes + MM_GU_N_BLOCKS * MM_GU_N_BLOCKS; c++) {
+        const size_t pair = c < n_shapes ? 0 : c - n_shapes;
+        const mm_gu_case k = c < n_shapes ? shapes[c]
+                                          : (mm_gu_case){MM_GU_BLOCKS[pair / MM_GU_N_BLOCKS].type,
+                                                         MM_GU_BLOCKS[pair % MM_GU_N_BLOCKS].type, 90, 4, 20, 512, 128, 7};
+        const uint32_t tyg = k.type_g, tyu = k.type_u, n_tok = k.n_tok, nu = k.n_used, ne = k.n_expert, nc = k.ncols,
+                       nr = k.nrows, ns = k.n_slot;
+        const uint64_t ebg = (uint64_t)nr * (nc / 256) * mm_gu_bb(tyg), ebu = (uint64_t)nr * (nc / 256) * mm_gu_bb(tyu),
                        n_ent = (uint64_t)n_tok * nu, n_out = n_ent * nr;
         magma_buf *wg = magma_buf_new(gpu, ns * ebg), *wu = magma_buf_new(gpu, ns * ebu),
                   *xb = magma_buf_new(gpu, (uint64_t)n_tok * nc * sizeof(float)),
@@ -2630,14 +2669,9 @@ static int test_mm_id_swiglu(void) {
             printf("FAIL matmul_id swiglu: out of memory\n");
             failed = 1;
         }
-        for (int w = 0; !failed && w < 2; w++) {  // a small f16 scale first in each block, then any bytes
-            uint8_t *p = magma_buf_ptr(w ? wu : wg);
-            const uint32_t bb = w ? cases[c].bb_u : cases[c].bb_g;
-            for (uint64_t i = 0; i < ns * (w ? ebu : ebg); i += bb) {
-                const _Float16 d = (_Float16)ldexpf(1.0f + (float)(mma_rng(&s) & 255) / 256.0f, -10);
-                memcpy(p + i, &d, sizeof d);
-                for (uint32_t j = 2; j < bb; j++) p[i + j] = (uint8_t)mma_rng(&s);
-            }
+        if (!failed) {
+            mm_gu_fill(magma_buf_ptr(wg), ns * ebg, tyg, &s);
+            mm_gu_fill(magma_buf_ptr(wu), ns * ebu, tyu, &s);
         }
         float *x = failed ? NULL : magma_buf_ptr(xb);
         for (uint64_t i = 0; x && i < (uint64_t)n_tok * nc; i++)
@@ -2707,10 +2741,120 @@ static int test_mm_id_swiglu(void) {
     return failed;
 }
 
+// The gathered one-token products of the experts' low-bit types (iq_rows.metal): each type's single
+// launch against magma_k_matvec's own kernel of the type on each slot's matrix, to rounding, for
+// whole and split rows; the pair launch against the singles and the fused gate, up and SwiGLU of
+// every two types against the singles through magma_k_swiglu, bit for bit, uncached experts' zeros
+// included.
+static int test_mv_id_rows(void) {
+    enum { N_TY = 9, NU = 4, NTOK = 2, NS = 3, NE = 5, NR = 64, NENT = NU * NTOK, N_OUT = NENT * NR };
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
+    if (!gpu) {
+        printf("FAIL matvec_id rows gpu: %s\n", err);
+        return 1;
+    }
+    static const uint32_t cols[] = {2048, 1024, 512, 256};
+    uint64_t s = 0x1a71;
+    int failed = 0;
+    for (size_t ic = 0; !failed && ic < sizeof cols / sizeof cols[0]; ic++) {
+        const uint32_t nc = cols[ic];
+        magma_buf *w[N_TY][2] = {{0}}, *xb = magma_buf_new(gpu, NTOK * nc * sizeof(float)),
+                  *ib = magma_buf_new(gpu, NENT * sizeof(int32_t)), *tb = magma_buf_new(gpu, NE * sizeof(int32_t)),
+                  *yb = magma_buf_new(gpu, 6 * N_OUT * sizeof(float));
+        failed = !xb || !ib || !tb || !yb;
+        for (int t = 0; !failed && t < N_TY; t++)
+            for (int k = 0; !failed && k < 2; k++) {
+                const uint64_t len = (uint64_t)NS * NR * (nc / 256) * MM_GU_BLOCKS[t].bb;
+                failed = !(w[t][k] = magma_buf_new(gpu, len));
+                if (!failed) mm_gu_fill(magma_buf_ptr(w[t][k]), len, MM_GU_BLOCKS[t].type, &s);
+            }
+        if (failed) printf("FAIL matvec_id rows: out of memory\n");
+        if (!failed) {
+            float *x = magma_buf_ptr(xb);
+            for (uint32_t i = 0; i < NTOK * nc; i++) x[i] = (float)((int)(mma_rng(&s) % 4001) - 2000) / 1000.0f;
+            int32_t *ids = magma_buf_ptr(ib), *tbl = magma_buf_ptr(tb);
+            for (int e = 0; e < NE; e++) tbl[e] = e == 3 ? -1 : e % NS;
+            for (int i = 0; i < NENT; i++) ids[i] = i % NE;
+        }
+        const magma_arg ax = {xb, 0}, ai = {ib, 0}, at_ = {tb, 0};
+        // y: 0 and 1 the singles of gate and up, 2 and 3 the pair's or the dense products, 4 SwiGLU, 5 fused
+        magma_arg ay[6];
+        for (int k = 0; k < 6; k++) ay[k] = (magma_arg){yb, (uint64_t)k * N_OUT * sizeof(float)};
+        const float *y = failed ? NULL : magma_buf_ptr(yb);
+        for (int g = 0; !failed && g < N_TY; g++) {
+            const uint32_t tg = MM_GU_BLOCKS[g].type;
+            const uint64_t eg = (uint64_t)NR * (nc / 256) * MM_GU_BLOCKS[g].bb;
+            const magma_arg wg = {w[g][0], 0}, wg2 = {w[g][1], 0};
+            const int32_t *ids = magma_buf_ptr(ib), *tbl = magma_buf_ptr(tb);
+            memset(magma_buf_ptr(yb), 0xA5, 6 * N_OUT * sizeof(float));
+            magma_batch *b = magma_batch_begin(gpu);
+            int rc = !b || magma_k_matvec_id(b, tg, nc, NR, NS, eg, NU, NTOK, 1, wg, ax, ai, at_, NE, ay[0], err, sizeof err) ||
+                     magma_k_matvec_id(b, tg, nc, NR, NS, eg, NU, NTOK, 1, wg2, ax, ai, at_, NE, ay[1], err, sizeof err) ||
+                     magma_k_matvec_id_pair(b, tg, nc, NR, NS, eg, NU, NTOK, wg, wg2, ax, ai, at_, NE, ay[2], ay[3], err,
+                                            sizeof err);
+            for (int i = 0; !rc && i < NENT; i++)
+                if (tbl[ids[i]] >= 0)
+                    rc = magma_k_matvec(b, tg, nc, NR, (magma_arg){w[g][0], (uint64_t)tbl[ids[i]] * eg},
+                                        (magma_arg){xb, (uint64_t)(i / NU) * nc * sizeof(float)},
+                                        (magma_arg){yb, (4 * N_OUT + (uint64_t)i * NR) * sizeof(float)}, err, sizeof err);
+            if (b && magma_batch_end(b, err, sizeof err) != 0) rc = 1;
+            double worst = 0, norm = 0;
+            uint64_t n_bad = 0;
+            for (int i = 0; !rc && i < N_OUT; i++) {
+                const int cached = tbl[ids[i / NR]] >= 0;
+                const double want = cached ? y[4 * N_OUT + i] : 0, d = fabs((double)y[i] - want);
+                worst = !(d <= worst) ? d : worst;
+                norm = fmax(norm, fabs(want));
+                n_bad += memcmp(&y[i], &y[2 * N_OUT + i], 4) != 0 || memcmp(&y[N_OUT + i], &y[3 * N_OUT + i], 4) != 0;
+            }
+            if (rc || n_bad || !(worst <= 1e-5 * norm)) {
+                printf("FAIL matvec_id rows type %u, %u columns: %s, off by %g of %g, %llu pair values differ\n", tg, nc,
+                       rc ? err : "wrong", worst, norm, (unsigned long long)n_bad);
+                failed = 1;
+                break;
+            }
+            printf("ok matvec_id rows: type %u, %u columns, within %.1e of the dense kernel's largest value, pair bit for "
+                   "bit\n", tg, nc, worst / norm);
+            for (int u = 0; !failed && u < N_TY; u++) {
+                const uint32_t tu = MM_GU_BLOCKS[u].type;
+                const uint64_t eu = (uint64_t)NR * (nc / 256) * MM_GU_BLOCKS[u].bb;
+                if (!magma_k_matvec_id_swiglu_has(tg, tu, nc, NR)) {
+                    if (nc < 1024) continue;
+                    printf("FAIL matvec_id swiglu types %u and %u: no fused kernel at %u columns\n", tg, tu, nc);
+                    failed = 1;
+                    break;
+                }
+                const magma_arg wu = {w[u][1], 0};
+                b = magma_batch_begin(gpu);
+                rc = !b || magma_k_matvec_id(b, tu, nc, NR, NS, eu, NU, NTOK, 1, wu, ax, ai, at_, NE, ay[1], err, sizeof err) ||
+                     magma_k_swiglu(b, N_OUT, ay[0], ay[1], ay[4], err, sizeof err) ||
+                     magma_k_matvec_id_swiglu(b, tg, tu, nc, NR, NS, eg, eu, NU, NTOK, wg, wu, ax, ai, at_, NE, ay[5], err,
+                                              sizeof err);
+                if (b && magma_batch_end(b, err, sizeof err) != 0) rc = 1;
+                uint64_t bad = 0;
+                for (int i = 0; !rc && i < N_OUT; i++) bad += memcmp(&y[4 * N_OUT + i], &y[5 * N_OUT + i], 4) != 0;
+                if (rc || bad) {
+                    printf("FAIL matvec_id swiglu types %u and %u, %u columns: %s, %llu of %d values differ\n", tg, tu, nc,
+                           rc ? err : "wrong", (unsigned long long)bad, N_OUT);
+                    failed = 1;
+                } else {
+                    printf("ok matvec_id swiglu: types %u and %u, %u columns, %d values bit for bit\n", tg, tu, nc, N_OUT);
+                }
+            }
+        }
+        for (int t = 0; t < N_TY; t++) magma_buf_free(w[t][0]), magma_buf_free(w[t][1]);
+        magma_buf *all[] = {xb, ib, tb, yb};
+        for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) magma_buf_free(all[i]);
+    }
+    magma_gpu_close(gpu);
+    return failed;
+}
+
 // The gathered product over an f16 input, reading x's f16 copy,
 // against magma_k_matmul_id over x, one input vector a token and slot as the down product has them:
 // the same bytes in every row of a cached expert and the others' rows left as they were, for the
-// down kernel's IQ2_XS, IQ3_S and IQ4_XS formats and kernel_mul_mm_id's f16 variant (IQ2_XS on rows
+// down kernel's formats and kernel_mul_mm_id's f16 variant (IQ2_XS on rows
 // the down kernel does not tile), over shapes whose tiles hold 1 to 32 entries.
 static int test_mm_id_h(void) {
     char err[512];
@@ -2719,21 +2863,23 @@ static int test_mm_id_h(void) {
         printf("FAIL matmul_id_h gpu: %s\n", err);
         return 1;
     }
-    // block bytes: IQ2_XS d, 32 grid entries, 8 scales; IQ3_S d, 64 + 8 + 32 + 4; IQ4_XS d, 2 + 4 + 128
     const struct {
-        uint32_t type, block_bytes, n_tok, n_used, n_expert, ncols, nrows, n_slot;
+        uint32_t type, n_tok, n_used, n_expert, ncols, nrows, n_slot;
     } cases[] = {
-        {MAGMA_T_IQ2_XS, 74, 2048, 8, 256, 512, 2048, 61}, {MAGMA_T_IQ2_XS, 74, 37, 8, 256, 512, 2048, 61},
-        {MAGMA_T_IQ2_XS, 74, 300, 4, 20, 256, 384, 7},     {MAGMA_T_IQ2_XS, 74, 1, 8, 256, 512, 128, 3},
-        {MAGMA_T_IQ2_XS, 74, 300, 4, 20, 256, 64, 7},      {MAGMA_T_IQ3_S, 110, 37, 8, 256, 512, 2048, 61},
-        {MAGMA_T_IQ4_XS, 136, 37, 8, 256, 512, 2048, 61},  {MAGMA_T_IQ3_S, 110, 2048, 8, 256, 512, 2048, 61},
-        {MAGMA_T_IQ4_XS, 136, 300, 4, 20, 256, 384, 7},
+        {MAGMA_T_IQ2_XS, 2048, 8, 256, 512, 2048, 61}, {MAGMA_T_IQ2_XS, 37, 8, 256, 512, 2048, 61},
+        {MAGMA_T_IQ2_XS, 300, 4, 20, 256, 384, 7},     {MAGMA_T_IQ2_XS, 1, 8, 256, 512, 128, 3},
+        {MAGMA_T_IQ2_XS, 300, 4, 20, 256, 64, 7},      {MAGMA_T_IQ3_S, 37, 8, 256, 512, 2048, 61},
+        {MAGMA_T_IQ4_XS, 37, 8, 256, 512, 2048, 61},   {MAGMA_T_IQ3_S, 2048, 8, 256, 512, 2048, 61},
+        {MAGMA_T_IQ4_XS, 300, 4, 20, 256, 384, 7},     {MAGMA_T_IQ2_S, 37, 8, 256, 512, 2048, 61},
+        {MAGMA_T_IQ2_XXS, 37, 8, 256, 512, 2048, 61},  {MAGMA_T_IQ3_XXS, 37, 8, 256, 512, 2048, 61},
+        {MAGMA_T_IQ1_S, 37, 8, 256, 512, 2048, 61},    {MAGMA_T_IQ1_M, 37, 8, 256, 512, 2048, 61},
+        {MAGMA_T_Q2_K, 37, 8, 256, 512, 2048, 61},     {MAGMA_T_Q4_K, 37, 8, 256, 512, 2048, 61},
     };
     const uint32_t guard = 0xA5A5A5A5u;
     uint64_t s = 0x5108c3;
     int failed = 0;
     for (size_t c = 0; !failed && c < sizeof cases / sizeof cases[0]; c++) {
-        const uint32_t ty = cases[c].type, bb = cases[c].block_bytes, n_tok = cases[c].n_tok, nu = cases[c].n_used,
+        const uint32_t ty = cases[c].type, bb = mm_gu_bb(ty), n_tok = cases[c].n_tok, nu = cases[c].n_used,
                        ne = cases[c].n_expert, nc = cases[c].ncols, nr = cases[c].nrows, ns = cases[c].n_slot;
         const uint64_t eb = (uint64_t)nr * (nc / 256) * bb, n_ent = (uint64_t)n_tok * nu, n_out = n_ent * nr,
                        n_x = n_ent * nc;
@@ -2747,11 +2893,7 @@ static int test_mm_id_h(void) {
             failed = 1;
         }
         uint8_t *p = failed ? NULL : magma_buf_ptr(wb);
-        for (uint64_t i = 0; p && i < ns * eb; i += bb) {  // a small f16 scale first, then any bytes
-            const _Float16 d = (_Float16)ldexpf(1.0f + (float)(mma_rng(&s) & 255) / 256.0f, -10);
-            memcpy(p + i, &d, sizeof d);
-            for (uint32_t j = 2; j < bb; j++) p[i + j] = (uint8_t)mma_rng(&s);
-        }
+        if (p) mm_gu_fill(p, ns * eb, ty, &s);
         float *x = failed ? NULL : magma_buf_ptr(xb);
         for (uint64_t i = 0; x && i < n_x; i++) x[i] = (float)((int)(mma_rng(&s) % 4001) - 2000) / 1000.0f;
         int32_t *ids = failed ? NULL : magma_buf_ptr(ib), *tbl = failed ? NULL : magma_buf_ptr(tb);
@@ -5301,6 +5443,7 @@ int magma_selftest(void) {
     failed |= test_gdn_scan();
     failed |= test_mm_id_map();
     failed |= test_mm_id_swiglu();
+    failed |= test_mv_id_rows();
     failed |= test_mm_id_h();
     failed |= test_qsa_batch();
     failed |= test_guards();

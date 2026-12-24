@@ -1202,7 +1202,7 @@ static int engine_open(engine *e, const char *path, uint32_t n_ctx) {
                             : magma_fwd_kv_q8(e->f) ? "KV cache at 8 bits (q8_0 blocks), f16 for the dense positions only\n"
                                                     : "KV cache at f16\n");
             magma_fwd_set_fast(e->f, fast_opt);
-            fprintf(stderr, fast_opt ? "fast mode: dense products of Q4_K, Q5_K, Q6_K, Q8_0 and BF16 through the "
+            fprintf(stderr, fast_opt ? "fast mode: dense products of IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0 and BF16 through the "
                                        "register tile\n"
                                      : "exact mode: every pick plain decoding's\n");
             if (ahead_opt >= 0) magma_fwd_set_ahead(e->f, (uint32_t)ahead_opt);

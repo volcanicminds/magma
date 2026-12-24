@@ -434,7 +434,7 @@ static void check_gather_n(kc *c, const magma_tensor *t, uint32_t n_slot, uint64
     }
 }
 
-// An IQ2_XS gate and an IQ3_S up with their SwiGLU in one launch against
+// A gate and an up of two types with their SwiGLU in one launch against
 // the two single launches through magma_k_swiglu, bit for bit, on check_gather_pair's pools and ids;
 // its control, against the gate alone.
 static void check_gather_mixed(kc *c, uint32_t il, const uint32_t *sel, uint32_t spare, uint32_t missing,
@@ -494,9 +494,9 @@ static void check_gather_mixed(kc *c, uint32_t il, const uint32_t *sel, uint32_t
         if (rc == 0)
             rc = magma_k_swiglu(b, (uint32_t)n_y, at(c->by, 2 * n_y * sizeof(float)), at(c->by, 3 * n_y * sizeof(float)),
                               at(c->by, 0), c->err, sizeof c->err) ||
-                 magma_k_matvec_id_swiglu_mixed(b, g->type, u->type, ncols, nrows, n_slot, eg, eu, nu, n_tok,
-                                              at(pg, 0), at(pu, 0), at(c->bx, 0), at(c->bids, 0), table,
-                                              hp->n_expert, at(c->by, n_y * sizeof(float)), c->err, sizeof c->err);
+                 magma_k_matvec_id_swiglu(b, g->type, u->type, ncols, nrows, n_slot, eg, eu, nu, n_tok, at(pg, 0),
+                                        at(pu, 0), at(c->bx, 0), at(c->bids, 0), table, hp->n_expert,
+                                        at(c->by, n_y * sizeof(float)), c->err, sizeof c->err);
         if (!b || finish(c, b, rc, &ms) != 0) {
             fail(c, what);
             continue;
@@ -530,7 +530,7 @@ static void check_gather_pair(kc *c, uint32_t il, const uint32_t *sel, uint32_t 
     snprintf(what, sizeof what, "gather pair %-7s blk.%u gate and up", magma_type_name(g->type), il);
     if (u->type != g->type || u->ne[0] != g->ne[0] || u->ne[1] != g->ne[1] || L->expert_bytes[MAGMA_PROJ_UP] != eb) {
         if (u->ne[0] == g->ne[0] && u->ne[1] == g->ne[1] &&
-            magma_k_matvec_id_swiglu_mixed_has(g->type, u->type, ncols, nrows)) {
+            magma_k_matvec_id_swiglu_has(g->type, u->type, ncols, nrows)) {
             check_gather_mixed(c, il, sel, spare, missing, table, control);
             return;
         }
@@ -586,15 +586,15 @@ static void check_gather_pair(kc *c, uint32_t il, const uint32_t *sel, uint32_t 
             report_exact(c, what, count_diff(y, y + 3 * n_y, n_y), n_y, 1);
         }
         // The fused kernel against the pair's results through swiglu.
-        if (!magma_k_matvec_id_swiglu_has(g->type, ncols, nrows)) continue;
+        if (!magma_k_matvec_id_swiglu_has(g->type, u->type, ncols, nrows)) continue;
         snprintf(what, sizeof what, "gather swiglu x%u %-7s blk.%u gate and up", n_tok, magma_type_name(g->type), il);
         b = begin(c);
         rc = b ? 0 : -1;
         if (rc == 0)
             rc = magma_k_swiglu(b, (uint32_t)n_y, at(c->by, 2 * n_y * sizeof(float)), at(c->by, 3 * n_y * sizeof(float)),
                               at(c->by, 0), c->err, sizeof c->err) ||
-                 magma_k_matvec_id_swiglu(b, g->type, ncols, nrows, n_slot, eb, nu, n_tok, at(pg, 0), at(pu, 0),
-                                        at(c->bx, 0), at(c->bids, 0), table, hp->n_expert,
+                 magma_k_matvec_id_swiglu(b, g->type, u->type, ncols, nrows, n_slot, eb, eb, nu, n_tok, at(pg, 0),
+                                        at(pu, 0), at(c->bx, 0), at(c->bids, 0), table, hp->n_expert,
                                         at(c->by, n_y * sizeof(float)), c->err, sizeof c->err);
         if (!b || finish(c, b, rc, &ms) != 0) {
             fail(c, what);
