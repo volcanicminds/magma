@@ -1373,6 +1373,11 @@ static int test_quant(void) {
     failed |= report(rc_full == 0 && full == MAGMA_REF_MAX_ROW && rc_long == -1 && too_long == -1 && rc_q4_1 == -1 &&
                          q4_1 == -1 && rc_part == -1 && part == -1,
                      "reference product takes rows up to its buffer, refuses longer rows, Q4_1 and partial blocks");
+    const magma_tensor fits = { .n_dims = 1, .ne = { MAGMA_REF_MAX_ROW, 1, 1, 1 }, .type = MAGMA_T_F32 };
+    const magma_tensor one_row = { .n_dims = 1, .ne = { MAGMA_REF_MAX_ROW + 1, 1, 1, 1 }, .type = MAGMA_T_F32 };
+    const magma_tensor rows2 = { .n_dims = 2, .ne = { MAGMA_REF_MAX_ROW + 1, 2, 1, 1 }, .type = MAGMA_T_F32 };
+    failed |= report(magma_ref_tensor_ok(&fits) && !magma_ref_tensor_ok(&one_row) && !magma_ref_tensor_ok(&rows2),
+                     "reference takes tensors with rows up to its buffer, refuses a longer row in a matrix of one or two");
     return failed;
 }
 

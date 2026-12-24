@@ -79,6 +79,9 @@ int magma_ref_predict(magma_ref *r, uint32_t il, const float *x, uint32_t *sel);
 #define MAGMA_REF_MAX_ROW 8192  // longest weight row decoded at once (qwen4exp's hc down rows: n_embd * hc)
 __attribute__((warn_unused_result)) int magma_ref_matvec(uint32_t type, const uint8_t *data, uint64_t row_bytes,
                                                        uint32_t ncols, uint32_t rows, const float *x, float *y);
+// Whether the reference can take t: a type that decodes, rows within its buffers. A matrix of one row
+// reads as a vector (gguf.h), so the limit holds for every shape.
+int magma_ref_tensor_ok(const magma_tensor *t);
 // y = x / sqrt(mean(x^2) + eps) * w over n values.
 void magma_ref_rms_norm(const float *x, const float *w, uint32_t n, double eps, float *y);
 // y = silu(g) * u over n values; y may be g.

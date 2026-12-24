@@ -107,6 +107,10 @@ int magma_ref_matvec(uint32_t type, const uint8_t *data, uint64_t row_bytes, uin
     return 0;
 }
 
+int magma_ref_tensor_ok(const magma_tensor *t) {
+    return magma_dequant_ok(t->type) && t->ne[0] <= MAGMA_REF_MAX_ROW;
+}
+
 // y[0..rows) = W[first_row + i] . x, W's rows of length ne[0].
 static void matvec(const magma_ref *r, const magma_tensor *t, uint64_t first_row, uint32_t rows, const float *x,
                    float *y) {
@@ -225,7 +229,7 @@ static int load_mtp(magma_ref *r, uint32_t kv_dim, char *err, size_t err_len) {
     }
     for (uint32_t i = 0; i < m->n_mtp; i++) {
         const magma_tensor *t = m->mtp_tensors[i];
-        if (!magma_dequant_ok(t->type) || (t->ne[0] > MAGMA_REF_MAX_ROW && t->n_dims > 1)) {
+        if (!magma_ref_tensor_ok(t)) {
             snprintf(r->mtp_why, sizeof r->mtp_why, "MTP tensor %.*s: type %s or row of %llu", (int)t->name.len,
                      t->name.ptr, magma_type_name(t->type), (unsigned long long)t->ne[0]);
             return 0;
@@ -272,7 +276,7 @@ magma_ref *magma_ref_new(const magma_model *m, uint32_t n_ctx, char *err, size_t
     }
     for (uint32_t i = 0; i < m->n_bound + m->n_cpu; i++) {
         const magma_tensor *t = i < m->n_bound ? m->bound[i] : m->cpu[i - m->n_bound];
-        if (!magma_dequant_ok(t->type) || (t->ne[0] > MAGMA_REF_MAX_ROW && t->n_dims > 1)) {
+        if (!magma_ref_tensor_ok(t)) {
             magma_errf(err, err_len, "tensor %.*s: type %s or row of %llu cannot be decoded by the reference",
                      (int)t->name.len, t->name.ptr, magma_type_name(t->type), (unsigned long long)t->ne[0]);
             return NULL;
