@@ -244,6 +244,8 @@ int magma_gguf_parse(magma_gguf *g, const void *data, size_t len, const char *co
             t->ne[d] = 1;
             if (d < t->n_dims) ok = rd(&c, &t->ne[d], 8) && t->ne[d] >= 1;
         }
+        // Some writers pad every shape with ones: 2048x512x1x1 is the matrix 2048x512, as in ggml.
+        while (ok && t->n_dims > 1 && t->ne[t->n_dims - 1] == 1) t->n_dims--;
         ok = ok && rd(&c, &t->type, 4) && rd(&c, &t->offset, 8);
         if (!ok) {
             magma_errf(err, err_len, "tensor info %llu is truncated or has an invalid shape", (unsigned long long)i);

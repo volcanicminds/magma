@@ -53,7 +53,7 @@ typedef struct {
 
 typedef struct {
     magma_str name;
-    uint32_t n_dims;
+    uint32_t n_dims;  // without the ones a file may pad a shape with
     uint64_t ne[4];   // elements per dimension, ne[0] the row length; 1 past n_dims
     uint32_t type;
     uint64_t offset;  // from the start of the data section

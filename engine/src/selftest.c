@@ -194,8 +194,9 @@ static void put_str(blob *b, const char *s) {
     put(b, s, strlen(s));
 }
 
-// One tensor t; with arch, a general.architecture key after the alignment.
-static void make_gguf(blob *b, uint32_t type, uint64_t ne0, uint64_t rows, uint64_t data_bytes, const char *arch) {
+// One tensor t of n_dims dimensions; with arch, a general.architecture key after the alignment.
+static void make_gguf_shape(blob *b, uint32_t type, uint32_t n_dims, const uint64_t *ne, uint64_t data_bytes,
+                            const char *arch) {
     memset(b, 0, sizeof *b);
     put(b, "GGUF", 4);
     put_u32(b, 3);
@@ -210,12 +211,14 @@ static void make_gguf(blob *b, uint32_t type, uint64_t ne0, uint64_t rows, uint6
         put_str(b, arch);
     }
     put_str(b, "t");
-    put_u32(b, 2);
-    put_u64(b, ne0);
-    put_u64(b, rows);
+    put_u32(b, n_dims);
+    put(b, ne, 8ull * n_dims);
     put_u32(b, type);
     put_u64(b, 0);
     b->len = (b->len + 31) / 32 * 32 + data_bytes;  // data section, zeros
+}
+static void make_gguf(blob *b, uint32_t type, uint64_t ne0, uint64_t rows, uint64_t data_bytes, const char *arch) {
+    make_gguf_shape(b, type, 2, (const uint64_t[]){ ne0, rows }, data_bytes, arch);
 }
 
 static int test_gguf(void) {
@@ -243,6 +246,26 @@ static int test_gguf(void) {
         }
     }
     failed |= report(ok, "synthetic GGUF parses with the eighteen readable types and their sizes");
+
+    // Ones that pad a shape are dropped, a one between two dimensions is not.
+    const struct { uint32_t n_dims; uint64_t ne[4]; uint32_t want; } shapes[] = {
+        { 4, { 256, 2, 1, 1 }, 2 }, { 3, { 512, 1, 1 }, 1 }, { 3, { 256, 1, 2 }, 3 }, { 1, { 512 }, 1 },
+        { 4, { 1, 1, 1, 1 }, 1 },
+    };
+    ok = 1;
+    for (size_t i = 0; i < sizeof shapes / sizeof shapes[0]; i++) {
+        make_gguf_shape(&b, MAGMA_T_F32, shapes[i].n_dims, shapes[i].ne, 2048, NULL);
+        if (magma_gguf_parse(&g, b.data, b.len, NULL, err, sizeof err) != 0) {
+            printf("  shape %zu: %s\n", i, err);
+            ok = 0;
+            continue;
+        }
+        const magma_tensor *t = &g.tensors[0];
+        ok &= t->n_dims == shapes[i].want;
+        for (uint32_t d = 0; d < 4; d++) ok &= t->ne[d] == (d < shapes[i].n_dims ? shapes[i].ne[d] : 1);
+        magma_gguf_close(&g);
+    }
+    failed |= report(ok, "the ones a file pads its shapes with dropped, a one inside a shape kept");
 
     // Refusals: an unknown type id, a known type with no reader, a tensor past the end, a cut header.
     // The header is 57 bytes of preamble and metadata, then 41 of tensor info: keeping 90 cuts the info.

@@ -57,7 +57,7 @@ static const magma_tensor *need_as(binder *b, int il, const char *suffix, uint32
         return NULL;
     }
     const uint64_t want[4] = { ne0, ne1, ne2, 1 };
-    if (t->n_dims != n_dims || memcmp(t->ne, want, sizeof want) != 0) {
+    if (memcmp(t->ne, want, sizeof want) != 0) {  // ones past the last dimension on both sides
         char got[64], exp[64];
         magma_shape_str(got, sizeof got, t->n_dims, t->ne);
         magma_shape_str(exp, sizeof exp, n_dims, want);
