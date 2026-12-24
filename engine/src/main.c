@@ -1132,6 +1132,10 @@ static int engine_dflash(engine *e, const uint32_t *before, uint32_t anchor, uin
         return -1;
     }
     const double t1 = now();
+    if (magma_dflash_text(e->df, before, pos, anchor, err, sizeof err) != 0) {
+        fprintf(stderr, "%s\n", err);
+        return -1;
+    }
     uint32_t p[MAGMA_DF_BLOCK - 1];
     float c[MAGMA_DF_BLOCK - 1];
     const uint32_t m = magma_dflash_propose(e->df, p, est ? c : NULL), k = n < m ? n : m;
@@ -3695,7 +3699,7 @@ static int dflash_subset_check(engine *e, magma_dflash *d, uint32_t anchor, uint
         uint64_t differ = 0, off = 0;
         for (uint64_t i = 0; i < n; i++) differ += memcmp(gl + i, pack + i, sizeof(float)) != 0;
         for (uint64_t i = 0; i + 1 < (uint64_t)v.lead; i++) off += memcmp(gl + i, whole_l + i + 1, sizeof(float)) != 0;
-        magma_dflash_chain(d, anchor, v, pack, gs, cp, NULL, NULL);
+        magma_dflash_chain(d, anchor, v, pack, gs, 0, cp, NULL, NULL);
         uint32_t chain = 0, moved = 0;
         for (uint32_t p = 0; p + 1 < B; p++) {
             chain += gp[p] != cp[p];
@@ -3824,7 +3828,7 @@ static int cmd_dflashcheck(const char *path, const char *draft_path, const char 
             ok = 0;
             break;
         }
-        magma_dflash_chain(d, anchor, whole, ref_l, ref_s, rp, NULL, NULL);
+        magma_dflash_chain(d, anchor, whole, ref_l, ref_s, 0, rp, NULL, NULL);
         printf("draft %d at position %u, anchor %u, context [%u, %u): GPU %.1f ms, references %.1f s\n", round, pos,
                anchor, first, n_c, t_gpu * 1e3, now() - t1);
         double bad = 0;

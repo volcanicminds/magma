@@ -3936,6 +3936,72 @@ static int test_budget(void) {
 // The RNG against libc++ (values printed by std::mt19937 and uniform_real_distribution<double>
 // built with Apple clang, the toolchain of the reference build), the sampler's
 // filters by their frequencies, and the reasoning budget's forcing.
+// magma_draft_votes over tok[0..n) by a scan of every place.
+static void votes_plain(const uint32_t *tok, uint32_t n, const uint32_t *more, uint32_t m, const uint32_t *id,
+                        uint32_t n_id, uint32_t (*votes)[MAGMA_DRAFT_LENGTHS], uint32_t *all) {
+    memset(votes, 0, n_id * sizeof *votes);
+    memset(all, 0, MAGMA_DRAFT_LENGTHS * sizeof *all);
+    uint32_t seen = 0;
+    for (uint32_t i = n - 1; i-- > 0 && seen < MAGMA_DRAFT_PLACES;) {
+        uint32_t len = 0;
+        while (len < MAGMA_DRAFT_LONGEST && len <= i && len < n + m &&
+               tok[i - len] == (len < m ? more[m - 1 - len] : tok[n + m - 1 - len]))
+            len++;
+        seen += len > 0;
+        for (uint32_t g = 0; g < MAGMA_DRAFT_LENGTHS; g++) {
+            all[g] += len >= MAGMA_DRAFT_LENGTH[g];
+            for (uint32_t k = 0; k < n_id; k++) votes[k][g] += len >= MAGMA_DRAFT_LENGTH[g] && tok[i + 1] == id[k];
+        }
+    }
+}
+
+// A text that grows, is cut back and turns to another, as a chat's turns do: its votes against
+// votes_plain's at every step, over few tokens (long matches) and over more.
+static int test_draft_text(void) {
+    enum { MOST = 3000, STEPS = 400, IDS = 5 };
+    static uint32_t tok[MOST + 1];
+    char err[256] = "";
+    int same = 1, set = 1;
+    uint32_t longest = 0, full = 0, rng = 1;
+    for (uint32_t words = 3; words <= 48; words *= 4) {
+        magma_draft_text t = {0};
+        uint32_t n = 0;
+        for (uint32_t step = 0; step < STEPS && set; step++) {
+            // One step in eight goes on from a place a little earlier, one in 128 from any.
+            if (n && step % 8 == 7) n -= (rng >> 8) % (step % 128 == 127 ? n : n / 8 + 1);
+            for (uint32_t add = 1 + step % 23; add && n < MOST; add--) {
+                rng = rng * 1664525u + 1013904223u;
+                tok[n++] = (rng >> 16) % words;
+            }
+            set = magma_draft_text_set(&t, words, tok, n - 1, tok[n - 1], err, sizeof err) == 0;
+            uint32_t more[4], id[IDS], v[IDS][MAGMA_DRAFT_LENGTHS], w[IDS][MAGMA_DRAFT_LENGTHS],
+                a[MAGMA_DRAFT_LENGTHS], b[MAGMA_DRAFT_LENGTHS];
+            for (uint32_t i = 0; i < 4; i++) more[i] = (rng >> (i + 3)) % words;
+            for (uint32_t i = 0; i < IDS; i++) id[i] = i;
+            for (uint32_t m = 0; m <= 4 && set; m++) {
+                magma_draft_votes(&t, more, m, id, IDS, v, a);
+                votes_plain(tok, n, more, m, id, IDS, w, b);
+                same &= !memcmp(v, w, sizeof v) && !memcmp(a, b, sizeof a);
+                longest += a[MAGMA_DRAFT_LENGTHS - 1] > 0;
+                full += a[0] == MAGMA_DRAFT_PLACES;
+            }
+        }
+        magma_draft_text_free(&t);
+    }
+    int failed = report(set && same && longest && full,
+                        "draft: a text grown, cut back and changed votes as a scan of all its places");
+    if (failed)
+        printf("  set %d %s, votes %s, %u with a longest match, %u with every place\n", set, err,
+               same ? "equal" : "different", longest, full);
+    magma_draft_text t = {0};
+    const uint32_t over[] = {1, 7};
+    failed |= report(magma_draft_text_set(&t, 7, over, 2, 1, err, sizeof err) != 0 &&
+                         magma_draft_text_set(&t, 7, over, 1, 2, err, sizeof err) == 0 && t.n == 2,
+                     "draft: a token past the vocabulary refused, the text usable after it");
+    magma_draft_text_free(&t);
+    return failed;
+}
+
 // magma_draft_ngram on hand-made histories.
 static int test_draft(void) {
     int failed = 0;
@@ -3957,7 +4023,7 @@ static int test_draft(void) {
     static const uint32_t h6[] = {1, 2, 3, 4, 5, 6, 2, 9, 4};
     failed |= report(magma_draft_ngram(h6, 9, 4, 2, 3, out) == 0, "draft: no n-gram of 2 to 4 recurs, no draft");
     failed |= report(magma_draft_ngram(h1, 9, 4, 0, 3, out) == 0, "draft: n-grams of 0 tokens refused");
-    return failed;
+    return failed | test_draft_text();
 }
 
 // The sampler's order written out: larger logit first, equal logits by lower id.

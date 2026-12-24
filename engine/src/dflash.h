@@ -91,6 +91,10 @@ uint32_t magma_dflash_vocab(const magma_dflash *d, const uint32_t *before, uint3
 // reads it. 0, or -1.
 int magma_dflash_draft(magma_dflash *d, magma_batch *b, uint32_t anchor, uint32_t pos, magma_df_vocab v, char *err,
                        size_t err_len);
+// The text a draft goes on from: before[0..n) and the anchor. Given before a proposal, the chain weighs
+// what followed the same tokens earlier in it (magma_dflash_chain); its part shared with the text given
+// last is kept, so a token more costs its own work and a comparison of the rest. 0, or -1.
+int magma_dflash_text(magma_dflash *d, const uint32_t *before, uint32_t n, uint32_t anchor, char *err, size_t err_len);
 // The draft's proposals, the selector's greedy chain from the anchor: MAGMA_DF_BLOCK - 1 tokens,
 // out[i] for position pos + 1 + i, and when est is not NULL est[i] the chance the target takes
 // out[0..i] by the acceptance model (magma_dflash_model). Returns how many it wrote.
@@ -112,11 +116,13 @@ const uint32_t *magma_dflash_top(const magma_dflash *d, uint32_t i);
 // rows of v.lead logits, the tokens below it, then as many rows of the tokens from v.trail; with
 // the whole vocabulary [MAGMA_DF_BLOCK - 1][n_vocab]; the selector's [..][sel_rank]): each row's
 // top MAGMA_DF_TOP (by value, then lower id) rescored by the codebooks' edge from the token before,
-// the best kept (ties to the higher logit's), from anchor. top, when not NULL, gets each row's top
+// the best kept (ties to the higher logit's), from anchor. text: the candidates are rescored also by
+// what followed the chain's last tokens at their earlier places in magma_dflash_text's text, whose
+// last token is the anchor. top, when not NULL, gets each row's top
 // MAGMA_DF_TOP ids in that order. share, when not NULL, gets each pick's softmax share of its row's
 // rescored candidates.
 void magma_dflash_chain(const magma_dflash *d, uint32_t anchor, magma_df_vocab v, const float *logits,
-                        const float *sel, uint32_t *out, uint32_t (*top)[MAGMA_DF_TOP], double *share);
+                        const float *sel, int text, uint32_t *out, uint32_t (*top)[MAGMA_DF_TOP], double *share);
 // The last proposal's candidates, what a tree of drafts would branch on: at position pos + 1 + p,
 // n[p] candidates, id[p][k] and val[p][k] as magma_dflash_top's with their logits, and edge[p][j][k]
 // the codebooks' edge to candidate k from the token before it: the anchor for p = 0 (j = 0 only),

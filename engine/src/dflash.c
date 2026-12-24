@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "draft.h"
 #include "fwd.h"
 #include "kargs.h"
 #include "kernels.h"
@@ -54,6 +55,13 @@ typedef struct {
     uint8_t p, taken;
 } df_label;
 
+// The chain's weights: of a candidate's logit and edge, then of what the text itself offers after the
+// same tokens (magma_draft_votes): a candidate's share of the votes at each length. The drafter's
+// window is 2,048 tokens, so a name or a path the prompt holds further back reaches it only so.
+// Fitted (softmax regression along the target's text) on sweeps of eleven texts.
+static const float DF_LOGIT = 0.75f, DF_EDGE = 0.70f;
+static const float DF_COPY[MAGMA_DRAFT_LENGTHS] = {1.27f, 0.92f, 1.08f, 0.49f, 2.31f};
+
 // A capture stream's rows, n at pos, its next capture, and whether its rows are skipped.
 typedef struct {
     uint32_t pos, n, next;
@@ -88,6 +96,7 @@ struct magma_dflash {
     df_cap cap[MAGMA_FWD_GROUP];
     uint32_t anchor;
     magma_df_vocab vocab;  // the last draft's
+    magma_draft_text text;  // magma_dflash_text's
     magma_df_vocab sub[DF_SUBSETS];
     uint32_t n_sub;
     uint32_t top[MAGMA_DF_BLOCK - 1][MAGMA_DF_TOP];  // magma_dflash_top
@@ -391,6 +400,7 @@ void magma_dflash_close(magma_dflash *d) {
         if (d->L[il].vc) magma_buf_free(d->L[il].vc);
     }
     free(d->mask_row);
+    magma_draft_text_free(&d->text);
     if (d->held) magma_dflash_hold(d, 0, NULL, 0);
     magma_gguf_close(&d->g);
     free(d);
@@ -678,7 +688,8 @@ static double df_logit(double q) {
 
 uint32_t magma_dflash_propose(magma_dflash *d, uint32_t *out, float *est) {
     double share[MAGMA_DF_BLOCK - 1];
-    magma_dflash_chain(d, d->anchor, d->vocab, magma_buf_ptr(d->logits), magma_buf_ptr(d->sel), out, d->top, share);
+    magma_dflash_chain(d, d->anchor, d->vocab, magma_buf_ptr(d->logits), magma_buf_ptr(d->sel),
+                       d->text.n && d->text.tok[d->text.n - 1] == d->anchor, out, d->top, share);
     double chance = 1.0;
     for (uint32_t p = 0; p + 1 < MAGMA_DF_BLOCK; p++) {
         d->feat[p] = df_logit(share[p]);
@@ -821,8 +832,12 @@ void magma_dflash_candidates(const magma_dflash *d, magma_df_candidates *c) {
     }
 }
 
+int magma_dflash_text(magma_dflash *d, const uint32_t *before, uint32_t n, uint32_t anchor, char *err, size_t err_len) {
+    return magma_draft_text_set(&d->text, d->hp.n_vocab, before, n, anchor, err, err_len);
+}
+
 void magma_dflash_chain(const magma_dflash *d, uint32_t anchor, magma_df_vocab vocab, const float *logits,
-                        const float *sel, uint32_t *out, uint32_t (*top)[MAGMA_DF_TOP], double *share) {
+                        const float *sel, int text, uint32_t *out, uint32_t (*top)[MAGMA_DF_TOP], double *share) {
     const uint32_t R = d->hp.sel_rank, K = MAGMA_DF_TOP, P = MAGMA_DF_BLOCK - 1;
     float val[MAGMA_DF_BLOCK - 1][MAGMA_DF_TOP];
     uint32_t id[MAGMA_DF_BLOCK - 1][MAGMA_DF_TOP], cand[MAGMA_DF_BLOCK - 1];
@@ -843,8 +858,17 @@ void magma_dflash_chain(const magma_dflash *d, uint32_t anchor, magma_df_vocab v
         const uint32_t n = cand[p];
         float best = -INFINITY;
         uint32_t pick = id[p][0];
+        for (uint32_t i = 0; i < n; i++)
+            score[i] = text ? DF_LOGIT * val[p][i] + DF_EDGE * edge_of(d, prev, s, id[p][i])
+                            : val[p][i] + edge_of(d, prev, s, id[p][i]);
+        if (text) {
+            uint32_t votes[MAGMA_DF_TOP][MAGMA_DRAFT_LENGTHS], all[MAGMA_DRAFT_LENGTHS];
+            magma_draft_votes(&d->text, out, p, id[p], n, votes, all);
+            for (uint32_t i = 0; i < n; i++)
+                for (uint32_t g = 0; g < MAGMA_DRAFT_LENGTHS; g++)
+                    score[i] += DF_COPY[g] * (float)votes[i][g] / ((float)all[g] + 0.5f);
+        }
         for (uint32_t i = 0; i < n; i++) {
-            score[i] = val[p][i] + edge_of(d, prev, s, id[p][i]);
             if (score[i] > best) {
                 best = score[i];
                 pick = id[p][i];
