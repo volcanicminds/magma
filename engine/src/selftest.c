@@ -428,8 +428,8 @@ static int test_plain_text(void) {
         magma_json_doc *d = magma_json_parse(body, sizeof body - 1, err, sizeof err);
         magma_bytes out = {0};
         magma_plain_spans marks = {0};
-        ok = d && !magma_chat_render(kind ? MAGMA_CHAT_QWEN4 : MAGMA_CHAT_QWEN35, magma_json_root(d), &out, NULL, &marks,
-                                   err, sizeof err);
+        const magma_chat_template tmpl = { kind ? MAGMA_CHAT_QWEN4 : MAGMA_CHAT_QWEN35, kind ? "high" : NULL };
+        ok = d && !magma_chat_render(&tmpl, magma_json_root(d), &out, NULL, &marks, err, sizeof err);
         for (size_t i = 0; ok && i < sizeof inside / sizeof inside[0]; i++) {
             int marked = 0;
             for (size_t k = 0; k < marks.n; k++)
@@ -448,6 +448,32 @@ static int test_plain_text(void) {
                                   : "chat: Qwen3.5's prompt marks what comes from the request");
     }
     return failed;
+}
+
+// A request that names no effort gets the template's own; one that names it is obeyed by both.
+static int test_effort(void) {
+    static const struct { const char *effort, *body, *want; } cases[] = {
+        { "high", "{\"messages\":[{\"role\":\"user\",\"content\":\"U\"}]}", "effort is set to high" },
+        { "xhigh", "{\"messages\":[{\"role\":\"user\",\"content\":\"U\"}]}", "effort is set to xhigh" },
+        { "xhigh", "{\"messages\":[{\"role\":\"user\",\"content\":\"U\"}],\"reasoning_effort\":\"high\"}",
+          "effort is set to high" },
+        { "high", "{\"messages\":[{\"role\":\"user\",\"content\":\"U\"}],\"reasoning_effort\":\"xhigh\"}",
+          "effort is set to xhigh" },
+    };
+    int ok = 1;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char err[256] = "";
+        const magma_chat_template tmpl = { MAGMA_CHAT_QWEN4, cases[i].effort };
+        magma_json_doc *d = magma_json_parse(cases[i].body, strlen(cases[i].body), err, sizeof err);
+        magma_bytes out = {0};
+        const int one = d && !magma_chat_render(&tmpl, magma_json_root(d), &out, NULL, NULL, err, sizeof err) &&
+                        memmem(out.p, out.n, cases[i].want, strlen(cases[i].want)) != NULL;
+        if (!one) printf("  case %zu: %s\n", i, err[0] ? err : "another effort");
+        ok &= one;
+        magma_bytes_free(&out);
+        magma_json_free(d);
+    }
+    return report(ok, "chat: a request without an effort gets its template's, high or xhigh, one with it its own");
 }
 
 // The pre-tokenizer choice: qwen4 takes a word that is a token in full as that
@@ -5442,6 +5468,7 @@ int magma_selftest(void) {
     failed |= test_gguf();
     failed |= test_tokenizer();
     failed |= test_plain_text();
+    failed |= test_effort();
     failed |= test_ranges();
     failed |= test_cache();
     failed |= test_cache_admit();

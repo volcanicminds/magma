@@ -8,33 +8,39 @@
 #include "chat.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
-// The templates' text: tokenizer.chat_template of Ornith-1.5-35B-A3B (Qwen3.5's) and of
-// Qwen4-35B-A3B.
+// The templates' text: tokenizer.chat_template of Ornith-1.5-35B-A3B (Qwen3.5's), of Qwen4-35B-A3B
+// and of Agent-Venus-35BA3B, which is Qwen4's with xhigh in place of high as the default effort.
 static const struct {
-    magma_chat_kind kind;
+    const char *name;
+    magma_chat_template t;
     size_t len;
     uint64_t fnv;
 } TEMPLATES[] = {
-    {MAGMA_CHAT_QWEN35, 7764u, 0x8ae3a8bc6e68f114ull},
-    {MAGMA_CHAT_QWEN4, 11670u, 0xd24d67eb409a8198ull},
+    {"Qwen3.5", {MAGMA_CHAT_QWEN35, NULL}, 7764u, 0x8ae3a8bc6e68f114ull},
+    {"Qwen4", {MAGMA_CHAT_QWEN4, "high"}, 11670u, 0xd24d67eb409a8198ull},
+    {"Agent-Venus", {MAGMA_CHAT_QWEN4, "xhigh"}, 11672u, 0xef50aa8dab90c7aeull},
 };
 
-int magma_chat_check(const magma_gguf *g, magma_chat_kind *kind, char *err, size_t err_len) {
-    magma_str t;
-    if (magma_gguf_string(g, "tokenizer.chat_template", &t, err, err_len) != 0) return -1;
-    const uint64_t h = magma_fnv64(t.ptr, t.len);
-    for (size_t i = 0; i < sizeof TEMPLATES / sizeof TEMPLATES[0]; i++)
-        if (t.len == TEMPLATES[i].len && h == TEMPLATES[i].fnv) {
-            *kind = TEMPLATES[i].kind;
+int magma_chat_check(const magma_gguf *g, magma_chat_template *t, char *err, size_t err_len) {
+    magma_str text;
+    if (magma_gguf_string(g, "tokenizer.chat_template", &text, err, err_len) != 0) return -1;
+    const uint64_t h = magma_fnv64(text.ptr, text.len);
+    char known[256] = "";
+    for (size_t i = 0; i < sizeof TEMPLATES / sizeof TEMPLATES[0]; i++) {
+        if (text.len == TEMPLATES[i].len && h == TEMPLATES[i].fnv) {
+            *t = TEMPLATES[i].t;
             return 0;
         }
+        const size_t used = strlen(known);
+        snprintf(known + used, sizeof known - used, "%s%s: %zu bytes, %016llx", used ? "; " : "", TEMPLATES[i].name,
+                 TEMPLATES[i].len, (unsigned long long)TEMPLATES[i].fnv);
+    }
     magma_errf(err, err_len,
-             "the chat template (%llu bytes, FNV-1a %016llx) is none of the templates this engine renders "
-             "(Qwen3.5: %zu bytes, %016llx; Qwen4: %zu bytes, %016llx)",
-             (unsigned long long)t.len, (unsigned long long)h, TEMPLATES[0].len, (unsigned long long)TEMPLATES[0].fnv,
-             TEMPLATES[1].len, (unsigned long long)TEMPLATES[1].fnv);
+             "the chat template (%llu bytes, FNV-1a %016llx) is none of the templates this engine renders (%s)",
+             (unsigned long long)text.len, (unsigned long long)h, known);
     return -1;
 }
 
@@ -71,6 +77,7 @@ typedef struct {
     const magma_json *tools;  // a non-empty array, or NULL
     int add_generation_prompt, enable_thinking, preserve_thinking;
     magma_plain_spans *plain;  // gets the stretches of the output taken from the request; may be NULL
+    const char *default_effort;  // the template's (chat.h)
     const char *effort;  // Qwen4: the effort the system line names, "off" when enable_thinking is 0
 } chat;
 
@@ -285,7 +292,7 @@ static int read_thinking_qwen4(chat *c, const magma_json *body, const magma_json
     } else if (thinking == 1 && effort && !strcmp(effort, "off")) {
         return fail(err, err_len, "Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.");
     } else if (!effort) {
-        effort = "high";
+        effort = c->default_effort;
     }
     c->effort = effort;
     c->enable_thinking = strcmp(effort, "off") != 0;
@@ -617,12 +624,13 @@ done:
     return rc;
 }
 
-int magma_chat_render(magma_chat_kind kind, const magma_json *body, magma_bytes *out, size_t *gen_at,
+int magma_chat_render(const magma_chat_template *t, const magma_json *body, magma_bytes *out, size_t *gen_at,
                     magma_plain_spans *plain, char *err, size_t err_len) {
-    chat c = {.kind = kind, .plain = plain};
+    const magma_chat_kind kind = t->kind;
+    chat c = {.kind = kind, .default_effort = t->effort, .plain = plain};
     size_t at = 0;
     int rc = -1;
-    if (kind != MAGMA_CHAT_QWEN35 && kind != MAGMA_CHAT_QWEN4) {
+    if (kind != MAGMA_CHAT_QWEN35 && (kind != MAGMA_CHAT_QWEN4 || !t->effort)) {
         fail(err, err_len, "unknown chat template kind");
         goto done;
     }

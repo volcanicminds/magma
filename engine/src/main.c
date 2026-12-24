@@ -5790,7 +5790,7 @@ static int cmd_tokens(const char *path, int decode, int n_pairs, char **pairs) {
 }
 
 // The prompt of one chat completions body into out_path.
-static int render_file(magma_chat_kind kind, const char *req_path, const char *out_path) {
+static int render_file(const magma_chat_template *t, const char *req_path, const char *out_path) {
     char err[512];
     size_t len = 0;
     uint8_t *text = read_file(req_path, &len);
@@ -5798,7 +5798,7 @@ static int render_file(magma_chat_kind kind, const char *req_path, const char *o
     magma_bytes prompt = {0};
     magma_json_doc *d = magma_json_parse((const char *)text, len, err, sizeof err);
     int rc = 1;
-    if (!d || magma_chat_render(kind, magma_json_root(d), &prompt, NULL, NULL, err, sizeof err) != 0) {
+    if (!d || magma_chat_render(t, magma_json_root(d), &prompt, NULL, NULL, err, sizeof err) != 0) {
         fprintf(stderr, "%s: %s\n", req_path, err);
         goto done;
     }
@@ -5832,12 +5832,12 @@ static int cmd_render(const char *path, int n_pairs, char **pairs) {
         return 1;
     }
     int rc = 0;
-    magma_chat_kind kind;
-    if (magma_chat_check(&g, &kind, err, sizeof err) != 0) {
+    magma_chat_template t;
+    if (magma_chat_check(&g, &t, err, sizeof err) != 0) {
         fprintf(stderr, "%s\n", err);
         rc = 1;
     } else {
-        for (int i = 0; i < n_pairs; i++) rc |= render_file(kind, pairs[2 * i], pairs[2 * i + 1]);
+        for (int i = 0; i < n_pairs; i++) rc |= render_file(&t, pairs[2 * i], pairs[2 * i + 1]);
     }
     magma_gguf_close(&g);
     return rc;

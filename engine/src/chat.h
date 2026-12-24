@@ -9,10 +9,14 @@
 #include "tokenizer.h"
 
 typedef enum { MAGMA_CHAT_QWEN35, MAGMA_CHAT_QWEN4 } magma_chat_kind;
+typedef struct {
+    magma_chat_kind kind;
+    const char *effort;  // Qwen4: the effort of a request that names none, static text; NULL for Qwen3.5
+} magma_chat_template;
 
-// 0, with *kind set, when the GGUF's tokenizer.chat_template is one of the templates this renderer
+// 0, with *t set, when the GGUF's tokenizer.chat_template is one of the templates this renderer
 // follows, byte for byte.
-int magma_chat_check(const magma_gguf *g, magma_chat_kind *kind, char *err, size_t err_len);
+int magma_chat_check(const magma_gguf *g, magma_chat_template *t, char *err, size_t err_len);
 
 // Appends the prompt of a chat completions body: its messages and tools, add_generation_prompt
 // (default true), the thinking options as llama-server hands them to the template (enable_thinking
@@ -23,5 +27,5 @@ int magma_chat_check(const magma_gguf *g, magma_chat_kind *kind, char *err, size
 // message (llama.cpp continues it), and what llama.cpp leaves unspecified. *gen_at, unless NULL, gets
 // the offset in out where the generation prompt starts (out's end without one): what follows is
 // llama.cpp's generation_prompt.
-int magma_chat_render(magma_chat_kind kind, const magma_json *body, magma_bytes *out, size_t *gen_at,
+int magma_chat_render(const magma_chat_template *t, const magma_json *body, magma_bytes *out, size_t *gen_at,
                     magma_plain_spans *plain, char *err, size_t err_len);

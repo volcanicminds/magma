@@ -168,7 +168,7 @@ typedef struct {
     uint32_t n_ends;
     uint32_t tool_call;      // the grammar's trigger
     magma_str chat_template;   // for /props
-    magma_chat_kind chat_kind;
+    magma_chat_template chat;
     int failed;              // the forward failed: the server stops
     const magma_http_server *srv;  // the listening socket, for the warm's check
     uint64_t uses_steps;           // the expert cache's decode steps when its use profile was last written
@@ -265,7 +265,7 @@ typedef struct {
     magma_bytes text, tag;
 } reply_text;
 
-static int is_qwen4(const server *s) { return s->chat_kind == MAGMA_CHAT_QWEN4; }
+static int is_qwen4(const server *s) { return s->chat.kind == MAGMA_CHAT_QWEN4; }
 
 static int reply_put(const server *s, reply_text *r, const uint8_t *piece, size_t n, int tag) {
     if (magma_bytes_put(&r->text, piece, n)) return -1;
@@ -305,13 +305,13 @@ static int reply_begin(const server *s, const char *gen, size_t gen_n, const uin
 
 // The parse of what r holds, finished or growing (magma_reply_parse).
 static int reply_parse(const server *s, const reply_text *r, int complete, const magma_tools *tools, magma_reply *rep) {
-    return magma_reply_parse(s->chat_kind, r->text.p, r->text.n, is_qwen4(s) ? (const uint8_t *)r->tag.p : NULL,
+    return magma_reply_parse(s->chat.kind, r->text.p, r->text.n, is_qwen4(s) ? (const uint8_t *)r->tag.p : NULL,
                            complete, tools, rep);
 }
 
 // The parse of what r holds while it grows, into st->rep (magma_reply_stream_parse).
 static int reply_parse_more(const server *s, const reply_text *r, const magma_tools *tools, magma_reply_stream *st) {
-    return magma_reply_stream_parse(st, s->chat_kind, r->text.p, r->text.n,
+    return magma_reply_stream_parse(st, s->chat.kind, r->text.p, r->text.n,
                                     is_qwen4(s) ? (const uint8_t *)r->tag.p : NULL, tools);
 }
 
@@ -1042,8 +1042,8 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
         goto done;
     }
     const magma_json *body = magma_json_root(d);
-    if (read_req(s->o, body, &q, err, sizeof err) || magma_chat_render(s->chat_kind, body, &prompt, &gen_at, &plain, err, sizeof err) ||
-        magma_tools_read(s->chat_kind, magma_json_get(body, "tools"), &tools, err, sizeof err)) {
+    if (read_req(s->o, body, &q, err, sizeof err) || magma_chat_render(&s->chat, body, &prompt, &gen_at, &plain, err, sizeof err) ||
+        magma_tools_read(s->chat.kind, magma_json_get(body, "tools"), &tools, err, sizeof err)) {
         api_error(r, fmt, 400, err);
         goto done;
     }
@@ -1571,7 +1571,7 @@ static void count_tokens(server *s, magma_http_req *r, const char *body_text, si
     req q;
     jw w = {0};
     if (!d || read_req(s->o, magma_json_root(d), &q, err, sizeof err) ||
-        magma_chat_render(s->chat_kind, magma_json_root(d), &prompt, &gen_at, &plain, err, sizeof err)) {
+        magma_chat_render(&s->chat, magma_json_root(d), &prompt, &gen_at, &plain, err, sizeof err)) {
         api_error(r, API_ANTHROPIC, 400, err);
     } else if (magma_tok_encode_plain(s->tok, (const uint8_t *)prompt.p, prompt.n, &plain, 1, &ids, &n_ids, &cap_ids)) {
         api_error(r, API_ANTHROPIC, 500, "out of memory");
@@ -1684,7 +1684,7 @@ static void uses_warm(server *s) {
 // the reasoning budget's tags. 0, or -1 with the reason in err; s->tok to free either way.
 static int chat_tokens(server *s, const magma_gguf *g, uint32_t n_logits, char *err, size_t err_len) {
     char why[512];
-    if (magma_chat_check(g, &s->chat_kind, err, err_len) != 0) return -1;
+    if (magma_chat_check(g, &s->chat, err, err_len) != 0) return -1;
     if (!(s->tok = magma_tok_load(g, why, sizeof why))) {
         magma_errf(err, err_len, "vocabulary: %s", why);
         return -1;
@@ -1898,8 +1898,8 @@ static int replay_case(const server *s, const magma_json *c, jw *w) {
     uint32_t *gp = NULL;
     size_t gen_at = 0, n_gp = 0, cap_gp = 0;
     int rc = -1;
-    if (!d || magma_chat_render(s->chat_kind, magma_json_root(d), &prompt, &gen_at, NULL, err, sizeof err) ||
-        magma_tools_read(s->chat_kind, magma_json_get(magma_json_root(d), "tools"), &tools, err, sizeof err)) {
+    if (!d || magma_chat_render(&s->chat, magma_json_root(d), &prompt, &gen_at, NULL, err, sizeof err) ||
+        magma_tools_read(s->chat.kind, magma_json_get(magma_json_root(d), "tools"), &tools, err, sizeof err)) {
         fprintf(stderr, "replyparse: %s: %s\n", name->str.s, req.oom ? "out of memory" : err);
         goto done;
     }
