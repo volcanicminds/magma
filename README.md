@@ -125,7 +125,7 @@ Qwen4 thinks before it answers; `"chat_template_kwargs": {"enable_thinking": fal
 
 These files have been run with magma on an M1 Pro with 16 GB. Each name links to the page the file is downloaded from.
 
-| Model | magma | Download | 8K, read / decode | 128K, read / decode | 256K, read / decode | Agreement with Q5_K_M | Notes |
+| Model | magma | Download | 8K, read / decode | 128K, read / decode | 256K, read / decode | Closeness to the original | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | [Qwen4-35B-A3B, IQ2_S](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF) | 0.1.4 | 24.5 GB | 520 / 72 | 507 / 65 | 482 / 56 | 90.2% | the model `setup` proposes |
 | [Qwen4-35B-A3B QUASAR, IQ2_S](https://huggingface.co/QUASAR-QAT/Qwen4-35B-A3B-GGUF) | 0.1.4 | 13.4 GB | 502 / 72 | 491 / 61 | 468 / 54 | 92.0% | separate n-gram table; needs magma 0.1.4 |
@@ -136,7 +136,7 @@ These files have been run with magma on an M1 Pro with 16 GB. Each name links to
 
 Speeds are in tokens a second: the prompt read, then the decode. The magma column is the version they were measured on, the latest there is for each model. All were taken on 24 December 2026 or the day before, with code prompts of 7,936 (8K), 130,816 (128K) and 261,888 (256K) tokens, 256 tokens decoded, a memory budget of 10.4 GB at 8K and 10.5 GB beyond, and the GPU wired limit at 13,312 MiB. At each length every model decoded the same text, one that Splash wrote. [Performance](#performance) has two of them at 256K, which is why the default model's decode differs there. At 128K and beyond Ornith's context takes the memory its experts would use, so it reads more of them from the SSD and slows down more than the others.
 
-Agreement is how often the model's most likely next token is also the first choice of Qwen4-35B-A3B at Q5_K_M, a much less compressed copy, over 15,345 tokens of code. It measures how much of the original the compression keeps. How well each model does a task has not been compared here.
+Closeness to the original is how often the model's most likely next token is also the first choice of Qwen4-35B-A3B at Q5_K_M, a much less compressed copy, over 15,345 tokens of code. It measures how much of the original the compression keeps. How well each model does a task has not been compared here.
 
 The QUASAR and GSQ-RCO files come without the n-gram table that Qwen4 needs. The figures above were taken with the table inside the first file of this list, which `--ple` names. `setup` does not prepare these files yet, so they are added by hand, with the drafter that `setup` made for Qwen4:
 
