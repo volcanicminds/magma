@@ -23,18 +23,18 @@ The server handles one request at a time and reads text only. Images, `response_
 
 ## Performance
 
-magma 0.1.2 against [Splash](https://github.com/paperniuk/splash) 1.9.1-m1, on 22 December 2026: M1 Pro 16 GB, Qwen4-35B-A3B at IQ2_S with a DFlash 2 drafter, memory budgets of 10.4 to 10.5 GB for magma and 11.1 GB for Splash, code prompts of 7,936 (8K), 130,816 (128K) and 261,888 (256K) tokens, 256 tokens decoded greedily.
+magma 0.1.4, measured on 24 December 2026, against [Splash](https://github.com/paperniuk/splash) 1.9.1-m1, measured on 22 December: M1 Pro 16 GB, Qwen4-35B-A3B at IQ2_S with a DFlash 2 drafter, memory budgets of 10.4 to 10.5 GB for magma and 11.1 GB for Splash, code prompts of 7,936 (8K), 130,816 (128K) and 261,888 (256K) tokens, 256 tokens decoded greedily.
 
 | | magma, 8K | Splash, 8K | magma, 128K | Splash, 128K | magma, 256K | Splash, 256K |
 | --- | --- | --- | --- | --- | --- | --- |
 | Prompt read, tokens a second | 520 | 490 | 507 | 472 | 482 | 451 |
-| Decode of Splash's text, ms a token | 14.8 | 15.4 | 15.8 | 24.7 | 18.8 | 26.1 |
-| Decode of Splash's text, tokens a second | 68 | 65 | 63 | 40 | 53 | 38 |
-| Rise in wired memory, GB | 10.24 | 10.72 | 10.44 | 11.38 | 10.39 | 10.94 |
+| Decode of Splash's text, ms a token | 14.0 | 15.4 | 15.4 | 24.7 | 18.5 | 26.1 |
+| Decode of Splash's text, tokens a second | 72 | 65 | 65 | 40 | 54 | 38 |
+| Rise in wired memory, GB | 10.18 | 10.72 | 10.43 | 11.38 | 10.32 | 10.94 |
 
-Each figure is the middle of the range over repeated runs, which differ by less than 3%, or by up to 6% for the decode at 256K, where Splash wrote two different texts and magma decoded both. At 256K magma's expert cache is just under the minimum it recommends for this model, and it says so at the start.
+Each figure is the middle of the range over repeated runs, which differ by less than 3%, or by up to 8% for the decode at 256K, where Splash wrote two different texts and magma decoded both. At 256K magma's expert cache is just under the minimum it recommends for this model, and it says so at the start.
 
-Both engines write slightly different texts, so magma was made to decode Splash's; on its own text it took 18.4 ms a token (54 tokens a second) at 8K and 15.2 ms (66) at 128K. These runs used a GPU wired limit raised to 13,312 MiB, the realigned model and read-ahead matrices fitted on other texts than the one `magma ahead` uses. Other prompts, Macs and macOS's default limit have not been measured.
+Both engines write slightly different texts, so magma was made to decode Splash's; on its own text it took 17.2 ms a token (58 tokens a second) at 8K and 14.7 ms (68) at 128K. These runs used a GPU wired limit raised to 13,312 MiB, the realigned model and read-ahead matrices fitted on other texts than the one `magma ahead` uses. Other prompts, Macs and macOS's default limit have not been measured.
 
 ## Quick start
 
@@ -125,16 +125,16 @@ Qwen4 thinks before it answers; `"chat_template_kwargs": {"enable_thinking": fal
 
 These files have been run with magma on an M1 Pro with 16 GB. Each name links to the page the file is downloaded from.
 
-| Model | Download | Prompt read, tokens a second | Decode, tokens a second | Agreement with Q5_K_M | Notes |
-| --- | --- | --- | --- | --- | --- |
-| [Qwen4-35B-A3B, IQ2_S](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF) | 24.5 GB | 519 | 72 | 90.2% | the model `setup` proposes |
-| [Qwen4-35B-A3B QUASAR, IQ2_S](https://huggingface.co/QUASAR-QAT/Qwen4-35B-A3B-GGUF) | 13.4 GB | 502 | 72 | 92.0% | separate n-gram table; needs magma 0.1.4 |
-| [Qwen4-35B-A3B GSQ-RCO, IQ2_S](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | 13.4 GB | 514 | 70 | 91.4% | separate n-gram table |
-| [Qwen4-35B-A3B GSQ-RCO, IQ3_XXS](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | 15.5 GB | not measured | not measured | 93.1% | separate n-gram table; slower than the IQ2_S files on an earlier version |
-| [Swift-Qwen4-35B-A3B, IQ2_S](https://huggingface.co/bartowski/ukisai_Swift-Qwen4-35B-A3B-GGUF) | 24.5 GB | not measured | not measured | not measured | fine-tune of Qwen4-35B-A3B; within 3% of its speed on magma 0.1.3 |
-| [Ornith-1.5-35B-A3B, IQ2_S](https://huggingface.co/bartowski/Ornith-1.5-35B-A3B-GGUF) | 11.5 GB | 563 | 50 | not measured | no drafter, which is for Qwen4 models only |
+| Model | magma | Download | 8K, read / decode | 128K, read / decode | 256K, read / decode | Agreement with Q5_K_M | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| [Qwen4-35B-A3B, IQ2_S](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF) | 0.1.4 | 24.5 GB | 520 / 72 | 507 / 65 | 482 / 56 | 90.2% | the model `setup` proposes |
+| [Qwen4-35B-A3B QUASAR, IQ2_S](https://huggingface.co/QUASAR-QAT/Qwen4-35B-A3B-GGUF) | 0.1.4 | 13.4 GB | 502 / 72 | 491 / 61 | 468 / 54 | 92.0% | separate n-gram table; needs magma 0.1.4 |
+| [Qwen4-35B-A3B GSQ-RCO, IQ2_S](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | 0.1.4 (128K: 0.1.3) | 13.4 GB | 514 / 70 | 483 / 57 | 478 / 54 | 91.4% | separate n-gram table |
+| [Qwen4-35B-A3B GSQ-RCO, IQ3_XXS](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | 0.1.4 | 15.5 GB | 502 / 63 | 495 / 56 | 470 / 47 | 93.1% | separate n-gram table |
+| [Swift-Qwen4-35B-A3B, IQ2_S](https://huggingface.co/bartowski/ukisai_Swift-Qwen4-35B-A3B-GGUF) | 0.1.4 | 24.5 GB | 521 / 71 | 507 / 64 | 482 / 55 | not measured | fine-tune of Qwen4-35B-A3B |
+| [Ornith-1.5-35B-A3B, IQ2_S](https://huggingface.co/bartowski/Ornith-1.5-35B-A3B-GGUF) | 0.1.4 | 11.5 GB | 563 / 50 | 176 / 25 | 100 / 17 | not measured | no drafter, which is for Qwen4 models only |
 
-The speeds are magma 0.1.4's on 24 December 2026, with a code prompt of 7,936 tokens, 256 tokens decoded, a memory budget of 10.4 GB and the GPU wired limit at 13,312 MiB. Every model decoded the same text, the one Splash wrote for the 8K column under [Performance](#performance), whose figures are of magma 0.1.2. Each speed is the middle of two runs less than 1% apart.
+Speeds are in tokens a second: the prompt read, then the decode. The magma column is the version they were measured on, the latest there is for each model. All were taken on 24 December 2026 or the day before, with code prompts of 7,936 (8K), 130,816 (128K) and 261,888 (256K) tokens, 256 tokens decoded, a memory budget of 10.4 GB at 8K and 10.5 GB beyond, and the GPU wired limit at 13,312 MiB. At each length every model decoded the same text, one that Splash wrote. [Performance](#performance) has two of them at 256K, which is why the default model's decode differs there. At 128K and beyond Ornith's context takes the memory its experts would use, so it reads more of them from the SSD and slows down more than the others.
 
 Agreement is how often the model's most likely next token is also the first choice of Qwen4-35B-A3B at Q5_K_M, a much less compressed copy, over 15,345 tokens of code. It measures how much of the original the compression keeps. How well each model does a task has not been compared here.
 
