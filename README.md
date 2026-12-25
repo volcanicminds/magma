@@ -23,18 +23,18 @@ The server handles one request at a time and reads text only. Images, `response_
 
 ## Performance
 
-magma 0.1.6, measured on 25 December 2026, against [Splash](https://github.com/paperniuk/splash) 1.9.1-m1, measured on 22 December: M1 Pro 16 GB, Qwen4-35B-A3B at IQ2_S with a DFlash 2 drafter, memory budgets of 10.4 to 10.5 GB for magma and 11.1 GB for Splash, code prompts of 7,936 (8K), 130,816 (128K) and 261,888 (256K) tokens, 256 tokens decoded greedily.
+magma 0.1.7, measured on 25 December 2026, against [Splash](https://github.com/paperniuk/splash) 1.9.1-m1, measured on 22 December: M1 Pro 16 GB, Qwen4-35B-A3B at IQ2_S with a DFlash 2 drafter, memory budgets of 10.4 to 10.5 GB for magma and 11.1 GB for Splash, code prompts of 7,936 (8K), 130,816 (128K) and 261,888 (256K) tokens, 256 tokens decoded greedily.
 
 | | magma, 8K | Splash, 8K | magma, 128K | Splash, 128K | magma, 256K | Splash, 256K |
 | --- | --- | --- | --- | --- | --- | --- |
-| Prompt read, tokens a second | 520 | 490 | 507 | 472 | 482 | 451 |
-| Decode of Splash's text, ms a token | 14.1 | 15.4 | 15.1 | 24.7 | 18.6 | 26.1 |
-| Decode of Splash's text, tokens a second | 71 | 65 | 66 | 40 | 54 | 38 |
-| Rise in wired memory, GB | 10.22 | 10.72 | 10.36 | 11.38 | 10.37 | 10.94 |
+| Prompt read, tokens a second | 519 | 490 | 507 | 472 | 482 | 451 |
+| Decode of Splash's text, ms a token | 13.6 | 15.4 | 14.6 | 24.7 | 17.7 | 26.1 |
+| Decode of Splash's text, tokens a second | 74 | 65 | 68 | 40 | 56 | 38 |
+| Rise in wired memory, GB | 10.23 | 10.72 | 10.39 | 11.38 | 10.40 | 10.94 |
 
 Each figure is the middle of the range over repeated runs, which differ by less than 3%, or by up to 8% for the decode at 256K, where Splash wrote two different texts and magma decoded both. At 256K magma's expert cache is just under the minimum it recommends for this model, and it says so at the start.
 
-Both engines write slightly different texts, so magma was made to decode Splash's; on its own text it took 16.9 ms a token (59 tokens a second) at 8K and 14.0 ms (71) at 128K. These runs used a GPU wired limit raised to 13,312 MiB, the realigned model and read-ahead matrices fitted on other texts than the one `magma ahead` uses. Other prompts, Macs and macOS's default limit have not been measured.
+Both engines write slightly different texts, so magma was made to decode Splash's; on its own text it took 16.0 ms a token (62 tokens a second) at 8K and 13.9 ms (72) at 128K. These runs used a GPU wired limit raised to 13,312 MiB, the realigned model and read-ahead matrices fitted on other texts than the one `magma ahead` uses. Other prompts, Macs and macOS's default limit have not been measured.
 
 ## Quick start
 
@@ -129,7 +129,7 @@ These files have been run with magma on an M1 Pro with 16 GB. Each name links to
 
 | Model | magma | Download | 8K, read / decode | 128K, read / decode | 256K, read / decode | Closeness to the original | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [Qwen4-35B-A3B, IQ2_S](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF) | 0.1.6 | 24.5 GB | 520 / 71 | 507 / 66 | 482 / 55 | 90.2% | the model `setup` proposes |
+| [Qwen4-35B-A3B, IQ2_S](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF) | 0.1.7 | 24.5 GB | 519 / 74 | 507 / 68 | 482 / 57 | 90.2% | the model `setup` proposes |
 | [Qwen4-35B-A3B QUASAR, IQ2_S](https://huggingface.co/QUASAR-QAT/Qwen4-35B-A3B-GGUF) | 0.1.4 | 13.4 GB | 502 / 72 | 491 / 61 | 468 / 54 | 92.0% | separate n-gram table; needs magma 0.1.4 |
 | [Qwen4-35B-A3B GSQ-RCO, IQ2_S](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | 0.1.4 (128K: 0.1.3) | 13.4 GB | 514 / 70 | 483 / 57 | 478 / 54 | 91.4% | separate n-gram table |
 | [Qwen4-35B-A3B GSQ-RCO, IQ3_XXS](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | 0.1.4 | 15.5 GB | 502 / 63 | 495 / 56 | 470 / 47 | 93.1% | separate n-gram table |
