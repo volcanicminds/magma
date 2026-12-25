@@ -384,17 +384,18 @@ int magma_k_had128(magma_batch *b, uint32_t n, uint32_t n_vec, magma_arg x, magm
 int magma_k_swiglu(magma_batch *b, uint32_t n, magma_arg g, magma_arg u, magma_arg y, char *err, size_t err_len);
 
 // Router, for each of n_tok tokens: softmax over its n_expert logits, the n_used most probable
-// (highest first, ties to the lower id) into ids (int32) and their probabilities renormalised
-// into weights (f32), the sum clamped from below at MAGMA_MOE_MIN_WEIGHT_SUM; logits are
-// [n_tok][n_expert], ids and weights [n_tok][n_used]. Ids stay in [0, n_expert) even when the
-// logits are not finite, so magma_k_matvec_id may read them.
-int magma_k_route(magma_batch *b, uint32_t n_expert, uint32_t n_used, uint32_t n_tok, magma_arg logits, magma_arg ids,
-                magma_arg weights, char *err, size_t err_len);
+// (highest first, ties to the lower id) into ids (int32) and their probabilities over the sum of
+// the n_norm most probable into weights (f32), the sum clamped from below at
+// MAGMA_MOE_MIN_WEIGHT_SUM; logits are [n_tok][n_expert], ids and weights [n_tok][n_used], n_used
+// at most n_norm, the model's own count. Ids stay in [0, n_expert) even when the logits are not
+// finite, so magma_k_matvec_id may read them.
+int magma_k_route(magma_batch *b, uint32_t n_expert, uint32_t n_used, uint32_t n_norm, uint32_t n_tok, magma_arg logits,
+                magma_arg ids, magma_arg weights, char *err, size_t err_len);
 // magma_k_route on n_tok tokens and, in the same launch, on n_guess more rows of guess_logits into
 // guess_ids and guess_weights: bit for bit the two routes apart. n_guess
 // is 1 (a token's guess) or n_tok (a wide step's, one a token).
-int magma_k_route_pair(magma_batch *b, uint32_t n_expert, uint32_t n_used, uint32_t n_tok, magma_arg logits,
-                     magma_arg ids, magma_arg weights, magma_arg guess_logits, magma_arg guess_ids,
+int magma_k_route_pair(magma_batch *b, uint32_t n_expert, uint32_t n_used, uint32_t n_norm, uint32_t n_tok,
+                     magma_arg logits, magma_arg ids, magma_arg weights, magma_arg guess_logits, magma_arg guess_ids,
                      magma_arg guess_weights, uint32_t n_guess, char *err, size_t err_len);
 // The MoE block's output over n values, for each of n_tok tokens: y = the sum over the n_used slots
 // in order of weights[s] times down[s] (the token's slots' rows one after the other) +

@@ -2594,12 +2594,12 @@ int magma_k_swiglu(magma_batch *b, uint32_t n, magma_arg g, magma_arg u, magma_a
 }
 
 // One simdgroup holds every logit of a token in registers, and each of its lanes one chosen expert.
-static int route_fits(uint32_t n_expert, uint32_t n_used, uint32_t n_tok, magma_arg logits, magma_arg ids,
-                      magma_arg weights, char *err, size_t err_len) {
-    if (n_expert == 0 || n_expert > MAGMA_ROUTE_MAX_EXPERTS || n_used == 0 || n_used > n_expert || n_used > 32 ||
-        n_tok == 0) {
-        snprintf(err, err_len, "route: %u tokens, %u of %u experts (at most 32 of %d)", n_tok, n_used, n_expert,
-                 MAGMA_ROUTE_MAX_EXPERTS);
+static int route_fits(uint32_t n_expert, uint32_t n_used, uint32_t n_norm, uint32_t n_tok, magma_arg logits,
+                      magma_arg ids, magma_arg weights, char *err, size_t err_len) {
+    if (n_expert == 0 || n_expert > MAGMA_ROUTE_MAX_EXPERTS || n_used == 0 || n_used > n_norm || n_norm > n_expert ||
+        n_norm > 32 || n_tok == 0) {
+        snprintf(err, err_len, "route: %u tokens, %u of %u experts over the sum of %u (at most 32 of %d)", n_tok,
+                 n_used, n_expert, n_norm, MAGMA_ROUTE_MAX_EXPERTS);
         return 0;
     }
     return fits(logits, (uint64_t)n_tok * n_expert * sizeof(float), "route logits", err, err_len) &&
@@ -2607,10 +2607,12 @@ static int route_fits(uint32_t n_expert, uint32_t n_used, uint32_t n_tok, magma_
            fits(weights, (uint64_t)n_tok * n_used * sizeof(float), "route weights", err, err_len);
 }
 
-static int route_launch(magma_batch *b, const char *kernel, uint32_t n_expert, uint32_t n_used, uint32_t n_tok,
-                        uint32_t n_groups, const magma_arg *bufs, uint32_t n_bufs, char *err, size_t err_len) {
+static int route_launch(magma_batch *b, const char *kernel, uint32_t n_expert, uint32_t n_used, uint32_t n_norm,
+                        uint32_t n_tok, uint32_t n_groups, const magma_arg *bufs, uint32_t n_bufs, char *err,
+                        size_t err_len) {
     const magma_kargs_route args = {.n_expert = (int32_t)n_expert, .n_used = (int32_t)n_used,
-                                  .min_sum = MAGMA_MOE_MIN_WEIGHT_SUM, .n_tok = (int32_t)n_tok};
+                                  .min_sum = MAGMA_MOE_MIN_WEIGHT_SUM, .n_tok = (int32_t)n_tok,
+                                  .n_norm = (int32_t)n_norm};
     const magma_dispatch d = {
         .kernel = kernel,
         .consts = &args,
@@ -2623,25 +2625,25 @@ static int route_launch(magma_batch *b, const char *kernel, uint32_t n_expert, u
     return magma_batch_add(b, &d, err, err_len);
 }
 
-int magma_k_route(magma_batch *b, uint32_t n_expert, uint32_t n_used, uint32_t n_tok, magma_arg logits, magma_arg ids,
-                magma_arg weights, char *err, size_t err_len) {
-    if (!route_fits(n_expert, n_used, n_tok, logits, ids, weights, err, err_len)) return -1;
+int magma_k_route(magma_batch *b, uint32_t n_expert, uint32_t n_used, uint32_t n_norm, uint32_t n_tok, magma_arg logits,
+                magma_arg ids, magma_arg weights, char *err, size_t err_len) {
+    if (!route_fits(n_expert, n_used, n_norm, n_tok, logits, ids, weights, err, err_len)) return -1;
     const magma_arg bufs[] = {logits, ids, weights};
-    return route_launch(b, "moe_route", n_expert, n_used, n_tok, n_tok, bufs, 3, err, err_len);
+    return route_launch(b, "moe_route", n_expert, n_used, n_norm, n_tok, n_tok, bufs, 3, err, err_len);
 }
 
-int magma_k_route_pair(magma_batch *b, uint32_t n_expert, uint32_t n_used, uint32_t n_tok, magma_arg logits,
-                     magma_arg ids, magma_arg weights, magma_arg guess_logits, magma_arg guess_ids,
+int magma_k_route_pair(magma_batch *b, uint32_t n_expert, uint32_t n_used, uint32_t n_norm, uint32_t n_tok,
+                     magma_arg logits, magma_arg ids, magma_arg weights, magma_arg guess_logits, magma_arg guess_ids,
                      magma_arg guess_weights, uint32_t n_guess, char *err, size_t err_len) {
     if (n_guess != 1 && n_guess != n_tok) {
         snprintf(err, err_len, "route_pair: %u guesses for %u tokens, not 1 or one a token", n_guess, n_tok);
         return -1;
     }
-    if (!route_fits(n_expert, n_used, n_tok, logits, ids, weights, err, err_len) ||
-        !route_fits(n_expert, n_used, n_guess, guess_logits, guess_ids, guess_weights, err, err_len))
+    if (!route_fits(n_expert, n_used, n_norm, n_tok, logits, ids, weights, err, err_len) ||
+        !route_fits(n_expert, n_used, n_norm, n_guess, guess_logits, guess_ids, guess_weights, err, err_len))
         return -1;
     const magma_arg bufs[] = {logits, ids, weights, guess_logits, guess_ids, guess_weights};
-    return route_launch(b, "moe_route_pair", n_expert, n_used, n_tok, n_tok + n_guess, bufs, 6, err, err_len);
+    return route_launch(b, "moe_route_pair", n_expert, n_used, n_norm, n_tok, n_tok + n_guess, bufs, 6, err, err_len);
 }
 
 // Threads per moe_combine threadgroup, 4 values each: 1,024 values, so a token of 2,048 spreads over 2

@@ -139,22 +139,25 @@ void magma_ref_swiglu(const float *g, const float *u, uint32_t n, float *y) {
     for (uint32_t i = 0; i < n; i++) y[i] = (float)(silu(g[i]) * u[i]);
 }
 
-void magma_ref_route(float *logits, uint32_t n_expert, uint32_t n_used, uint32_t *sel, double *weight) {
+void magma_ref_route(float *logits, uint32_t n_expert, uint32_t n_used, uint32_t n_norm, uint32_t *sel, double *weight) {
     double mx = -INFINITY, sum = 0;
     for (uint32_t e = 0; e < n_expert; e++) mx = logits[e] > mx ? logits[e] : mx;
     for (uint32_t e = 0; e < n_expert; e++) sum += exp(logits[e] - mx);
     for (uint32_t e = 0; e < n_expert; e++) logits[e] = (float)(exp(logits[e] - mx) / sum);
     double wsum = 0;
-    for (uint32_t s = 0; s < n_used; s++) {
+    uint32_t pick[MAGMA_ROUTE_MAX_EXPERTS];
+    for (uint32_t s = 0; s < n_norm; s++) {
         uint32_t best = UINT32_MAX;
         for (uint32_t e = 0; e < n_expert; e++) {
             int taken = 0;
-            for (uint32_t t = 0; t < s; t++) taken |= sel[t] == e;
+            for (uint32_t t = 0; t < s; t++) taken |= pick[t] == e;
             if (!taken && (best == UINT32_MAX || logits[e] > logits[best])) best = e;
         }
+        pick[s] = best;
+        wsum += logits[best];
+        if (s >= n_used) continue;
         sel[s] = best;
         weight[s] = logits[best];
-        wsum += weight[s];
     }
     if (wsum < MAGMA_MOE_MIN_WEIGHT_SUM) wsum = MAGMA_MOE_MIN_WEIGHT_SUM;
     for (uint32_t s = 0; s < n_used; s++) weight[s] /= wsum;
@@ -270,8 +273,8 @@ magma_ref *magma_ref_new(const magma_model *m, uint32_t n_ctx, char *err, size_t
         magma_errf(err, err_len, "a vocabulary of %u tokens for the n-gram hash", hp->n_vocab);
         return NULL;
     }
-    if (hp->n_expert_used > MAX_USED || hp->n_expert_used > hp->n_expert) {
-        magma_errf(err, err_len, "%u experts used per token, at most %d", hp->n_expert_used, MAX_USED);
+    if (hp->n_expert_norm > MAX_USED || hp->n_expert_norm > hp->n_expert) {  // n_expert_used at most that
+        magma_errf(err, err_len, "%u experts used per token, at most %d", hp->n_expert_norm, MAX_USED);
         return NULL;
     }
     for (uint32_t i = 0; i < m->n_bound + m->n_cpu; i++) {
@@ -637,8 +640,8 @@ static const uint8_t *qsa(magma_ref *r, uint32_t il, uint32_t pos, const float *
     return r->vis;
 }
 
-// Softmax router, top n_expert_used renormalised, SwiGLU experts, and the shared expert scaled by
-// the sigmoid of its own gate.
+// Softmax router, the top n_expert_used over the sum of the top n_expert_norm, SwiGLU experts, and
+// the shared expert scaled by the sigmoid of its own gate.
 static void moe(magma_ref *r, uint32_t il, const float *in, float *out) {
     const magma_hparams *hp = &r->m->hp;
     const magma_layer *W = magma_layer_at(r->m, il);
@@ -647,7 +650,7 @@ static void moe(magma_ref *r, uint32_t il, const float *in, float *out) {
     matvec(r, W->router, 0, ne, in, r->router);
     uint32_t sel[MAX_USED];
     double w[MAX_USED];
-    magma_ref_route(r->router, ne, nu, sel, w);
+    magma_ref_route(r->router, ne, nu, hp->n_expert_norm, sel, w);
     if (r->trace) {
         float ids[MAX_USED], wf[MAX_USED];
         for (uint32_t s = 0; s < nu; s++) {
@@ -692,7 +695,7 @@ int magma_ref_predict(magma_ref *r, uint32_t il, const float *x, uint32_t *sel) 
     double w[MAX_USED];
     magma_ref_rms_norm(x, r->layers[il + 1].post_norm, hp->n_embd, hp->rms_eps, r->pred_x);
     matvec(r, r->m->layers[il + 1].router, 0, hp->n_expert, r->pred_x, r->pred_logits);
-    magma_ref_route(r->pred_logits, hp->n_expert, hp->n_expert_used, sel, w);
+    magma_ref_route(r->pred_logits, hp->n_expert, hp->n_expert_used, hp->n_expert_norm, sel, w);
     return 0;
 }
 

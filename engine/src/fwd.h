@@ -210,7 +210,8 @@ uint64_t magma_fwd_model_key(const magma_fwd *f);
 // The prompt states' key: magma_fnv64 of the model's key and of magma_fnv64 of the first
 // MAGMA_AHEAD_FIT_KEY_BYTES bytes of layer 0's routed gate experts and of the n-gram table (0
 // without one). Two quantizations of one model share their routers, so the model's key alone would
-// restore one's states on the other (GSQ-RCO's file and another's), as would another table.
+// restore one's states on the other (GSQ-RCO's file and another's), as would another table. Fewer
+// experts a token than the model's own count make other states: the key then takes both counts too.
 uint64_t magma_fwd_states_key(const magma_fwd *f);
 // The format a state file must match: kv_f16 the halves' positions with the 8-bit cache (0 at f16),
 // v4 the values at q4_0's 16 levels (MAGMA_KV_V4), mtp the draft's layer.
@@ -622,7 +623,7 @@ typedef enum {
 const float *magma_fwd_read_node(const magma_fwd *f, magma_fwd_node node);
 
 // Layer il's routing, readable once the batch with its MoE block has run: the n_expert_used
-// expert ids, highest weight first, and their renormalised weights; next, the ids the next
+// expert ids, highest weight first, and their weights (magma_k_route's); next, the ids the next
 // layer's router gives on this layer's output, when magma_fwd_layer ran with predict below the
 // last layer, else NULL. All NULL before the layer's first MoE block. il n_layer is the MTP
 // layer's, set by its last draft (magma_fwd_mtp, magma_fwd_mtp_next).

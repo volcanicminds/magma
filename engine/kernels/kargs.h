@@ -411,7 +411,8 @@ typedef struct {
 } magma_kargs_rt1;
 
 // Softmax over n_expert router logits, the n_used largest probabilities (ties to the lower id),
-// renormalised to sum to 1 with the sum clamped from below as llama.cpp's build_moe_ffn does.
+// divided by the sum of the n_norm largest, clamped from below as llama.cpp's build_moe_ffn does:
+// they sum to 1 when n_norm is n_used, to less when fewer are kept than the model's own count.
 // One simdgroup per token holds its logits, MAGMA_ROUTE_MAX_EXPERTS / 32 per lane.
 #define MAGMA_ROUTE_MAX_EXPERTS 1024
 #define MAGMA_MOE_MIN_WEIGHT_SUM 6.103515625e-5f  // build_moe_ffn's ggml_clamp, 2^-14
@@ -420,6 +421,7 @@ typedef struct {
     int32_t n_used;
     float   min_sum;
     int32_t n_tok;  // moe_route_pair: the step's tokens, routed before the guess's; moe_route ignores it
+    int32_t n_norm;
 } magma_kargs_route;
 
 // The MoE block's output, per token: the routed experts' rows weighted, plus the shared expert's

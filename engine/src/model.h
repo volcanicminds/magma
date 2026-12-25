@@ -25,6 +25,7 @@ typedef struct {
     uint32_t n_embd;
     uint32_t n_head, n_head_kv, head_dim;
     uint32_t n_expert, n_expert_used, n_ff_exp, n_ff_shexp;
+    uint32_t n_expert_norm;    // the file's own count, whose sum divides the weights of the n_expert_used kept
     uint32_t ssm_d_conv, ssm_d_state, ssm_n_group, ssm_dt_rank, ssm_d_inner;
     uint32_t full_attn_interval;
     uint64_t recurrent;  // bit il set for a DeltaNet layer, il < n_layer

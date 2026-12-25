@@ -353,7 +353,7 @@ static int route_cpu(const kc *c, uint32_t il, const float *x, float *logits, ui
     if (magma_ref_matvec(r->type, magma_tensor_data(c->m, r), magma_tensor_row_bytes(r), hp->n_embd, hp->n_expert, x,
                        logits) != 0)
         return -1;
-    magma_ref_route(logits, hp->n_expert, hp->n_expert_used, sel, weight);
+    magma_ref_route(logits, hp->n_expert, hp->n_expert_used, hp->n_expert_norm, sel, weight);
     return 0;
 }
 
@@ -1718,12 +1718,14 @@ static void check_matvec_swiglu(kc *c, uint32_t il) {
 // weights bit for bit. Control: the pair's guess weights against the separate route's token 0,
 // which must differ.
 static void check_route_pair(kc *c, uint32_t n_tok, uint32_t n_guess) {
-    const uint32_t ne = c->m->hp.n_expert, nu = c->m->hp.n_expert_used;
+    const uint32_t ne = c->m->hp.n_expert, nu = c->m->hp.n_expert_used, nn = c->m->hp.n_expert_norm;
     char what[128];
     snprintf(what, sizeof what, "route_pair %u tokens and %u guesses, %u of %u experts", n_tok, n_guess, nu, ne);
-    // bx: the tokens' logits then the guesses'; by: ids then weights of the two launches, then of the pair
-    const size_t nl = (size_t)(n_tok + n_guess) * ne, nw = (size_t)(n_tok + n_guess) * nu,
-                 half = (2 * nw + 3) & ~(size_t)3;
+    // bx: the tokens' logits then the guesses'; by: the tokens' ids, the guesses', then the weights
+    // the same way, each at a 16-byte aligned offset as a kernel argument's is (6 ids are 24 bytes),
+    // of the two launches, then of the pair.
+    const size_t nl = (size_t)(n_tok + n_guess) * ne, own = ((size_t)n_tok * nu + 3) & ~(size_t)3,
+                 nw = own + (((size_t)n_guess * nu + 3) & ~(size_t)3), half = 2 * nw;
     if (nl > BX_LEN || 2 * half > BY_LEN) {
         snprintf(c->err, sizeof c->err, "larger than the check's buffers");
         return fail(c, what);
@@ -1734,25 +1736,26 @@ static void check_route_pair(kc *c, uint32_t n_tok, uint32_t n_guess) {
     magma_batch *b = begin(c);
     double ms;
     if (!b) return fail(c, what);
-    const uint64_t fb = sizeof(float), guess = (uint64_t)n_tok * nu * fb;
+    const uint64_t fb = sizeof(float), guess = own * fb;
     const magma_arg lg = at(c->bx, 0), lgg = at(c->bx, (uint64_t)n_tok * ne * fb);
     const magma_arg ia = at(c->by, 0), wa = at(c->by, nw * fb), ib = at(c->by, half * fb),
                     wb = at(c->by, (half + nw) * fb);
     const int rc =
-        magma_k_route(b, ne, nu, n_tok, lg, ia, wa, c->err, sizeof c->err) ||
-        magma_k_route(b, ne, nu, n_guess, lgg, at(c->by, guess), at(c->by, nw * fb + guess), c->err,
+        magma_k_route(b, ne, nu, nn, n_tok, lg, ia, wa, c->err, sizeof c->err) ||
+        magma_k_route(b, ne, nu, nn, n_guess, lgg, at(c->by, guess), at(c->by, nw * fb + guess), c->err,
                       sizeof c->err) ||
-        magma_k_route_pair(b, ne, nu, n_tok, lg, ib, wb, lgg, at(c->by, half * fb + guess),
+        magma_k_route_pair(b, ne, nu, nn, n_tok, lg, ib, wb, lgg, at(c->by, half * fb + guess),
                          at(c->by, (half + nw) * fb + guess), n_guess, c->err, sizeof c->err);
     if (finish(c, b, rc, &ms) != 0) return fail(c, what);
     report_exact(c, what, count_diff(y, y + half, 2 * nw), 2 * nw, 0);
-    report_exact(c, "  control: the pair's guess against token 0", count_diff(y + nw, y + half + nw + n_tok * nu, nu),
-                 nu, 1);
+    report_exact(c, "  control: the pair's guess against token 0", count_diff(y + nw, y + half + nw + own, nu), nu, 1);
 }
 
-// The router on the given logits: the same experts in the same order, and their weights.
-static void check_route(kc *c, const float *logits, const char *what) {
-    const uint32_t ne = c->m->hp.n_expert, nu = c->m->hp.n_expert_used;
+// The router on the given logits, nu experts kept at their weights over the sum of the nn best: the
+// same experts in the same order, and their weights. Control, with fewer kept than nn: the weights
+// over the kept ones' own sum, which must differ.
+static void check_route(kc *c, const float *logits, uint32_t nu, uint32_t nn, const char *what) {
+    const uint32_t ne = c->m->hp.n_expert;
     float *lg = magma_buf_ptr(c->in), *gw = magma_buf_ptr(c->aux);
     int32_t *ids = magma_buf_ptr(c->ids);
     float probs[MAGMA_ROUTE_MAX_EXPERTS], ref_w[MAGMA_ROUTE_MAX_EXPERTS];
@@ -1763,9 +1766,9 @@ static void check_route(kc *c, const float *logits, const char *what) {
     magma_batch *b = begin(c);
     double ms;
     if (!b) return fail(c, what);
-    const int rc = magma_k_route(b, ne, nu, 1, at(c->in, 0), at(c->ids, 0), at(c->aux, 0), c->err, sizeof c->err);
+    const int rc = magma_k_route(b, ne, nu, nn, 1, at(c->in, 0), at(c->ids, 0), at(c->aux, 0), c->err, sizeof c->err);
     if (finish(c, b, rc, &ms) != 0) return fail(c, what);
-    magma_ref_route(probs, ne, nu, sel, weight);
+    magma_ref_route(probs, ne, nu, nn, sel, weight);
     int same = 1;
     for (uint32_t s = 0; s < nu; s++) {
         same &= ids[s] == (int32_t)sel[s];
@@ -1779,12 +1782,17 @@ static void check_route(kc *c, const float *logits, const char *what) {
         printf("\n");
     }
     report(c, what, same ? magma_rel_err(gw, ref_w, nu) : INFINITY, ms, -1, 0);
+    if (nu == nn) return;
+    memcpy(probs, logits, ne * sizeof(float));
+    magma_ref_route(probs, ne, nu, nu, sel, weight);
+    for (uint32_t s = 0; s < nu; s++) ref_w[s] = (float)weight[s];
+    report(c, "  control: the weights over the kept experts' own sum", magma_rel_err(gw, ref_w, nu), -1, -1, 1);
 }
 
 // Logits that are not finite leave the router no expert to take: the ids must still name experts,
 // since the gathered product reads them unchecked.
 static void check_route_nan(kc *c) {
-    const uint32_t ne = c->m->hp.n_expert, nu = c->m->hp.n_expert_used;
+    const uint32_t ne = c->m->hp.n_expert, nu = c->m->hp.n_expert_used, nn = c->m->hp.n_expert_norm;
     const char *what = "route NaN logits: ids stay below n_expert";
     float *lg = magma_buf_ptr(c->in);
     const int32_t *ids = magma_buf_ptr(c->ids);
@@ -1792,7 +1800,7 @@ static void check_route_nan(kc *c) {
     magma_batch *b = begin(c);
     double ms;
     if (!b) return fail(c, what);
-    const int rc = magma_k_route(b, ne, nu, 1, at(c->in, 0), at(c->ids, 0), at(c->aux, 0), c->err, sizeof c->err);
+    const int rc = magma_k_route(b, ne, nu, nn, 1, at(c->in, 0), at(c->ids, 0), at(c->aux, 0), c->err, sizeof c->err);
     if (finish(c, b, rc, &ms) != 0) return fail(c, what);
     int inside = 1;
     for (uint32_t s = 0; s < nu; s++) inside &= ids[s] >= 0 && ids[s] < (int32_t)ne;
@@ -2848,7 +2856,7 @@ static int moe_steps_add(magma_batch *b, kc *c, int together, int reps, uint32_t
     for (int r = 0; r < reps && !rc; r++)
         for (uint32_t t = 0; t < (together ? 1 : n_tok) && !rc; t++) {
             const uint32_t k = together ? n_tok : 1;
-            rc = magma_k_route(b, ne, nu, k, at(s, o[MS_LOGITS] + (uint64_t)t * ne * 4),
+            rc = magma_k_route(b, ne, nu, c->m->hp.n_expert_norm, k, at(s, o[MS_LOGITS] + (uint64_t)t * ne * 4),
                              at(s, o[together ? MS_IDS_J : MS_IDS] + t * ns * 4),
                              at(s, o[together ? MS_W_J : MS_W] + t * ns * 4), c->err, sizeof c->err) ||
                  magma_k_moe_combine(b, n, nu, k, at(s, o[MS_DOWN] + t * nu * row), at(s, o[together ? MS_CW : MS_CW_A] + t * ns * 4),
@@ -3141,13 +3149,17 @@ static void run(kc *c) {
         float x[IN_LEN], logits[MAGMA_ROUTE_MAX_EXPERTS];
         fill(x, hp->n_embd, 1.0f);
         const magma_tensor *r = m->layers[0].router;
+        const uint32_t nu = hp->n_expert_used, nn = hp->n_expert_norm;
         if (magma_ref_matvec(r->type, magma_tensor_data(m, r), magma_tensor_row_bytes(r), hp->n_embd, hp->n_expert, x,
-                           logits) != 0)
+                           logits) != 0) {
             ref_refused(c, "route blk.0 router logits of a random input");
-        else
-            check_route(c, logits, "route blk.0 router logits of a random input");
+        } else {
+            check_route(c, logits, nu, nn, "route blk.0 router logits of a random input");
+            if (nu == nn && nn > 2)  // as --experts routes, unless it already does
+                check_route(c, logits, nn - 2, nn, "route the same logits, two experts fewer");
+        }
         memset(logits, 0, sizeof logits);
-        check_route(c, logits, "route all logits equal (ties to the lower id)");
+        check_route(c, logits, nu, nn, "route all logits equal (ties to the lower id)");
     }
     check_route_nan(c);
     check_moe_combine(c, 0);

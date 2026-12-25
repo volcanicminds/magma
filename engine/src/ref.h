@@ -113,8 +113,9 @@ void magma_ref_qsa_scores(const float *q, uint32_t n_head, uint32_t n, const flo
 float magma_ref_qsa_select(const float *score, uint32_t n_top, uint32_t pool, uint32_t pos, float *sorted,
                          uint8_t *vis);
 // Router: logits become softmax probabilities (f32); sel gets the n_used most probable experts,
-// highest first, ties to the lower id, and weight their probabilities over their sum, the sum
-// clamped from below at MAGMA_MOE_MIN_WEIGHT_SUM.
-void magma_ref_route(float *logits, uint32_t n_expert, uint32_t n_used, uint32_t *sel, double *weight);
+// highest first, ties to the lower id, and weight their probabilities over the sum of the n_norm
+// most probable, clamped from below at MAGMA_MOE_MIN_WEIGHT_SUM. n_used <= n_norm <= n_expert <=
+// MAGMA_ROUTE_MAX_EXPERTS.
+void magma_ref_route(float *logits, uint32_t n_expert, uint32_t n_used, uint32_t n_norm, uint32_t *sel, double *weight);
 
 #endif

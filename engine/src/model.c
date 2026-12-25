@@ -250,6 +250,7 @@ static int read_hparams(magma_model *m, char *err, size_t err_len) {
     };
     for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++)
         if (read_u32(g, akey(k, sizeof k, hp, keys[i].key), keys[i].out, err, err_len) != 0) return -1;
+    hp->n_expert_norm = hp->n_expert_used;
     if (magma_gguf_float(g, akey(k, sizeof k, hp, "rope.freq_base"), &hp->rope_freq_base, err, err_len) != 0) return -1;
     if (magma_gguf_float(g, akey(k, sizeof k, hp, "attention.layer_norm_rms_epsilon"), &hp->rms_eps, err, err_len) != 0)
         return -1;
@@ -572,9 +573,10 @@ int magma_model_open(magma_model *m, const char *path, char *err, size_t err_len
         magma_model_close(m);
         return -1;
     }
-    // The router keeps its n best experts and normalizes their weights over those n, as the model
-    // does over its own count: fewer experts change the output, more would route to experts the
-    // model never trained together.
+    // The router keeps its n best experts at the weights they have among the model's own count
+    // (n_expert_norm): over the n alone each would grow to fill the dropped ones' share, further
+    // from the model. Fewer experts change the output, more would route to experts the model never
+    // trained together.
     if (experts_override) {
         if (experts_override > m->hp.n_expert_used) {
             magma_errf(err, err_len, "--experts %u: the model routes %u experts a token, the most it takes",

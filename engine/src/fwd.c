@@ -2036,7 +2036,10 @@ uint64_t magma_fwd_states_key(const magma_fwd *f) {
     const magma_model *m = f->m;
     const uint64_t parts[3] = {magma_model_key(m), head_hash(m, m->layers[0].exps[MAGMA_PROJ_GATE]),
                                m->ple_embd ? head_hash(m, m->ple_embd) : 0};
-    return magma_fnv64(parts, sizeof parts);
+    const uint64_t key = magma_fnv64(parts, sizeof parts);
+    if (m->hp.n_expert_used == m->hp.n_expert_norm) return key;
+    const uint64_t fewer[3] = {key, m->hp.n_expert_used, m->hp.n_expert_norm};
+    return magma_fnv64(fewer, sizeof fewer);
 }
 
 void magma_fwd_state_format(const magma_fwd *f, uint32_t *kv_f16, int *v4, int *mtp) {
@@ -3147,7 +3150,7 @@ static int moe(magma_fwd *f, magma_batch *b, uint32_t il, const fwd_rows *r, mag
     const uint32_t nu = hp->n_expert_used;
     const magma_arg logits = r->rlogits, eg = r->eg, eu = r->eu, ed = r->ed, sg = r->sg, su = r->su, sd = r->sd,
                   ids = route_slot(f, il, 0), weights = route_slot(f, il, 1);
-    // As ref.c's moe: the router's softmax top-8 renormalised, the chosen experts' gate and up,
+    // As ref.c's moe: the router's softmax top-8 over their sum, the chosen experts' gate and up,
     // SwiGLU, their down rows; the shared expert the same way; then the weighted sum with the
     // shared expert scaled by the sigmoid of its gate.
     if (!mtp && f->st.on && !f->st.in_token) {
@@ -3173,9 +3176,9 @@ static int moe(magma_fwd *f, magma_batch *b, uint32_t il, const fwd_rows *r, mag
               : matvec_n(f, b, router_of(f, il + 1), f->ff[il + 1].router, nt, in, glogits, err, err_len)));
     magma_batch_concurrent(b, 0);
     if (router ||
-        (guess ? magma_k_route_pair(b, hp->n_expert, nu, nt, logits, ids, weights, glogits, route_slot(f, il, 4),
-                                    route_slot(f, il, 5), nt, err, err_len)
-               : magma_k_route(b, hp->n_expert, nu, nt, logits, ids, weights, err, err_len)) ||
+        (guess ? magma_k_route_pair(b, hp->n_expert, nu, hp->n_expert_norm, nt, logits, ids, weights, glogits,
+                                    route_slot(f, il, 4), route_slot(f, il, 5), nt, err, err_len)
+               : magma_k_route(b, hp->n_expert, nu, hp->n_expert_norm, nt, logits, ids, weights, err, err_len)) ||
         // A pause runs the shared expert, which reads no expert slot, while the service fills them;
         // without one it keeps its place after the routed experts.
         (pause && (magma_batch_publish(b, f->st.fence, pause, err, err_len) ||
@@ -3304,8 +3307,8 @@ static int layer(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uint32
         const magma_arg pn = {s, f->pred_norm}, logits = {s, f->logits};
         if (magma_k_rms_norm(b, n, 1, eps, x, N->post_norm, pn, err, err_len) ||
             matvec(f, b, router_of(f, il + 1), N->router, pn, logits, err, err_len) ||
-            magma_k_route(b, hp->n_expert, hp->n_expert_used, 1, logits, route_slot(f, il, 2), route_slot(f, il, 3),
-                        err, err_len))
+            magma_k_route(b, hp->n_expert, hp->n_expert_used, hp->n_expert_norm, 1, logits, route_slot(f, il, 2),
+                        route_slot(f, il, 3), err, err_len))
             return -1;
         f->predicted[il] = 1;
     }
@@ -4486,7 +4489,8 @@ static int prompt_route(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_
     const magma_arg logits = p_arg(f, f->p.logits);
     return (f->kept && prompt_keep(f, b, il, u, in, err, err_len)) ||
                    router_matmul(f, b, il, u->n_tok, in, logits, err, err_len) ||
-                   magma_k_route(b, hp->n_expert, hp->n_expert_used, u->n_tok, logits, u->eids, u->ew, err, err_len) ||
+                   magma_k_route(b, hp->n_expert, hp->n_expert_used, hp->n_expert_norm, u->n_tok, logits, u->eids, u->ew,
+                               err, err_len) ||
                    (f->kept_ids && prompt_keep_routes(f, b, il, u, err, err_len))
                ? -1
                : 0;

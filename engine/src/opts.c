@@ -79,8 +79,8 @@ const magma_opt_def magma_opts[MAGMA_OPT_COUNT] = {
                          NULL},
     [MAGMA_OPT_EXPERTS] = {"--experts", NULL, MAGMA_T_UINT, 1, ENGINE | B(KERNELS) | B(MVTIME), 1, INT32_MAX, 0, 0,
                            NULL, NULL, MAGMA_OPT_CURRENT, "<n>",
-                           "the router keeps its n best experts a token, from 1 to the model's own count, their "
-                           "weights normalized over the n; unset, the model's own",
+                           "the router keeps its n best experts a token, from 1 to the model's own count, at the "
+                           "weights they have among the model's own; unset, the model's own count",
                            "Experts a token: the model's own count, or fewer (faster, further from the model)"},
     [MAGMA_OPT_PLE] = {"--ple", NULL, MAGMA_T_TEXT, 1,
                        ENGINE | B(KERNELS) | B(MVTIME) | B(LOAD) | B(REF) | B(ROWS) | B(NGRAM) | B(RECOMMEND) |

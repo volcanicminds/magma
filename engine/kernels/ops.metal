@@ -751,9 +751,9 @@ constexpr constant thread_scope magma_thread_scope_system = static_cast<thread_s
 }
 
 // One simdgroup per token: softmax over its router logits, the n_used most probable experts
-// (highest first, ties to the lower id), their probabilities renormalised to sum to 1 with the sum
-// clamped from below at min_sum. Each lane holds experts lane, lane + 32, ...; the host bounds
-// n_expert by MAGMA_ROUTE_MAX_EXPERTS and n_used by n_expert.
+// (highest first, ties to the lower id), their probabilities over the sum of the n_norm most
+// probable, clamped from below at min_sum. Each lane holds experts lane, lane + 32, ...; the host
+// bounds n_expert by MAGMA_ROUTE_MAX_EXPERTS, n_norm by n_expert and 32, n_used by n_norm.
 // Streaming's service reads ids and the guess on the CPU at the pause that follows, while the
 // command buffer runs: the stores are system-coherent and fenced at system scope before the
 // thread ends, as the fence kernels' own: device scope stops short of the CPU. Plain stores read
@@ -780,9 +780,9 @@ static inline void route_one(
         sum += max(p[k], 0.0f);
     }
     sum = simd_sum(sum);
-    float wsum = 0.0f, mine = 0.0f;  // lane s keeps slot s (the host bounds n_used by 32)
+    float wsum = 0.0f, mine = 0.0f;  // lane s keeps slot s (the host bounds n_norm by 32)
     int mine_e = 0;
-    for (int s = 0; s < args.n_used; ++s) {
+    for (int s = 0; s < args.n_norm; ++s) {  // past n_used only the sum takes them
         float best = -1.0f;
         int best_e = INT_MAX;
         for (short k = 0; k < ROUTE_PER_LANE; ++k) {
