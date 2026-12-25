@@ -571,6 +571,11 @@ typedef struct {
     int follow;
     uint64_t cache, cache_open, cache_least, cache_most, cache_low, cache_high, ram_bytes, follow_calls;
     double follow_read_at, follow_grow_from;
+    // The KV cache growing with the conversation (engine_room), on when grows: the expert cache holds
+    // what the context's part not reached yet leaves, so cache, cache_least and cache_most are kept
+    // without follow too. fixed_rest is the budget's fixed part but the KV cache; working_set Metal's.
+    int grows;
+    uint64_t fixed_rest, working_set;
     FILE *mtp_trace;    // where engine_mtp writes each draft's routing, or NULL
     FILE *mtp_sweep;    // when set, every pick gets a draft, written there, and none is checked
     // The MTP speculative driver (engine_advance), on when mtp: drafts under mtp_floor are not
@@ -696,6 +701,13 @@ static const char *open_dflash;
 // and serve, which read the best few logits of a row; unless --whole-head.
 static int open_screen;
 static int whole_head_opt;
+// 1: engine_open makes a KV cache of KV_STEP positions that grows with the conversation up to the
+// whole context (engine_room), for serve, whose context is what a conversation may reach; unless
+// --whole-kv, a context of one step, a cache the user sized (--cache) or --follow-wobble's check.
+static int open_grow;
+static int whole_kv_opt;
+// The positions the KV cache grows and shrinks by: 0.38 GB at 8 bits on Qwen4-35B-A3B.
+#define KV_STEP 32768u
 // 1: engine_open fills a cache that streams with whole layers (magma_experts_fill); serve sets 0, as
 // it fills after its listen (uses_warm in server.c).
 static int open_fill = 1;
@@ -803,11 +815,12 @@ static void engine_close(engine *e) {
                 fprintf(stderr, " %u %.1f%%", k, 100.0 * k * share[k] / uses);
             fputc('\n', stderr);
         }
-        if (e->follow)
+        if (e->follow || (e->grows && s.resizes))
             fprintf(stderr,
-                    "follow: the expert cache changed %llu times in %.3f s, from %.2f GB at the open to %.2f GB at "
+                    "%s: the expert cache changed %llu times in %.3f s, from %.2f GB at the open to %.2f GB at "
                     "the end, between %.2f and %.2f GB; %llu cached experts dropped and %llu moved for it\n",
-                    (unsigned long long)s.resizes, s.resize_seconds, e->cache_open / 1e9, e->cache / 1e9,
+                    e->follow ? "follow" : "room", (unsigned long long)s.resizes, s.resize_seconds,
+                    e->cache_open / 1e9, e->cache / 1e9,
                     e->cache_low / 1e9, e->cache_high / 1e9, (unsigned long long)s.resize_evicted,
                     (unsigned long long)s.resize_moved);
     }
@@ -855,29 +868,52 @@ static void engine_close(engine *e) {
     magma_awake_end();
 }
 
+// The most the expert cache may hold with the KV cache's size now: not past Metal's working set nor
+// up to every expert, which is another cache (b.all in engine_budget).
+static uint64_t cache_most_now(const engine *e) {
+    uint64_t least, most;
+    magma_experts_resize_range(e->x, &least, &most);
+    const uint64_t fixed = e->fixed_rest + magma_fwd_kv_bytes(e->f, magma_fwd_kv_room(e->f)),
+                   set = e->working_set > fixed ? e->working_set - fixed : 0, partial = magma_expert_total(&e->m) - 1;
+    if (most > set) most = set;
+    return most < partial ? most : partial;
+}
+
 // Plans the memory budget of budget_opt once the weights are mapped and the forward is built (the
 // fixed part), makes the expert cache it leaves (reading every expert when it holds them all) and
-// prints the budget to stderr. 0, or -1 with the reason in err.
+// prints the budget to stderr. With a KV cache that grows (open_grow) the plan counts the whole
+// context's, so what opens can also fill its context, and the expert cache takes what the
+// conversation has not reached. 0, or -1 with the reason in err.
 static int engine_budget(engine *e, const char *path, const magma_profile *prof, uint32_t fill_threads, char *err,
                          size_t err_len) {
     // The GPU overhead is wired beside Metal's buffers, so the budget holds it too: magma recommend
     // measures it with the model's cache line, and a model without one, as on a Mac's first run,
     // counts the default.
     const magma_profile_cache *c = magma_profile_find_cache(prof, path);
-    const uint64_t weights = magma_weights_bytes(&e->w), fwd = magma_fwd_bytes(e->f),
+    const uint32_t n_ctx = magma_fwd_n_ctx(e->f);
+    const uint64_t kv = magma_fwd_kv_bytes(e->f, n_ctx), weights = magma_weights_bytes(&e->w),
                    drafter = e->df ? magma_dflash_bytes(e->df) : 0,
                    screen = e->screen ? magma_headscreen_bytes(e->screen) : 0, overhead = magma_budget_overhead(c),
-                   fixed = weights + fwd + drafter + screen + overhead, experts = magma_expert_total(&e->m),
-                   lend = magma_fwd_prompt_bytes(e->f);
+                   experts = magma_expert_total(&e->m), lend = magma_fwd_prompt_bytes(e->f);
+    // later: the bytes the KV cache still grows by, the expert cache's until then.
+    uint64_t later = kv - magma_fwd_kv_bytes(e->f, magma_fwd_kv_room(e->f)), fwd = magma_fwd_bytes(e->f),
+             fixed = weights + fwd + drafter + screen + overhead;
     char drafter_part[48] = "", screen_part[48] = "";
     if (e->df) snprintf(drafter_part, sizeof drafter_part, ", drafter %.2f", drafter / 1e9);
     if (e->screen) snprintf(screen_part, sizeof screen_part, ", output head's codes %.2f", screen / 1e9);
     uint64_t cache_floor;
     if (magma_experts_floor(&e->m, lend, &cache_floor, err, err_len) != 0) return -1;
     magma_budget b;
-    if (magma_budget_plan(&budget_opt, prof, c, e->free_percent, fixed, experts, cache_floor, lend, &b, err, err_len) !=
-        0)
+    if (magma_budget_plan(&budget_opt, prof, c, e->free_percent, fixed + later, experts, cache_floor, lend, &b, err,
+                          err_len) != 0)
         return -1;
+    if (b.all && later) {  // every expert fits beside the whole context: nothing to gain by growing
+        if (magma_fwd_kv_resize(e->f, n_ctx, err, err_len) != 0) return -1;
+        fwd += later;
+        fixed += later;
+        later = 0;
+    }
+    const uint64_t cache = !later ? b.cache : b.cache + later < experts ? b.cache + later : experts - 1;
     e->budget = b.budget;
     e->budget_margin = (double)b.budget;
     // The prompt's scratch: the forward's beside a cache of every expert (magma_fwd_set_experts holds
@@ -892,7 +928,11 @@ static int engine_budget(engine *e, const char *path, const magma_profile *prof,
             budget_mode_name(budget_opt.mode), b.budget / 1e9, b.capped ? " (lowered to Metal's working set)" : "",
             (fixed + b.held) / 1e9, weights / 1e9, (fwd + b.held) / 1e9, b.all ? lend_part : "", drafter_part,
             screen_part, overhead / 1e9, MAGMA_OVERHEAD_SPREAD / 1e9, c ? "" : ", a default as this model's is unmeasured",
-            b.cache / 1e9, experts / 1e9, b.all ? ", every expert" : "", b.all ? "" : lend_part);
+            cache / 1e9, experts / 1e9, b.all ? ", every expert" : "", b.all ? "" : lend_part);
+    if (later)
+        fprintf(stderr, "; room for %u positions now and for up to %u as the conversation grows, %.2f GB more of KV "
+                "cache and the expert cache then %.2f GB (--whole-kv: all from the start)",
+                magma_fwd_kv_room(e->f), n_ctx, later / 1e9, b.cache / 1e9);
     if (c)
         fprintf(stderr, "; this model's recommended cache %.2f GB, minimum %.2f GB", c->recommended / 1e9,
                 c->minimum / 1e9);
@@ -903,15 +943,16 @@ static int engine_budget(engine *e, const char *path, const magma_profile *prof,
                 MAGMA_AUTO_FREE / 1e9, MAGMA_AUTO_RUN_EXTRA / 1e9);
     fprintf(stderr, "\n");
     if (b.below_minimum)
-        fprintf(stderr, "warning: an expert cache of %.2f GB is below this model's minimum of %.2f GB: decode keeps "
-                "less than %.0f%% of its speed with every expert cached\n", b.cache / 1e9, c->minimum / 1e9,
+        fprintf(stderr, "warning: an expert cache of %.2f GB%s is below this model's minimum of %.2f GB: decode keeps "
+                "less than %.0f%% of its speed with every expert cached\n", b.cache / 1e9,
+                later ? ", what a conversation as long as the context leaves," : "", c->minimum / 1e9,
                 100 * MAGMA_MINIMUM_SHARE);
     if (!c && !b.all)
         fprintf(stderr, "warning: the profile has no cache line for this model, so its minimum expert cache is "
                 "unknown and the cache of %.2f GB streams the rest from the SSD; magma recommend measures it\n",
-                b.cache / 1e9);
+                cache / 1e9);
     // At or above the experts' total the cache holds them all; below it, its slots fit the budget.
-    if (!(e->x = magma_experts_new(e->gpu, &e->m, b.all ? UINT64_MAX : b.cache, fill_threads, err, err_len)))
+    if (!(e->x = magma_experts_new(e->gpu, &e->m, b.all ? UINT64_MAX : cache, fill_threads, err, err_len)))
         return -1;
     const magma_cache *oc = magma_experts_cache(e->x);
     uint64_t bytes;
@@ -922,25 +963,28 @@ static int engine_budget(engine *e, const char *path, const magma_profile *prof,
     else
         fprintf(stderr, "expert cache: %.2f GB of slots for %.2f GB of experts, empty, streaming\n",
                 magma_cache_slot_bytes(oc) / 1e9, magma_cache_expert_bytes(oc) / 1e9);
-    if ((budget_opt.mode != MAGMA_BUDGET_AUTO || no_follow_opt) && !follow_wobble) return 0;
     uint64_t least, most;
     magma_experts_resize_range(e->x, &least, &most);
+    const int follows = budget_opt.mode == MAGMA_BUDGET_AUTO && !no_follow_opt;
+    if (most) {
+        e->fixed_rest = fixed - (kv - later);
+        e->working_set = prof->gpu_working_set_bytes;
+        e->grows = later > 0;
+        e->cache = e->cache_open = e->cache_low = e->cache_high = cache;
+        e->cache_least = least;
+        e->cache_most = most = cache_most_now(e);
+    }
+    if (!follows && !follow_wobble) return 0;
     if (!most) {
         fprintf(stderr, "follow: the cache holds every expert, so it stays as it is\n");
         return 0;
     }
-    // Not past Metal's working set nor up to every expert, which is another cache (b.all).
-    if (most > prof->gpu_working_set_bytes - fixed) most = prof->gpu_working_set_bytes - fixed;
-    if (most > experts - 1) most = experts - 1;
-    if (follow_wobble && (b.cache < least || b.cache - least < follow_wobble)) {
+    if (follow_wobble && (cache < least || cache - least < follow_wobble)) {
         magma_errf(err, err_len, "--follow-wobble: %.2f GB less of a cache of %.2f GB is under the %.2f GB it needs",
-                 follow_wobble / 1e9, b.cache / 1e9, least / 1e9);
+                 follow_wobble / 1e9, cache / 1e9, least / 1e9);
         return -1;
     }
     e->follow = 1;
-    e->cache = e->cache_open = e->cache_low = e->cache_high = b.cache;
-    e->cache_least = least;
-    e->cache_most = most;
     e->ram_bytes = prof->ram_bytes;
     if (follow_wobble)
         fprintf(stderr, "follow: the expert cache goes %.2f GB smaller and back at alternate steps and prompts\n",
@@ -1016,6 +1060,69 @@ static int engine_follow(engine *e, int may_grow) {
     return 0;
 }
 
+// Whether the KV cache must grow before a token at position end - 1.
+static int room_due(const engine *e, uint64_t end) { return e->grows && end > magma_fwd_kv_room(e->f); }
+
+static int engine_settle(engine *e);
+
+// Gives the KV cache room for positions, by steps of KV_STEP: the expert cache gives up the bytes it
+// grows by, so the budget holds; when it is at its least the budget rises by the rest, said on
+// stderr. With may_shrink, a request's start, a room at least two steps too large goes back to the
+// expert cache; one step is kept, for the reply that would ask for it again. Ends the batches in
+// flight. 0, or -1 with the reason printed.
+static int engine_room(engine *e, uint64_t positions, int may_shrink) {
+    if (!e->grows) return 0;
+    const uint32_t n_ctx = magma_fwd_n_ctx(e->f), have = magma_fwd_kv_room(e->f);
+    const uint64_t up = positions ? (positions + KV_STEP - 1) / KV_STEP * KV_STEP : KV_STEP;
+    const uint32_t want = up < n_ctx ? (uint32_t)up : n_ctx;
+    if (want == have) return 0;
+    if (want < have && (!may_shrink || have - want < 2 * KV_STEP || magma_fwd_position(e->f) > want)) return 0;
+    if (engine_settle(e) != 0) return -1;
+    char err[512], at[16];
+    const double t = now();
+    const uint64_t fixed = e->fixed_rest + magma_fwd_kv_bytes(e->f, want), was = e->cache;
+    uint64_t least, most, cache = e->budget > fixed ? e->budget - fixed : 0;
+    magma_experts_resize_range(e->x, &least, &most);
+    int rc = 0;
+    if (want < have) {
+        rc = magma_fwd_kv_resize(e->f, want, err, sizeof err);
+        most = rc ? 0 : cache_most_now(e);
+        if (cache > most) cache = most;
+        if (cache < was) cache = was;
+    } else {
+        if (cache > was) cache = was;  // a cache of all the experts but one leaves some of the budget
+        if (cache < least) cache = least < was ? least : was;
+    }
+    if (rc == 0 && cache != was) {
+        rc = magma_experts_resize(e->x, cache, err, sizeof err);
+        if (rc == 1) e->cache = cache;  // 0: refused, the cache as it was
+        rc = rc < 0 ? -1 : 0;
+    }
+    if (rc == 0 && want > have) rc = magma_fwd_kv_resize(e->f, want, err, sizeof err);
+    if (rc != 0) {
+        fprintf(stderr, "room for %u positions: %s\n", want, err);
+        return -1;
+    }
+    e->cache_most = cache_most_now(e);
+    if (e->cache < e->cache_low) e->cache_low = e->cache;
+    if (e->cache > e->cache_high) e->cache_high = e->cache;
+    const double done = now();
+    // What one of the two gave back leaves the wired count a moment after the other took it.
+    const uint64_t kv_was = magma_fwd_kv_bytes(e->f, have), kv = magma_fwd_kv_bytes(e->f, want);
+    e->budget_before = e->budget + (kv > kv_was ? kv - kv_was : kv_was - kv);
+    e->budget_before_until = done + MAGMA_FOLLOW_SETTLE;
+    e->follow_read_at = done + MAGMA_FOLLOW_SETTLE;
+    fprintf(stderr, "room: %s KV cache for %u positions, it was %u, %.2f GB; the expert cache from %.2f to %.2f GB, in "
+            "%.0f ms\n",
+            wall_clock(time(NULL), at, sizeof at), want, have, kv / 1e9, was / 1e9, e->cache / 1e9, 1e3 * (done - t));
+    if (fixed + e->cache > e->budget) {
+        fprintf(stderr, "warning: the expert cache cannot give all of it: the budget goes from %.2f to %.2f GB\n",
+                e->budget / 1e9, (fixed + e->cache) / 1e9);
+        e->budget = fixed + e->cache;
+    }
+    return 0;
+}
+
 // Opens the model, maps its weights, builds the forward, makes the expert cache the memory budget
 // leaves (engine_budget) and hands it to the forward, which streams with a partial cache or with
 // cache_pauses; prints the budget, the cache and Metal's allocation to stderr, the reason on
@@ -1053,13 +1160,15 @@ static int engine_plan_check(engine *e, uint32_t n_ctx, uint64_t max_buffer, cha
                              dense_attention, &fwd, &lend, err, err_len) != 0 ||
         magma_weights_plan_bytes(&e->m, max_buffer, &weights, err, err_len) != 0)
         return -1;
-    if (fwd == magma_fwd_bytes(e->f) && lend == magma_fwd_prompt_bytes(e->f) && weights == magma_weights_bytes(&e->w))
-        return 0;
+    // The plan is the whole context's; a KV cache that grows has only its first positions now.
+    const uint64_t built = magma_fwd_bytes(e->f) + magma_fwd_kv_bytes(e->f, n_ctx) -
+                           magma_fwd_kv_bytes(e->f, magma_fwd_kv_room(e->f));
+    if (fwd == built && lend == magma_fwd_prompt_bytes(e->f) && weights == magma_weights_bytes(&e->w)) return 0;
     magma_errf(err, err_len,
                "the plan without a GPU gives %llu bytes of forward, %llu of prompt scratch and %llu of weights, the "
                "open %llu, %llu and %llu",
                (unsigned long long)fwd, (unsigned long long)lend, (unsigned long long)weights,
-               (unsigned long long)magma_fwd_bytes(e->f), (unsigned long long)magma_fwd_prompt_bytes(e->f),
+               (unsigned long long)built, (unsigned long long)magma_fwd_prompt_bytes(e->f),
                (unsigned long long)magma_weights_bytes(&e->w));
     return -1;
 }
@@ -1203,7 +1312,10 @@ static int engine_open(engine *e, const char *path, uint32_t n_ctx) {
     } else {
         e->mapped = 1;
         t_weights = now();
-        if ((e->f = magma_fwd_new(e->gpu, &e->m, &e->w, NULL, n_ctx, kv_q8_pick(&e->m.hp, n_ctx), err, sizeof err)) &&
+        const uint32_t kv_first = open_grow && !whole_kv_opt && n_ctx > KV_STEP && budget_opt.mode != MAGMA_BUDGET_CACHE &&
+                                          !follow_wobble ? KV_STEP : 0;
+        if ((e->f = magma_fwd_new(e->gpu, &e->m, &e->w, NULL, n_ctx, kv_first, kv_q8_pick(&e->m.hp, n_ctx), err,
+                                  sizeof err)) &&
             (!open_step || magma_fwd_set_step(e->f, open_step, err, sizeof err) == 0) &&
             (!open_mtp || magma_fwd_set_mtp(e->f, err, sizeof err) == 0) &&
             engine_ahead_fit(e, path, err, sizeof err) == 0 &&
@@ -1352,10 +1464,10 @@ static int follow_due(const engine *e) { return e->follow && (follow_wobble || n
 // One token's step with the queue: token at pos goes to the forward queued for it,
 // or with none to one encoded now; the last step's batch ends, the deferred work runs and the head
 // is committed; then, while the GPU runs the forward, the next position's is queued when at least
-// left >= 2 tokens remain and no cache move is due. Returns once the head has written the logits
-// and the pick (magma_fwd_queue_wait), its batch held for the next step or engine_settle. The picks
-// and logits are engine_step's, bit for bit (magma queuecheck). 0, or -1 with the reason printed,
-// the queue's batches then dropped and the forward to be reset.
+// left >= 2 tokens remain and no cache move (engine_follow, engine_room) is due. Returns once the
+// head has written the logits and the pick (magma_fwd_queue_wait), its batch held for the next step
+// or engine_settle. The picks and logits are engine_step's, bit for bit (magma queuecheck). 0, or -1
+// with the reason printed, the queue's batches then dropped and the forward to be reset.
 static int engine_step_queued(engine *e, uint32_t token, uint32_t pos, uint32_t left) {
     char err[512] = "";
     const double t0 = now();
@@ -1383,7 +1495,8 @@ static int engine_step_queued(engine *e, uint32_t token, uint32_t pos, uint32_t 
         if (!rc) rc = magma_fwd_stream_status(e->f, err, sizeof err);
     }
     if (!rc && !b) {
-        if (engine_follow(e, 1) != 0) return -1;  // nothing in flight: no batch held or queued
+        // Nothing in flight: no batch held or queued.
+        if (engine_room(e, (uint64_t)pos + 1, 0) != 0 || engine_follow(e, 1) != 0) return -1;
         b = magma_batch_begin(e->gpu);
         if (!b) {
             fprintf(stderr, "out of memory\n");
@@ -1394,7 +1507,7 @@ static int engine_step_queued(engine *e, uint32_t token, uint32_t pos, uint32_t 
     // The deferred work reads the last logits: the head, which overwrites them, is committed after.
     const int rc_work = rc ? 0 : engine_deferred(e);
     if (!rc && !rc_work) rc = b ? magma_batch_commit(b, err, sizeof err) : -1;
-    if (!rc && !rc_work && left >= 2 && !follow_due(e) && magma_fwd_can_queue(e->f)) {
+    if (!rc && !rc_work && left >= 2 && !follow_due(e) && !room_due(e, (uint64_t)pos + 2) && magma_fwd_can_queue(e->f)) {
         next = magma_batch_begin(e->gpu);
         if (!next) {
             snprintf(err, sizeof err, "out of memory");
@@ -1426,7 +1539,7 @@ static int engine_step(engine *e, uint32_t token, uint32_t pos, int predict) {
     char err[512], end_err[512];
     if (engine_settle(e) != 0) return -1;
     const double t0 = now();
-    if (engine_follow(e, 1) != 0) return -1;
+    if (engine_room(e, (uint64_t)pos + 1, 0) != 0 || engine_follow(e, 1) != 0) return -1;
     const magma_experts_stats x0 = magma_experts_load_stats(e->x);
     magma_batch *b = magma_batch_begin(e->gpu);
     if (!b) {
@@ -1459,7 +1572,7 @@ static int engine_steps(engine *e, const uint32_t *tokens, uint32_t n, uint32_t 
     if (engine_settle(e) != 0) return -1;
     if (engine_deferred(e) != 0) return -1;  // the step overwrites the logits it reads
     const double t0 = now();
-    if (engine_follow(e, 1) != 0) return -1;
+    if (engine_room(e, (uint64_t)pos + n, 0) != 0 || engine_follow(e, 1) != 0) return -1;
     const magma_experts_stats x0 = magma_experts_load_stats(e->x);
     magma_batch *b = magma_batch_begin(e->gpu);
     if (!b) {
@@ -1833,7 +1946,7 @@ static int engine_prompt(engine *e, const uint32_t *tokens, uint32_t n, uint32_t
     char err[512];
     // Once for the whole prompt: its batches lend the cache's slots, and a cache that lends does
     // not change (magma_experts_resize).
-    if (engine_follow(e, 0) != 0) return -1;
+    if (engine_room(e, (uint64_t)pos + n, 0) != 0 || engine_follow(e, 0) != 0) return -1;
     const int rc = magma_fwd_prompt(e->f, tokens, n, pos, err, sizeof err);
     if (rc < 0) {
         fprintf(stderr, "a prompt of %u tokens at position %u: %s\n", n, pos, err);
@@ -5976,6 +6089,7 @@ static int serve_prompt(void *ctx, const uint32_t *tokens, uint32_t n, uint32_t 
 static int serve_step(void *ctx, const uint32_t *before, uint32_t token, uint32_t pos, uint32_t left) {
     return engine_advance(ctx, before, token, pos, left);
 }
+static int serve_room(void *ctx, uint32_t positions) { return engine_room(ctx, positions, 1); }
 static const float *serve_logits(void *ctx) { return engine_logits(ctx); }
 static void serve_top(void *ctx, uint32_t top) { magma_fwd_set_top(((engine *)ctx)->f, top); }
 static void serve_whole(void *ctx) {
@@ -6080,9 +6194,11 @@ static int cmd_serve(const char *path, const magma_args *a) {
     open_mtp = mtp;
     open_dflash = dflash;
     open_screen = 1;
+    open_grow = 1;
     engine e;
     open_fill = 0;
     const int opened = engine_open(&e, path, o.n_ctx);
+    open_grow = 0;
     open_step = 0;
     open_mtp = 0;
     open_dflash = NULL;
@@ -6110,7 +6226,7 @@ static int cmd_serve(const char *path, const magma_args *a) {
         return 1;
     }
     if (e.queue) printf("serve: each step's next forward encoded while the GPU runs it (--no-queue: after)\n");
-    const magma_serve_driver drv = {.prompt = serve_prompt, .step = serve_step, .logits = serve_logits,
+    const magma_serve_driver drv = {.room = serve_room, .prompt = serve_prompt, .step = serve_step, .logits = serve_logits,
                                     .finish = serve_finish, .settle = serve_settle, .keep = serve_keep,
                                     .rest = serve_rest, .top = serve_top, .whole = serve_whole, .ctx = &e};
     // The server holds the Mac awake a request at a time: between two the Mac may sleep.
@@ -6138,6 +6254,7 @@ static void use_engine_options(const magma_args *a) {
     no_follow_opt = magma_args_has(a, MAGMA_OPT_NO_FOLLOW);
     no_queue_opt = magma_args_has(a, MAGMA_OPT_NO_QUEUE);
     whole_head_opt = magma_args_has(a, MAGMA_OPT_WHOLE_HEAD);
+    whole_kv_opt = magma_args_has(a, MAGMA_OPT_WHOLE_KV);
     follow_wobble = (uint64_t)(magma_args_num(a, MAGMA_OPT_FOLLOW_WOBBLE) * 1e9);
     check_qsa = magma_args_has(a, MAGMA_OPT_CHECK_QSA);
     dense_attention = magma_args_has(a, MAGMA_OPT_DENSE_ATTENTION);

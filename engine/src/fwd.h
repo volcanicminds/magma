@@ -28,8 +28,20 @@ typedef struct magma_fwd magma_fwd;
 // 8-bit cache with its values at q4_0's 16 levels in the same blocks (a quality screen: the
 // 4-bit values' arithmetic through the 8-bit reads, no memory saved). NULL with the reason in err.
 enum { MAGMA_KV_F16 = 0, MAGMA_KV_Q8 = 1, MAGMA_KV_V4 = 2 };
+// kv_first: the positions the KV cache has room for at first (magma_fwd_kv_resize), 0 the whole context.
 magma_fwd *magma_fwd_new(magma_gpu *gpu, const magma_model *m, const magma_weights *w, magma_experts *x, uint32_t n_ctx,
-                     int kv_q8, char *err, size_t err_len);
+                     uint32_t kv_first, int kv_q8, char *err, size_t err_len);
+// The context the forward was made with.
+uint32_t magma_fwd_n_ctx(const magma_fwd *f);
+// The positions the KV cache has room for now, n_ctx at most: a token or a prompt past them is
+// refused.
+uint32_t magma_fwd_kv_room(const magma_fwd *f);
+// The bytes, of magma_fwd_bytes, of one sequence's KV cache with room for positions.
+uint64_t magma_fwd_kv_bytes(const magma_fwd *f, uint32_t positions);
+// Gives the KV cache room for positions, up to the whole context, its cells kept: more takes new
+// memory, fewer gives it back to the system. With no batch in flight, one sequence, and not under
+// the positions held. 0, or -1 with the reason in err; a refusal to grow changes nothing.
+int magma_fwd_kv_resize(magma_fwd *f, uint32_t positions, char *err, size_t err_len);
 // The forward's KV cache format, MAGMA_KV_F16, _Q8 or _V4: nonzero when the cache is at 8 bits.
 int magma_fwd_kv_q8(const magma_fwd *f);
 // Hands the forward its experts, once: with a cache that holds only part of them the forward

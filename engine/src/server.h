@@ -54,6 +54,11 @@ typedef struct {
 // the forward's stop check (magma_fwd_set_stop) ended it early, the forward then holding the tokens
 // before magma_fwd_position.
 typedef struct {
+    // room, twice at a request's start with its prompt's length: before the slot's tokens or a state
+    // from the disk are taken up, so what is read has its cells, and after, when a prompt much
+    // shorter than the slot's last conversation can give memory back. 0, or -1 with the reason
+    // printed. NULL when the forward holds its whole context from the start.
+    int (*room)(void *ctx, uint32_t positions);
     int (*prompt)(void *ctx, const uint32_t *tokens, uint32_t n, uint32_t pos);
     int (*step)(void *ctx, const uint32_t *before, uint32_t token, uint32_t pos, uint32_t left);
     const float *(*logits)(void *ctx);

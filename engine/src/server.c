@@ -1103,10 +1103,17 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
     // A rested model's dropped weights are read back here, inside the wait for the first token.
     keep_warm(s);
     a.n_prompt = n_ids;
+    int roomed = !s->drv->room || s->drv->room(s->drv->ctx, (uint32_t)n_ids) == 0;
     prompt_start how;
     const size_t start = prompt_begin(s, ids, n_ids, q.cache_prompt, &how);
+    if (roomed && s->drv->room) roomed = s->drv->room(s->drv->ctx, (uint32_t)n_ids) == 0;
     t_begun = now_s();
     a.n_cached = start;
+    if (!roomed) {
+        s->failed = 1;
+        fail = "the forward failed";
+        goto failed;
+    }
     // start < n_ids (prompt_begin), so the run after the checkpoint is never empty.
     const size_t save_at = n_ids > CHECKPOINT_BACK && n_ids - CHECKPOINT_BACK > start ? n_ids - CHECKPOINT_BACK : start;
     // With states on disk, the leading system messages' state too when no file holds it: the

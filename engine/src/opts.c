@@ -218,6 +218,10 @@ const magma_opt_def magma_opts[MAGMA_OPT_COUNT] = {
                               "the fast mode multiplies every row of the output head, instead of only those that can "
                               "hold the best logits",
                               NULL},
+    [MAGMA_OPT_WHOLE_KV] = {"--whole-kv", NULL, MAGMA_T_FLAG, 0, SERVED, 0, 0, 0, 0, NULL, NULL, DIAG, NULL,
+                            "the whole context's memory reserved from the start, instead of growing with the "
+                            "conversation while the expert cache uses the rest",
+                            NULL},
     [MAGMA_OPT_NO_QUEUE] = {"--no-queue", NULL, MAGMA_T_FLAG, 0, SERVED | B(GENERATE), 0, 0, 0, 0, NULL, NULL, DIAG,
                             NULL,
                             "each one-token step encoded after the last one's pick, instead "
