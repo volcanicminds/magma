@@ -581,6 +581,7 @@ typedef struct {
     uint32_t draft;
     mtp_stats st;
     step_stats steps;
+    magma_headscreen *screen;  // the output head's codes (open_screen), or NULL
     // The DFlash 2 drafter (open_dflash), fed by the forward's captures, or NULL. When pending, the
     // last verify step's df_rows tokens: the anchor, then the drafted ones (engine_advance_dflash).
     magma_dflash *df;
@@ -691,6 +692,10 @@ static uint32_t open_seqs;
 // The DFlash 2 drafter's file engine_open opens beside the forward, its bytes in the
 // budget's fixed part, for generate's and serve's drafter (engine_drafter); NULL for none.
 static const char *open_dflash;
+// 1: engine_open makes the output head's codes in the fast mode (engine_screen_open), for generate
+// and serve, which read the best few logits of a row; unless --whole-head.
+static int open_screen;
+static int whole_head_opt;
 // 1: engine_open fills a cache that streams with whole layers (magma_experts_fill); serve sets 0, as
 // it fills after its listen (uses_warm in server.c).
 static int open_fill = 1;
@@ -834,6 +839,7 @@ static void engine_close(engine *e) {
     t[0] = now();
     magma_fwd_free(e->f);
     magma_dflash_close(e->df);
+    magma_headscreen_free(e->screen);
     t[1] = now();
     magma_experts_free(e->x);
     t[2] = now();
@@ -859,11 +865,13 @@ static int engine_budget(engine *e, const char *path, const magma_profile *prof,
     // counts the default.
     const magma_profile_cache *c = magma_profile_find_cache(prof, path);
     const uint64_t weights = magma_weights_bytes(&e->w), fwd = magma_fwd_bytes(e->f),
-                   drafter = e->df ? magma_dflash_bytes(e->df) : 0, overhead = magma_budget_overhead(c),
-                   fixed = weights + fwd + drafter + overhead, experts = magma_expert_total(&e->m),
+                   drafter = e->df ? magma_dflash_bytes(e->df) : 0,
+                   screen = e->screen ? magma_headscreen_bytes(e->screen) : 0, overhead = magma_budget_overhead(c),
+                   fixed = weights + fwd + drafter + screen + overhead, experts = magma_expert_total(&e->m),
                    lend = magma_fwd_prompt_bytes(e->f);
-    char drafter_part[48] = "";
+    char drafter_part[48] = "", screen_part[48] = "";
     if (e->df) snprintf(drafter_part, sizeof drafter_part, ", drafter %.2f", drafter / 1e9);
+    if (e->screen) snprintf(screen_part, sizeof screen_part, ", output head's codes %.2f", screen / 1e9);
     uint64_t cache_floor;
     if (magma_experts_floor(&e->m, lend, &cache_floor, err, err_len) != 0) return -1;
     magma_budget b;
@@ -880,10 +888,10 @@ static int engine_budget(engine *e, const char *path, const magma_profile *prof,
                  b.all ? " with the prompt's scratch of %.2f" : "; the prompt's scratch of %.2f GB lent by the cache",
                  lend / 1e9);
     fprintf(stderr, "memory: %s budget %.2f GB%s; fixed part %.2f GB (weights but the routed experts %.2f, forward "
-            "%.2f%s%s, GPU overhead %.2f with a margin of %.2f for its spread%s); expert cache %.2f GB of %.2f GB%s%s",
+            "%.2f%s%s%s, GPU overhead %.2f with a margin of %.2f for its spread%s); expert cache %.2f GB of %.2f GB%s%s",
             budget_mode_name(budget_opt.mode), b.budget / 1e9, b.capped ? " (lowered to Metal's working set)" : "",
             (fixed + b.held) / 1e9, weights / 1e9, (fwd + b.held) / 1e9, b.all ? lend_part : "", drafter_part,
-            overhead / 1e9, MAGMA_OVERHEAD_SPREAD / 1e9, c ? "" : ", a default as this model's is unmeasured",
+            screen_part, overhead / 1e9, MAGMA_OVERHEAD_SPREAD / 1e9, c ? "" : ", a default as this model's is unmeasured",
             b.cache / 1e9, experts / 1e9, b.all ? ", every expert" : "", b.all ? "" : lend_part);
     if (c)
         fprintf(stderr, "; this model's recommended cache %.2f GB, minimum %.2f GB", c->recommended / 1e9,
@@ -1072,6 +1080,16 @@ static int engine_dflash_open(engine *e, char *err, size_t err_len) {
     return magma_fwd_set_dflash(e->f, e->df, err, err_len);
 }
 
+// The output head's codes on the forward (open_screen), when the head can have them: their bytes go
+// in the budget's fixed part. The head stays whole until magma_fwd_set_top. 0, or -1 with the reason
+// in err.
+static int engine_screen_open(engine *e, char *err, size_t err_len) {
+    if (!open_screen || !fast_opt || whole_head_opt || !magma_headscreen_has(&e->m)) return 0;
+    if (!(e->screen = magma_headscreen_new(e->gpu, &e->m, magma_fwd_output_arg(e->f), err, err_len))) return -1;
+    magma_fwd_set_screen(e->f, e->screen);
+    return 0;
+}
+
 // The DFlash 2 drafter generate and serve draft with: --dflash's file, else the
 // file named as the model with .dflash added when it sits beside it (a link to the drafter does),
 // unless --no-draft or another draft (--mtp, --draft) is asked; NULL for none, said on stdout after
@@ -1193,7 +1211,8 @@ static int engine_open(engine *e, const char *path, uint32_t n_ctx) {
             // Before the budget, which counts the mask rows dense mode adds (magma_fwd_bytes).
             (!dense_attention || magma_fwd_set_dense(e->f, 1, err, sizeof err) == 0) &&
             engine_plan_check(e, n_ctx, prof.gpu_max_buffer_bytes, err, sizeof err) == 0 &&
-            (!open_dflash || engine_dflash_open(e, err, sizeof err) == 0) && (t_fwd = now(), 1) &&
+            (!open_dflash || engine_dflash_open(e, err, sizeof err) == 0) &&
+            engine_screen_open(e, err, sizeof err) == 0 && (t_fwd = now(), 1) &&
             engine_budget(e, path, &prof, fill_threads, err, sizeof err) == 0 &&
             magma_fwd_set_experts(e->f, e->x, err, sizeof err) == 0 &&
             (!cache_pauses || magma_fwd_stream(e->f, err, sizeof err) == 0)) {
@@ -1210,6 +1229,9 @@ static int engine_open(engine *e, const char *path, uint32_t n_ctx) {
             fprintf(stderr, fast_opt ? "fast mode: dense products of IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0 and BF16 through the "
                                        "register tile\n"
                                      : "exact mode: every pick plain decoding's\n");
+            if (e->screen)
+                fprintf(stderr, "output head: only the rows that can hold the best logits multiplied, told by 1-bit codes "
+                                "of %.2f GB (--whole-head: every row)\n", magma_headscreen_bytes(e->screen) / 1e9);
             if (ahead_opt >= 0) magma_fwd_set_ahead(e->f, (uint32_t)ahead_opt);
             if (ahead_wide_opt >= 0) magma_fwd_set_ahead_wide(e->f, (uint32_t)ahead_wide_opt);
             if (pause_spin_set) {
@@ -1392,6 +1414,7 @@ static int engine_step_queued(engine *e, uint32_t token, uint32_t pos, uint32_t 
     }
     e->held = b;
     e->queue_b = next;
+    magma_fwd_head_settle(e->f, 1);  // the queued forward's head is not committed yet
     wired_sample(e);
     steps_count(e, 1, t0, &x0);
     return 0;
@@ -1420,6 +1443,7 @@ static int engine_step(engine *e, uint32_t token, uint32_t pos, int predict) {
         fprintf(stderr, "position %u: %s\n", pos, rc || !rc_end ? err : end_err);
         return -1;
     }
+    magma_fwd_head_settle(e->f, 1);
     if (qsa_check && magma_qsa_check_step(qsa_check, e->f, pos, err, sizeof err) != 0) {
         fprintf(stderr, "sparse attention check: %s\n", err);
         return -1;
@@ -1448,6 +1472,7 @@ static int engine_steps(engine *e, const uint32_t *tokens, uint32_t n, uint32_t 
         fprintf(stderr, "a step of %u tokens at position %u: %s\n", n, pos, rc || !rc_end ? err : end_err);
         return -1;
     }
+    magma_fwd_head_settle(e->f, n);
     wired_sample(e);
     steps_count(e, n, t0, &x0);
     return 0;
@@ -1814,6 +1839,7 @@ static int engine_prompt(engine *e, const uint32_t *tokens, uint32_t n, uint32_t
         fprintf(stderr, "a prompt of %u tokens at position %u: %s\n", n, pos, err);
         return -1;
     }
+    if (rc == 0) magma_fwd_head_settle(e->f, 1);
     wired_sample(e);
     return rc;  // 1: stopped by the forward's check (magma_fwd_set_stop)
 }
@@ -2347,8 +2373,10 @@ static void top2_sum(void *ctx, size_t c) {
 // returns the first index of the maximum), and their probabilities. It runs after every token
 // `generate` prints, so it is vectorized and its sum spread over the cores: 0.15 ms over Qwen4's
 // 248,320 logits against 1.47 for the plain loop, the same ids and printed probabilities on 3,000
-// cases with ties. 0, or -1 for a vocabulary under 2
-// tokens or over TOP2_MAX_CHUNKS chunks.
+// cases with ties. With the output head screened for the pick alone, the pick's logit is exact, the
+// runner-up's too unless it is far below (some 5 error sizes, 7 logits), and the sum takes the other
+// rows' estimates: over 512 tokens the printed probabilities moved by 0.0053 at most, 0.0001 on
+// average. 0, or -1 for a vocabulary under 2 tokens or over TOP2_MAX_CHUNKS chunks.
 static int top2(const float *logits, uint32_t n, uint32_t id[2], double p[2]) {
     const uint32_t nc = (n + TOP2_CHUNK - 1) / TOP2_CHUNK;
     if (n < 2 || nc > TOP2_MAX_CHUNKS) return -1;
@@ -2655,11 +2683,15 @@ static int cmd_generate(const char *path, uint32_t ctx, uint32_t n_gen, uint32_t
     open_step = dflash ? MAGMA_DF_BLOCK : draft || mtp ? (mtp ? MAGMA_FWD_MTP_STEP : draft + 1) : 0;
     open_mtp = mtp;
     open_dflash = dflash;
+    open_screen = 1;
     engine e;
     const int opened = engine_open(&e, path, ctx);
     open_step = 0;
     open_mtp = 0;
     open_dflash = NULL;
+    open_screen = 0;
+    // The pick alone: a floor low enough for every runner-up print_pick prints lists many more rows.
+    if (opened == 0) magma_fwd_set_top(e.f, 1);
     if (opened != 0) {
         free(hist);
         free(forced);
@@ -5945,6 +5977,11 @@ static int serve_step(void *ctx, const uint32_t *before, uint32_t token, uint32_
     return engine_advance(ctx, before, token, pos, left);
 }
 static const float *serve_logits(void *ctx) { return engine_logits(ctx); }
+static void serve_top(void *ctx, uint32_t top) { magma_fwd_set_top(((engine *)ctx)->f, top); }
+static void serve_whole(void *ctx) {
+    const engine *e = ctx;
+    magma_fwd_head_whole(e->f, e->row);
+}
 static int serve_settle(void *ctx, uint32_t token) {
     engine *e = ctx;
     if (!e->queue_b) return engine_settle(e) ? -1 : 0;
@@ -6037,17 +6074,19 @@ static int cmd_serve(const char *path, const magma_args *a) {
     const float mtp_floor = (float)magma_args_num(a, MAGMA_OPT_MTP_FLOOR);
     const char *dflash = engine_drafter(a, path, "serve: ");
     // The MTP step's states and the MTP layer go in the budget's fixed part (engine_open); magma
-    // wizard plans the same (wizard_plan). The DFlash drafter and its 8-row step too, which the
-    // wizard does not plan.
+    // wizard plans the same (wizard_plan). The DFlash drafter, its 8-row step and the output head's
+    // codes too, which the wizard does not plan.
     open_step = dflash ? MAGMA_DF_BLOCK : mtp ? MAGMA_FWD_MTP_STEP : 0;
     open_mtp = mtp;
     open_dflash = dflash;
+    open_screen = 1;
     engine e;
     open_fill = 0;
     const int opened = engine_open(&e, path, o.n_ctx);
     open_step = 0;
     open_mtp = 0;
     open_dflash = NULL;
+    open_screen = 0;
     open_fill = 1;
     if (opened != 0) return 1;
     if (e.df)
@@ -6073,7 +6112,7 @@ static int cmd_serve(const char *path, const magma_args *a) {
     if (e.queue) printf("serve: each step's next forward encoded while the GPU runs it (--no-queue: after)\n");
     const magma_serve_driver drv = {.prompt = serve_prompt, .step = serve_step, .logits = serve_logits,
                                     .finish = serve_finish, .settle = serve_settle, .keep = serve_keep,
-                                    .rest = serve_rest, .ctx = &e};
+                                    .rest = serve_rest, .top = serve_top, .whole = serve_whole, .ctx = &e};
     // The server holds the Mac awake a request at a time: between two the Mac may sleep.
     magma_awake_end();
     const int rc = magma_serve(&o, &e.m.gguf, e.f, &drv);
@@ -6098,6 +6137,7 @@ static void use_engine_options(const magma_args *a) {
     fast_opt = magma_args_has(a, MAGMA_OPT_FAST);
     no_follow_opt = magma_args_has(a, MAGMA_OPT_NO_FOLLOW);
     no_queue_opt = magma_args_has(a, MAGMA_OPT_NO_QUEUE);
+    whole_head_opt = magma_args_has(a, MAGMA_OPT_WHOLE_HEAD);
     follow_wobble = (uint64_t)(magma_args_num(a, MAGMA_OPT_FOLLOW_WOBBLE) * 1e9);
     check_qsa = magma_args_has(a, MAGMA_OPT_CHECK_QSA);
     dense_attention = magma_args_has(a, MAGMA_OPT_DENSE_ATTENTION);

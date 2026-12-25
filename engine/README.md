@@ -22,6 +22,7 @@ Run the binary where the Metal GPU is visible: a sandbox that hides the device m
 | `setup.c`, `models.c`, `wizard.c`, `ask.c`, `paths.c`, `fileio.c` | `magma setup` and `uninstall`, the map of the user's models, the settings wizard, their questions, the folders, the small files kept in them |
 | `gguf.c`, `model.c`, `weights.c` | the GGUF reader, the models' tensors, the weights handed to Metal without copies |
 | `fwd.c`, `kernels.c`, `gpu.m` | the GPU forward, the kernels' dispatches, the Metal interface |
+| `headscreen.c` | the fast mode's output head: 1-bit codes of its rows tell which can hold the best logits, and only those are multiplied |
 | `experts.c`, `cache.c`, `budget.c` | the expert weights and their cache, the memory budget |
 | `benchmark.c` | `magma benchmark`: a model measured on this Mac, and its report, published only after the user's ok |
 | `profile.c`, `hwprobe.c`, `syscheck.c` | the Mac's hardware profile and the checks made before a model loads |
@@ -34,7 +35,7 @@ Run the binary where the Metal GPU is visible: a sandbox that hides the device m
 | `realign.c`, `dfconvert.c`, `aheadfit.c` | a model's copy aligned to 4 KiB, a DFlash 2 drafter's checkpoint converted to the GGUF magma reads, the read-ahead's matrices fitted on a text |
 | `selftest.c`, `kcheck.c`, `kld.c`, `qsacheck.c` | the checks |
 
-`text/` holds the text `magma ahead` reads. In `kernels/`, the files named `ggml*` hold kernels taken from llama.cpp, `rtile.metal` holds the register tile of the fast mode, `dflash.metal` the drafter's kernels and `ops.metal` the smaller kernels of the engine's own. The headers are shared between the C code and the kernels.
+`text/` holds the text `magma ahead` reads. In `kernels/`, the files named `ggml*` hold kernels taken from llama.cpp, `rtile.metal` holds the register tile of the fast mode, `headscreen.metal` its output head's, `dflash.metal` the drafter's kernels and `ops.metal` the smaller kernels of the engine's own. The headers are shared between the C code and the kernels.
 
 ## Checks
 

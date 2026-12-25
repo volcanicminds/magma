@@ -12,6 +12,7 @@
 #include "dflash.h"
 #include "experts.h"
 #include "gpu.h"
+#include "headscreen.h"
 #include "model.h"
 #include "weights.h"
 
@@ -162,6 +163,19 @@ int magma_fwd_set_dflash(magma_fwd *f, magma_dflash *d, char *err, size_t err_le
 void magma_fwd_set_stop(magma_fwd *f, int (*stop)(void *ctx), void *ctx);
 // The bound output head (output.weight), which the drafter reads.
 magma_arg magma_fwd_output_arg(const magma_fwd *f);
+// The output head behind its codes (headscreen.h): with s set, the caller's, and top not 0, the head
+// of a token, a step or a prompt gives exact only the best top logits of each row, its pick among
+// them, the others exact or lower estimates. NULL unsets it. Top 0, the default, or past
+// MAGMA_HEADSCREEN_MAX_TOP is the whole head. Neither is called with a forward encoded and not
+// waited for, queued ones included.
+void magma_fwd_set_screen(magma_fwd *f, magma_headscreen *s);
+void magma_fwd_set_top(magma_fwd *f, uint32_t top);
+// To be called once the batch of a forward of n_tok tokens has run (a prompt: 1), before its logits
+// or picks are read: the rows the screen could not tell are made again whole. Nothing without one.
+void magma_fwd_head_settle(magma_fwd *f, uint32_t n_tok);
+// Every logit of the last forward made on the CPU, over the screen's: magma_fwd_logits's with row -1,
+// else magma_fwd_step_logits's of that row. Nothing when the head was whole.
+void magma_fwd_head_whole(magma_fwd *f, int row);
 // The position magma_fwd_token encodes next: the positions it encoded since creation, the last
 // reset or the last restore.
 uint32_t magma_fwd_position(const magma_fwd *f);

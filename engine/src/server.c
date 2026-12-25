@@ -1118,6 +1118,8 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
     }
     s->sys_pos = 0;
     s->ck_new = 0;
+    // The sampler's first cut (magma_sample): the best token at temperature 0, else top-k's.
+    s->drv->top(s->drv->ctx, q.smp.temp <= 0 ? 1 : q.smp.top_k > 0 ? (uint32_t)q.smp.top_k : 0);
     const size_t cut[3] = {sys_at, save_at, n_ids};
     for (int run = 0; run < 3; run++) {
         const size_t from = run ? cut[run - 1] : start, to = cut[run];
@@ -1198,6 +1200,7 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
                     fail = "the tool-call grammar allows no token";
                     goto failed;
                 }
+                s->drv->whole(s->drv->ctx);  // the allowed tokens may all lie past the best few
                 id = magma_sample(&q.smp, &rng, logits, s->n_vocab, allow_mask, s->mask, s->cand);
             }
         }

@@ -7,12 +7,14 @@
 #include <time.h>
 
 #include "fwd.h"
+#include "headscreen.h"
 #include "kargs.h"
 #include "kernels.h"
 #include "model.h"
 #include "paths.h"
 #include "quant.h"
 #include "ref.h"
+#include "sampler.h"
 #include "weights.h"
 
 #define TOL MAGMA_CHECK_TOL
@@ -2949,6 +2951,125 @@ out:
     magma_buf_free(s);
 }
 
+// The output head behind its codes (headscreen.h) against the whole product, bit for bit: the best
+// 1, 2, 20 and MAGMA_HEADSCREEN_MAX_TOP scores and the pick of 1 to MAGMA_MVTIME_MAX_TOK inputs, each
+// made of a few of the head's rows, as an input that points to some tokens. Every case at the error
+// sizes of the best alone, which leave no misses: fewer (magma_headscreen_eps) would add their own.
+// Controls: with no error allowed the screen must miss some of the best; an input not of numbers and
+// a list that overflows must both be found and made again.
+#define SCREEN_GROUPS 8
+#define SCREEN_BEST_STRIDE 16
+static void check_headscreen(kc *c) {
+    const magma_tensor *O = c->m->output;
+    const uint32_t V = c->m->hp.n_vocab, H = c->m->hp.n_embd;
+    const uint64_t half = (uint64_t)MAGMA_MVTIME_MAX_TOK * V;
+    if (!magma_headscreen_has(c->m)) {
+        printf("     the output head has no 1-bit codes (%s rows of %u values)\n", magma_type_name(O->type), H);
+        return;
+    }
+    static const uint32_t tops[] = {1, 2, 20, MAGMA_HEADSCREEN_MAX_TOP};
+    const double t0 = now();
+    magma_arg w;
+    magma_headscreen *h = NULL;
+    if (tensor_arg(c, O, &w) != 0 || 2 * half > BY_LEN || !(h = magma_headscreen_new(c->gpu, c->m, w, c->err, sizeof c->err))) {
+        fail(c, "output head's codes");
+        return;
+    }
+    printf("     the output head's codes: %.3f GB, made in %.0f ms\n", magma_headscreen_bytes(h) / 1e9, 1e3 * (now() - t0));
+    float *x = magma_buf_ptr(c->bx), *whole = magma_buf_ptr(c->by), *got = whole + half;
+    uint8_t *best = magma_buf_ptr(c->ids);
+    float row[MAGMA_REF_MAX_ROW], want_v[MAGMA_HEADSCREEN_MAX_TOP], got_v[MAGMA_HEADSCREEN_MAX_TOP];
+    uint32_t want_id[MAGMA_HEADSCREEN_MAX_TOP], got_id[MAGMA_HEADSCREEN_MAX_TOP];
+    char what[128];
+    // The last case is the control: the best 20 with no error allowed.
+    for (uint32_t k = 0; k <= sizeof tops / sizeof tops[0]; k++) {
+        const int control = k == sizeof tops / sizeof tops[0];
+        const uint32_t top = control ? 20 : tops[k];
+        uint64_t n_diff = 0, n = 0, listed = 0, inputs = 0;
+        uint32_t again = 0;
+        for (uint32_t g = 0; g < SCREEN_GROUPS; g++)
+            for (uint32_t n_tok = 1; n_tok <= MAGMA_MVTIME_MAX_TOK; n_tok++) {
+                fill(x, (uint64_t)n_tok * H, 0.002f);
+                for (uint32_t t = 0; t < n_tok; t++)
+                    for (uint32_t j = 0; j < 6; j++) {
+                        if (magma_dequant(O->type, magma_tensor_data(c->m, O) + rand_below(V) * magma_tensor_row_bytes(O),
+                                          row, H) != 0) {
+                            ref_refused(c, "output head's codes");
+                            goto done;
+                        }
+                        for (uint32_t i = 0; i < H; i++) x[t * H + i] += row[i] / (float)(j + 1);
+                    }
+                magma_batch *b = begin(c);
+                int rc = b ? magma_k_matvec_n(b, O->type, H, V, n_tok, w, at(c->bx, 0), at(c->by, 0), c->err, sizeof c->err)
+                           : -1;
+                if (rc == 0)
+                    rc = magma_headscreen_encode(h, b, n_tok, top, control ? 0 : magma_headscreen_eps(1), at(c->bx, 0),
+                                                 at(c->by, half * sizeof(float)), at(c->ids, 0), SCREEN_BEST_STRIDE, c->err,
+                                                 sizeof c->err);
+                double ms;
+                if (!b || finish(c, b, rc, &ms) != 0) {
+                    fail(c, "output head's codes");
+                    goto done;
+                }
+                listed += magma_headscreen_listed(h);
+                inputs += n_tok;
+                again += magma_headscreen_settle(h, n_tok, x, got, best, SCREEN_BEST_STRIDE);
+                for (uint32_t t = 0; t < n_tok; t++) {
+                    const float *a = whole + (uint64_t)t * V, *s = got + (uint64_t)t * V;
+                    magma_top_scan(a, V, 0, top, 0, want_v, want_id);
+                    magma_top_scan(s, V, 0, top, 0, got_v, got_id);
+                    uint32_t pick;
+                    memcpy(&pick, best + t * SCREEN_BEST_STRIDE, sizeof pick);
+                    for (uint32_t i = 0; i < top; i++)
+                        n_diff += want_id[i] != got_id[i] || memcmp(&want_v[i], &got_v[i], sizeof(float)) != 0;
+                    n_diff += pick != want_id[0];
+                    n += top + 1;
+                }
+            }
+        snprintf(what, sizeof what, control ? "control: the best %u with no error allowed" : "output head's best %u by its codes",
+                 top);
+        report_exact(c, what, n_diff, n, control);
+        printf("     %.0f rows of %u multiplied an input, %u inputs whole\n", (double)listed / (double)inputs, V, again);
+    }
+    // The whole product on the CPU, and the two cases settle is there for.
+    magma_headscreen_whole(h, x, got);
+    report(c, "output head on the CPU", magma_rel_err(got, whole, V), -1, -1, 0);
+    for (int k = 0; k < 2; k++) {
+        const uint32_t n_tok = MAGMA_MVTIME_MAX_TOK;
+        if (k == 0) x[H + 5] = NAN;
+        magma_batch *b = begin(c);
+        const int rc = b ? magma_headscreen_encode(h, b, n_tok, 1, k ? 1e6f : magma_headscreen_eps(1), at(c->bx, 0),
+                                                   at(c->by, half * sizeof(float)), at(c->ids, 0), SCREEN_BEST_STRIDE, c->err,
+                                                   sizeof c->err)
+                         : -1;
+        double ms;
+        if (!b || finish(c, b, rc, &ms) != 0) {
+            fail(c, "output head's codes");
+            goto done;
+        }
+        const uint32_t again = magma_headscreen_settle(h, n_tok, x, got, best, SCREEN_BEST_STRIDE);
+        uint64_t n_diff = k ? again != n_tok : again == 0;
+        for (uint32_t t = 0; t < n_tok; t++) {
+            uint32_t pick;
+            memcpy(&pick, best + t * SCREEN_BEST_STRIDE, sizeof pick);
+            if (k == 0 && t == 1) n_diff += pick != magma_argmax(got + (uint64_t)t * V, V);
+            else n_diff += pick != magma_argmax(whole + (uint64_t)t * V, V);
+        }
+        snprintf(what, sizeof what, k ? "output head's list overflows: %u inputs whole" : "output head's input not a number: %u whole", again);
+        report_exact(c, what, n_diff, n_tok + 1, 0);
+        x[H + 5] = 0;
+        if (k == 0) {  // the input that held the NaN, now with a number, for the next case
+            magma_batch *b2 = begin(c);
+            const int rc2 = b2 ? magma_k_matvec_n(b2, O->type, H, V, n_tok, w, at(c->bx, 0), at(c->by, 0), c->err, sizeof c->err) : -1;
+            if (!b2 || finish(c, b2, rc2, &ms) != 0) {
+                fail(c, "output head's codes");
+                goto done;
+            }
+        }
+    }
+done:
+    magma_headscreen_free(h);
+}
 
 static void run(kc *c) {
     const magma_model *m = c->m;
@@ -2981,6 +3102,7 @@ static void run(kc *c) {
         snprintf(what, sizeof what, "control: output row %llu of %llu off by 2e-3 RMS",
                  (unsigned long long)(nrows / 3), (unsigned long long)nrows);
         report(c, what, magma_rel_err(y, c->ref, nrows), -1, -1, 1);
+        check_headscreen(c);
     }
     {
         const magma_tensor *mats[MAX_LAYER_MATS];

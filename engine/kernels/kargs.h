@@ -737,4 +737,34 @@ typedef struct {
     int32_t n;
 } magma_kargs_had128;
 
+// The output head behind 1-bit codes (headscreen.metal): nt inputs of MAGMA_HS_DIM values, the best
+// kth scores of each wanted exact. The rows go in n_chunk chunks of MAGMA_HS_CHUNK, a seed is the
+// best estimate of per_seed of them; the list holds cap rows, an input's pick goes at best_stride
+// int32s from the last one's, and eps is the error sizes a row's estimate is raised by.
+#define MAGMA_HS_DIM 2048
+#define MAGMA_HS_BITS 4         // of a rounded input's value, the sign's included
+#define MAGMA_HS_ROUNDS 3       // of signs and a Hadamard transform, the rotation
+#define MAGMA_HS_CHUNK 256      // headscreen_scan's threadgroup
+#define MAGMA_HS_MAX_CHUNKS 1024  // headscreen_floor's threadgroup, a thread a seed
+#define FC_HEADSCREEN_NT 1700
+typedef struct {
+    int32_t n_vocab;
+    int32_t nt;
+    int32_t kth;
+    int32_t n_chunk;
+    int32_t n_seed;
+    int32_t per_seed;
+    int32_t cap;
+    int32_t best_stride;
+    float   eps;
+} magma_kargs_headscreen;
+
+// A rounded input: a row's estimate is (step2 * the values under the row's code's ones - sum) *
+// the row's scale + base, the mean row's score; add times the row's err raises it by eps error
+// sizes. The values as bit planes, the last the sign's.
+typedef struct {
+    float    step2, base, add, sum;
+    uint32_t planes[MAGMA_HS_BITS][MAGMA_HS_DIM/32];
+} magma_hs_query;
+
 #endif

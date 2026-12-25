@@ -63,6 +63,11 @@ typedef struct {
     // before finish: 1 when a forward took it, the forward then holding token too, 0 when none
     // waited, -1 with the reason printed. NULL when no step queues.
     int (*settle)(void *ctx, uint32_t token);
+    // top, before a request's prompt: only its best top logits of each row need be exact from there
+    // on, the others exact or lower (0: all of them). whole then makes exact every logit logits
+    // gave last, for a pick among fewer tokens than all.
+    void (*top)(void *ctx, uint32_t top);
+    void (*whole)(void *ctx);
     // With --keep-warm: keep locks the weights and the expert cache in memory, the
     // weights read back at once if the system dropped them, the cache refilled by the prompts after
     // a rest; rest unlocks them and gives the expert cache back to the system. The server keeps them

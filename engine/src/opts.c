@@ -213,6 +213,11 @@ const magma_opt_def magma_opts[MAGMA_OPT_COUNT] = {
                           "unset, the file named as the model with .dflash added when it sits beside it (a link to "
                           "the drafter does), unless --no-draft, --mtp or --draft",
                           NULL},
+    [MAGMA_OPT_WHOLE_HEAD] = {"--whole-head", NULL, MAGMA_T_FLAG, 0, SERVED | B(GENERATE), 0, 0, 0, 0, NULL, NULL, DIAG,
+                              NULL,
+                              "the fast mode multiplies every row of the output head, instead of only those that can "
+                              "hold the best logits",
+                              NULL},
     [MAGMA_OPT_NO_QUEUE] = {"--no-queue", NULL, MAGMA_T_FLAG, 0, SERVED | B(GENERATE), 0, 0, 0, 0, NULL, NULL, DIAG,
                             NULL,
                             "each one-token step encoded after the last one's pick, instead "

@@ -211,6 +211,8 @@ struct magma_fwd {
     ffn_layer ff[MAGMA_MAX_LAYER_SLOTS];  // the MTP layer at n_layer
     magma_arg output_norm, output;
     magma_dflash *df;  // the drafter fed by the forward (magma_fwd_set_dflash), or NULL
+    magma_headscreen *screen;  // the head's codes (magma_fwd_set_screen), or NULL
+    uint32_t top;              // the logits of a row the head gives exact with them, 0 for all
     int (*stop)(void *ctx);  // the prompt's check between micro-batches (magma_fwd_set_stop), or NULL
     void *stop_ctx;
     // qwen4exp (q4): the residual is hc streams of n_embd floats, res_len in all; each block sits
@@ -1803,6 +1805,10 @@ magma_arg magma_fwd_output_arg(const magma_fwd *f) {
     return f->output;
 }
 
+void magma_fwd_set_screen(magma_fwd *f, magma_headscreen *s) { f->screen = s; }
+
+void magma_fwd_set_top(magma_fwd *f, uint32_t top) { f->top = top <= MAGMA_HEADSCREEN_MAX_TOP ? top : 0; }
+
 // Guard: a queued forward awaiting its token holds the next position and the forward's buffers, so
 // nothing else may encode, save or restore until magma_fwd_queue_feed or magma_fwd_queue_abort.
 static int queue_idle(const magma_fwd *f, char *err, size_t err_len) {
@@ -3321,13 +3327,45 @@ int magma_fwd_layer(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uin
     return layer(f, b, il, pos, token, &r, x, predict, 0, err, err_len);
 }
 
+static int screened(const magma_fwd *f) { return f->screen && f->top; }
+
+// The head's logits of nt normed inputs and each one's greedy pick, ALIGN bytes apart at best; part
+// the argmax's scratch, stride bytes a token.
+static int head_logits(const magma_fwd *f, magma_batch *b, uint32_t nt, magma_arg normed, magma_arg logits, magma_arg part,
+                       uint64_t stride, magma_arg best, char *err, size_t err_len) {
+    const uint32_t n_vocab = f->m->hp.n_vocab;
+    if (screened(f))
+        return magma_headscreen_encode(f->screen, b, nt, f->top, magma_headscreen_eps(f->top), normed, logits, best, ALIGN,
+                                       err, err_len);
+    if (matvec_n(f, b, f->m->output, f->output, nt, normed, logits, err, err_len)) return -1;
+    for (uint32_t t = 0; t < nt; t++)
+        if (magma_k_argmax(b, n_vocab, arg_at(logits, (uint64_t)t * n_vocab * sizeof(float)), arg_at(part, t * stride),
+                         arg_at(best, t * ALIGN), err, err_len))
+            return -1;
+    return 0;
+}
+
+void magma_fwd_head_settle(magma_fwd *f, uint32_t n_tok) {
+    if (!screened(f)) return;
+    const fwd_rows r = n_tok > 1 ? rows_step(f, n_tok) : rows_one(f);
+    magma_headscreen_settle(f->screen, n_tok, arg_host(r.onorm), arg_host(r.ologits), arg_host(r.obest), ALIGN);
+}
+
+void magma_fwd_head_whole(magma_fwd *f, int row) {
+    if (!screened(f)) return;
+    const fwd_rows r = row < 0 ? rows_one(f) : rows_step(f, (uint32_t)row + 1);
+    const uint32_t t = row < 0 ? 0 : (uint32_t)row;
+    const magma_hparams *hp = &f->m->hp;
+    magma_headscreen_whole(f->screen, (const float *)arg_host(r.onorm) + (uint64_t)t * hp->n_embd,
+                           (float *)arg_host(r.ologits) + (uint64_t)t * hp->n_vocab);
+}
+
 // As magma_ref_step for r's tokens at pos onward: the embedding rows, the layers, the output norm and
 // head; then each token's greedy pick.
 static int encode(magma_fwd *f, magma_batch *b, const uint32_t *tokens, uint32_t pos, const fwd_rows *r, int predict,
                   char *err, size_t err_len) {
     const magma_model *m = f->m;
     const magma_hparams *hp = &m->hp;
-    const magma_tensor *O = m->output;
     const uint32_t nt = r->n, streams = f->res_len / hp->n_embd;
     const magma_arg x = r->x, normed = r->onorm, logits = r->ologits;
     f->n_seg = 0;
@@ -3366,11 +3404,7 @@ static int encode(magma_fwd *f, magma_batch *b, const uint32_t *tokens, uint32_t
                                     f->output_hc_up, x, normed, err, err_len)
                            : magma_k_rms_norm(b, hp->n_embd, nt, (float)hp->rms_eps, x, f->output_norm, normed, err,
                                             err_len);
-    if (head || matvec_n(f, b, O, f->output, nt, normed, logits, err, err_len)) return -1;
-    for (uint32_t t = 0; t < nt; t++)
-        if (magma_k_argmax(b, hp->n_vocab, arg_at(logits, (uint64_t)t * hp->n_vocab * sizeof(float)),
-                         arg_at(r->opart, t * r->opart_stride), arg_at(r->obest, t * ALIGN), err, err_len))
-            return -1;
+    if (head || head_logits(f, b, nt, normed, logits, r->opart, r->opart_stride, r->obest, err, err_len)) return -1;
     // With the queue on, the head's last dispatch tells the host its logits and pick are written
     // (magma_fwd_queue_wait).
     if (f->q.mark && magma_batch_publish(b, f->q.fence, f->q.mark, err, err_len)) return -1;
@@ -4821,7 +4855,6 @@ static int encode_prompt(magma_fwd *f, magma_batch **b_io, const uint32_t *token
                          uint32_t n_units, const uint32_t *next, uint32_t n_next, int head, char *err,
                          size_t err_len) {
     const magma_hparams *hp = &f->m->hp;
-    const magma_tensor *O = f->m->output;
     const prompt_unit *end = &u[n_units - 1];
     const uint32_t pos = u->pos, n_tok = end->pos + end->n_tok - pos;
     int32_t *ids = (int32_t *)((uint8_t *)magma_buf_ptr(f->pcur) + f->p.ids);
@@ -4855,8 +4888,7 @@ static int encode_prompt(magma_fwd *f, magma_batch **b_io, const uint32_t *token
                                     f->m->output_hc_up, f->output_hc_up, x_last, normed, err, err_len)
                            : magma_k_rms_norm(b, hp->n_embd, 1, (float)hp->rms_eps, x_last, f->output_norm, normed,
                                             err, err_len);
-    return norm || matvec(f, b, O, f->output, normed, logits, err, err_len) ||
-                   magma_k_argmax(b, hp->n_vocab, logits, part, best, err, err_len) ||
+    return norm || head_logits(f, b, 1, normed, logits, part, 0, best, err, err_len) ||
                    segment(f, b, MAGMA_SEG_HEAD, 0, err, err_len)
                ? -1
                : 0;
