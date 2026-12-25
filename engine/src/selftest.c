@@ -56,6 +56,7 @@
 #include "syscheck.h"
 #include "paths.h"
 #include "tokenizer.h"
+#include "version.h"
 
 static int report(int ok, const char *what) {
     printf("%s %s\n", ok ? "ok" : "FAIL", what);
@@ -3611,6 +3612,21 @@ static int test_aheadfit(void) {
     return failed;
 }
 
+// What magma_benchmark_share handed over to be published.
+typedef struct {
+    int calls;
+    char title[256], url[2048], path[64];
+} benchmark_sent;
+
+static void benchmark_record(void *ctx, const char *title, const char *url, const char *path, FILE *out) {
+    benchmark_sent *s = ctx;
+    (void)out;
+    s->calls++;
+    snprintf(s->title, sizeof s->title, "%s", title);
+    snprintf(s->url, sizeof s->url, "%s", url);
+    snprintf(s->path, sizeof s->path, "%s", path);
+}
+
 // magma benchmark's reading of a round and its report: the figures of a run's output as printed, one with
 // a line missing refused; a path's folders never in the report, a name of the Mac or its user withheld
 // wherever it sits in the file's name, and Markdown's own characters left out.
@@ -3648,7 +3664,40 @@ static int test_benchmark(void) {
              strstr(b.p, "| 2 | 520 tok/s | 70.9 tok/s |") && strstr(b.p, "| 9.86 GB, 74% of the experts in it |");
         magma_bytes_free(&b);
     }
-    return report(ok, "benchmark: a report with no folder and no name of the Mac or its user") | failed;
+    failed |= report(ok, "benchmark: a report with no folder and no name of the Mac or its user");
+    // Only an explicit ok publishes, once, with the title shown and the report as the whole text.
+    static const struct {
+        const char *answer;
+        int sent;
+    } answers[] = {{"", 0}, {"\n", 0}, {"no\n", 0}, {"n\n", 0}, {"okay then\n", 0}, {"not ok\n", 0}, {"o\n", 0},
+                   {"ok\n", 1}, {" OK \n", 1}, {"yes\n", 1}, {"y\n", 1}};
+    static const char text[] = "| Mac | 100% & more |\n# \303\251?";
+    magma_bytes body = {0};
+    ok = magma_bytes_puts(&body, text) == 0;
+    for (size_t k = 0; k < sizeof answers / sizeof *answers && ok; k++) {
+        FILE *in = tmpfile(), *out = tmpfile();
+        benchmark_sent got = {0};
+        char said[1024] = "";
+        if ((ok = in && out)) {
+            fputs(answers[k].answer, in);
+            rewind(in);
+            magma_ask_io io = magma_ask_open(in, out);
+            const int sent = magma_benchmark_share(&io, &f, &body, "/m/r.md", benchmark_record, &got);
+            rewind(out);
+            said[fread(said, 1, sizeof said - 1, out)] = '\0';
+            ok = sent == answers[k].sent && got.calls == sent && strstr(said, "public issue") &&
+                 strstr(said, "under your GitHub name") && (strstr(said, "Nothing was sent.") != NULL) == !sent;
+        }
+        if (ok && got.calls)
+            ok = strstr(said, got.title) && strcmp(got.path, "/m/r.md") == 0 &&
+                 strcmp(got.url, "https://github.com/volcanicminds/magma/issues/new?title=Benchmark%3A%20qwen4exp%20on%20"
+                                 "Apple%20M1%20Pro%2C%2016%20GB%2C%20magma%20" MAGMA_VERSION
+                                 "&body=%7C%20Mac%20%7C%20100%25%20%26%20more%20%7C%0A%23%20%C3%A9%3F") == 0;
+        if (in) fclose(in);
+        if (out) fclose(out);
+    }
+    magma_bytes_free(&body);
+    return report(ok, "benchmark: published after an ok only, with the report as its whole text") | failed;
 }
 
 // The map of the user's models (models.h) and the command lines it completes.

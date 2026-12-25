@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "ask.h"
 #include "bytes.h"
 #include "opts.h"
 
@@ -41,6 +42,22 @@ void magma_benchmark_model(const char *path, const char *const *words, int n, ch
 // and the options' numbers: no path, user or machine name. 0, or -1 when out of memory.
 int magma_benchmark_report(magma_bytes *b, const magma_benchmark_facts *f);
 
+// Where a report is published: an issue of this public repository.
+#define MAGMA_BENCHMARK_REPO "github.com/volcanicminds/magma"
+
+// The address of a new issue of MAGMA_BENCHMARK_REPO with its title and text already written, for a
+// browser. 0, or -1 when out of memory.
+int magma_benchmark_url(magma_bytes *b, const char *title, const char *text, size_t len);
+
+// Asks whether to publish the report, kept at path, and calls publish(ctx, title, url, path, io->out) only
+// when the answer is ok, y or yes: a no, an empty line, any other word and the end of the input send
+// nothing. The question says the report becomes public under the user's GitHub name. 1 when publish was
+// called, 0 when nothing was sent, -1 when out of memory.
+typedef void (*magma_benchmark_publish)(void *ctx, const char *title, const char *url, const char *path, FILE *out);
+int magma_benchmark_share(magma_ask_io *io, const magma_benchmark_facts *f, const magma_bytes *report, const char *path,
+                          magma_benchmark_publish publish, void *ctx);
+
 // a is the command line with its model from the map (magma_models_apply). Measures, prints the report
-// and keeps it in magma's folder; sends nothing. 0; 1 on a failure, with the reason.
+// and keeps it in magma's folder; on a terminal it then asks whether to publish it (magma_benchmark_share),
+// and without one it sends nothing. 0; 1 on a failure, with the reason.
 int magma_benchmark(const magma_args *a, FILE *out);

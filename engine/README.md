@@ -23,7 +23,7 @@ Run the binary where the Metal GPU is visible: a sandbox that hides the device m
 | `gguf.c`, `model.c`, `weights.c` | the GGUF reader, the models' tensors, the weights handed to Metal without copies |
 | `fwd.c`, `kernels.c`, `gpu.m` | the GPU forward, the kernels' dispatches, the Metal interface |
 | `experts.c`, `cache.c`, `budget.c` | the expert weights and their cache, the memory budget |
-| `benchmark.c` | `magma benchmark`: a model measured on this Mac, and its report |
+| `benchmark.c` | `magma benchmark`: a model measured on this Mac, and its report, published only after the user's ok |
 | `profile.c`, `hwprobe.c`, `syscheck.c` | the Mac's hardware profile and the checks made before a model loads |
 | `ple.c` | the n-gram block of `qwen4exp` on the CPU |
 | `dflash.c`, `draft.c` | the DFlash 2 drafter and the drafts from the context's n-grams |

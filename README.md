@@ -17,7 +17,7 @@ You need a Mac with Apple silicon, macOS 15 or later, the Xcode Command Line Too
 - OpenAI-compatible and Anthropic-compatible chat APIs, with streaming.
 - Tool calls held to the declared tools and their parameters while the model writes them.
 - A limit on thinking, 8,192 tokens unless `--reasoning-budget` says otherwise.
-- Local by design: the server answers only on the Mac's loopback address, and only `setup` uses the network, to download the model and its drafter.
+- Local by design: the server answers only on the Mac's loopback address, and the network is used only by `setup`, to download the model and its drafter, and by `benchmark`, if you say ok to sharing its report.
 
 The server handles one request at a time and reads text only. Images, `response_format` other than text, stop strings and a `tool_choice` other than `auto` are refused with an error, and so is a request sent while the Mac is too hot.
 
@@ -82,7 +82,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 - **Moving the folder.** The binary finds its files from its own place, so the clone can be moved. To install it elsewhere, copy `engine/build/magma` to `<folder>/bin`, and `engine/kernels` and `engine/text` to `<folder>/share/magma/`.
 - **GPU memory limit.** macOS caps the memory the GPU can use. On a Mac with 16 GB, `sudo sysctl iogpu.wired_limit_mb=13312` raises the cap to 13 GiB, the value behind the figures above, and `sudo sysctl iogpu.wired_limit_mb=0` brings macOS's default back. Give the command before `magma setup`, which measures the Mac with the limit it finds. A reboot resets it: the server then refuses to start until you give the command again, or run `setup` again and have the measures repeated.
 - **Checking the engine.** `magma selftest` runs its tests on this Mac.
-- **Measuring your Mac.** `magma benchmark` measures how fast the default model, or the one you name, reads and writes on this Mac, in a minute or two; stop the server first. It shows a short report and keeps a copy in `~/.magma/benchmarks`. The report holds no folder and no name of yours, and nothing is sent.
+- **Measuring your Mac.** `magma benchmark` measures how fast the default model, or the one you name, reads and writes on this Mac, in a minute or two; stop the server first. It shows a short report and keeps a copy in `~/.magma/benchmarks`. The report holds no folder and no name of yours. At the end it asks whether to share it. If you answer `ok`, it becomes a public issue of this repository under your GitHub name: at once with GitHub's `gh` command, when it is installed and signed in, otherwise from your browser, where the page opens already written and you press its button. Any other answer sends nothing. The shared reports are [among the issues](https://github.com/volcanicminds/magma/issues?q=is%3Aissue+in%3Atitle+Benchmark).
 - **Removing it.** `magma uninstall` deletes what magma made in `~/.magma`, asks before deleting a model it downloaded and removes the Homebrew program; a clone is yours to delete. `brew uninstall magma` alone leaves `~/.magma`, tens of GB with a model.
 
 ## More than one model

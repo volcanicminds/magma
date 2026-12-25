@@ -336,7 +336,7 @@ const magma_cmd_def magma_cmds[MAGMA_CMD_COUNT] = {
                              "asking", 0, 0, 0},
     [MAGMA_CMD_BENCHMARK] = {"benchmark", "[<gguf>]",
                              "measures how fast a model reads and writes on this Mac, with the options kept for it, and "
-                             "writes a report to share; with none, the default model",
+                             "writes a report, published only if you say ok; with none, the default model",
                              0, 1, 0},
     [MAGMA_CMD_LS] = {"ls", "", "the models added, the default marked, with their files and options", 0, 0, 0},
     [MAGMA_CMD_ADD] = {"add", "<gguf> [<name>]",

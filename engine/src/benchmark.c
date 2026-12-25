@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -173,17 +174,15 @@ static int read_facts(const magma_args *a, magma_benchmark_facts *f, char *err, 
     return 0;
 }
 
-// Runs this binary with argv[1..], what it prints on either stream into b; its exit code, or -1 with
-// the reason in err.
-static int run_self(char *argv[], magma_bytes *b, char *err, size_t err_len) {
-    char exe[PATH_MAX], part[4096];
-    uint32_t size = sizeof exe;
+// Runs argv[0], looked for in the PATH when it has no folder, what it prints on either stream into b;
+// its exit code, or -1 with the reason in err.
+static int run(char *const argv[], magma_bytes *b, char *err, size_t err_len) {
+    char part[4096];
     int fd[2];
-    if (_NSGetExecutablePath(exe, &size) != 0 || pipe(fd) != 0) {
-        magma_errf(err, err_len, "cannot start magma again: %s", strerror(errno));
+    if (pipe(fd) != 0) {
+        magma_errf(err, err_len, "cannot start %s: %s", argv[0], strerror(errno));
         return -1;
     }
-    argv[0] = exe;
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
@@ -193,12 +192,12 @@ static int run_self(char *argv[], magma_bytes *b, char *err, size_t err_len) {
     posix_spawn_file_actions_addclose(&fa, fd[1]);
     fflush(NULL);
     pid_t pid;
-    const int e = posix_spawn(&pid, exe, &fa, NULL, argv, environ);
+    const int e = posix_spawnp(&pid, argv[0], &fa, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&fa);
     close(fd[1]);
     if (e) {
         close(fd[0]);
-        magma_errf(err, err_len, "cannot start magma again: %s", strerror(e));
+        magma_errf(err, err_len, "cannot start %s: %s", argv[0], strerror(e));
         return -1;
     }
     int bad = 0, status;
@@ -211,10 +210,18 @@ static int run_self(char *argv[], magma_bytes *b, char *err, size_t err_len) {
     return bad ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : 128;
 }
 
-// A step of the measure: 0, or -1 with its last lines printed and the reason in err.
+// A step of the measure, this binary with argv[1..]: 0, or -1 with its last lines printed and the reason
+// in err.
 static int step(char *argv[], magma_bytes *b, char *err, size_t err_len) {
+    char exe[PATH_MAX];
+    uint32_t size = sizeof exe;
+    if (_NSGetExecutablePath(exe, &size) != 0) {
+        magma_errf(err, err_len, "cannot start magma again: its path is too long");
+        return -1;
+    }
+    argv[0] = exe;
     b->n = 0;
-    const int code = run_self(argv, b, err, err_len);
+    const int code = run(argv, b, err, err_len);
     if (code < 0) return -1;
     if (magma_bytes_put(b, "", 1) != 0) {
         magma_errf(err, err_len, "out of memory");
@@ -250,6 +257,74 @@ static int write_prompt(const char *gguf, const char *path, magma_bytes *b, char
     else magma_errf(err, err_len, "%s: %d tokens, fewer than the %d of the prompt", text, n, PROMPT_TOKENS);
     free(ids);
     return rc;
+}
+
+static int put_encoded(magma_bytes *b, const char *s, size_t n) {
+    char hex[4];
+    int bad = 0;
+    for (size_t i = 0; i < n && !bad; i++) {
+        const unsigned char c = (unsigned char)s[i];
+        const int plain = (c < 0x80 && isalnum(c)) || (c && strchr("-_.~", c));
+        if (!plain) snprintf(hex, sizeof hex, "%%%02X", c);
+        bad = plain ? magma_bytes_put(b, s + i, 1) : magma_bytes_puts(b, hex);
+    }
+    return bad;
+}
+
+int magma_benchmark_url(magma_bytes *b, const char *title, const char *text, size_t len) {
+    return magma_bytes_puts(b, "https://" MAGMA_BENCHMARK_REPO "/issues/new?title=") ||
+                   put_encoded(b, title, strlen(title)) || magma_bytes_puts(b, "&body=") || put_encoded(b, text, len)
+               ? -1
+               : 0;
+}
+
+int magma_benchmark_share(magma_ask_io *io, const magma_benchmark_facts *f, const magma_bytes *report, const char *path,
+                          magma_benchmark_publish publish, void *ctx) {
+    char title[256];
+    snprintf(title, sizeof title, "Benchmark: %s on %s, %.0f GB, magma " MAGMA_VERSION, f->arch, f->chip,
+             f->ram_bytes / 1073741824.0);
+    fprintf(io->out, "Share it? The report above, and nothing else, becomes a public issue on " MAGMA_BENCHMARK_REPO
+            ",\nunder your GitHub name, titled \"%s\".\n", title);
+    const char *s = magma_ask(io, "Type ok to publish it, or Enter to keep it here", "");
+    if (!s || (strcasecmp(s, "ok") != 0 && strcasecmp(s, "yes") != 0 && strcasecmp(s, "y") != 0)) {
+        fprintf(io->out, "Nothing was sent.\n");
+        return 0;
+    }
+    magma_bytes url = {0};
+    const int bad = magma_benchmark_url(&url, title, report->p, report->n) || magma_bytes_put(&url, "", 1);
+    if (!bad) publish(ctx, title, (const char *)url.p, path, io->out);
+    magma_bytes_free(&url);
+    return bad ? -1 : 1;
+}
+
+// By GitHub's own command when it is installed and signed in, else in the browser, where the user presses
+// the page's button.
+static void publish_issue(void *ctx, const char *title, const char *url, const char *path, FILE *out) {
+    (void)ctx;
+    char err[256];
+    magma_bytes b = {0};
+    char *const status[] = {"gh", "auth", "status", "--hostname", "github.com", NULL};
+    char *const create[] = {"gh", "issue", "create", "--repo", MAGMA_BENCHMARK_REPO, "--title", (char *)title,
+                            "--body-file", (char *)path, NULL};
+    if (run(status, &b, err, sizeof err) == 0) {
+        b.n = 0;
+        const int code = run(create, &b, err, sizeof err);
+        if (code >= 0) fprintf(out, "%.*s", (int)b.n, b.n ? (const char *)b.p : "");
+        if (code == 0) {
+            fprintf(out, "Published, thank you.\n");
+            magma_bytes_free(&b);
+            return;
+        }
+        fprintf(out, "GitHub's command did not publish it; trying the browser.\n");
+    }
+    b.n = 0;
+    char *const open_url[] = {"/usr/bin/open", (char *)url, NULL};
+    if (run(open_url, &b, err, sizeof err) == 0)
+        fprintf(out, "The issue is in your browser, already written: press its button to publish it.\n");
+    else
+        fprintf(out, "Nothing was sent: the browser did not open. To publish it yourself, paste %s into\n"
+                "https://" MAGMA_BENCHMARK_REPO "/issues/new\n", path);
+    magma_bytes_free(&b);
 }
 
 int magma_benchmark(const magma_args *a, FILE *out) {
@@ -293,7 +368,18 @@ int magma_benchmark(const magma_args *a, FILE *out) {
     f.thermal[1] = magma_thermal_name(magma_thermal_state());
     if (!rc && (rc = magma_benchmark_report(&report, &f)) != 0) magma_errf(err, sizeof err, "out of memory");
     if (!rc) rc = magma_file_replace(path, report.p, report.n, err, sizeof err);
-    if (!rc) fprintf(out, "\n%.*s\nKept in %s; nothing was sent.\n", (int)report.n, (const char *)report.p, path);
+    if (!rc) fprintf(out, "\n%.*s\nKept in %s\n", (int)report.n, (const char *)report.p, path);
+    if (!rc && isatty(STDIN_FILENO) && isatty(fileno(out))) {
+        // What was typed during the measure answers nothing: the question was not on the screen yet.
+        tcflush(STDIN_FILENO, TCIFLUSH);
+        magma_ask_io io = magma_ask_open(stdin, out);
+        if (magma_benchmark_share(&io, &f, &report, path, publish_issue, NULL) < 0) {
+            magma_errf(err, sizeof err, "out of memory");
+            rc = -1;
+        }
+    } else if (!rc) {
+        fprintf(out, "Nothing was sent.\n");
+    }
     magma_bytes_free(&b);
     magma_bytes_free(&report);
     return rc ? fail(err) : 0;
