@@ -33,6 +33,7 @@ typedef enum {
     // The others.
     MAGMA_CMD_SETUP,
     MAGMA_CMD_UNINSTALL,
+    MAGMA_CMD_BENCHMARK,
     MAGMA_CMD_LS,
     MAGMA_CMD_ADD,
     MAGMA_CMD_RM,

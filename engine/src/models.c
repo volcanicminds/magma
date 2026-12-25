@@ -339,7 +339,7 @@ int magma_models_apply(magma_models *m, const char *path, magma_args *a, char *e
     for (int needing = 0; needing < 2; needing++)
         for (int o = 1; o < MAGMA_OPT_COUNT && !bad; o++) {
             // Without its table the model does not open; the other options are the server's.
-            if (a->cmd != MAGMA_CMD_SERVE && o != MAGMA_OPT_PLE) continue;
+            if (a->cmd != MAGMA_CMD_SERVE && a->cmd != MAGMA_CMD_BENCHMARK && o != MAGMA_OPT_PLE) continue;
             const magma_opt need = magma_opt_needed((magma_opt)o);
             if ((need != MAGMA_OPT_NONE) != needing || (needing && !magma_args_has(a, need))) continue;
             bad = add_opt(a, (magma_opt)o, e->opt[o]);

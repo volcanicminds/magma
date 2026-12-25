@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "aheadfit.h"
+#include "benchmark.h"
 #include "budget.h"
 #include "chat.h"
 #include "dfconvert.h"
@@ -6155,6 +6156,8 @@ static int run_command(const magma_args *a, const char *argv0) {
     switch (a->cmd) {
     case MAGMA_CMD_SERVE:
         return cmd_serve(P[0], a);
+    case MAGMA_CMD_BENCHMARK:
+        return magma_benchmark(a, stdout);
     case MAGMA_CMD_REALIGN:
     case MAGMA_CMD_DRAFTER: {
         char err[1024];

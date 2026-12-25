@@ -24,6 +24,7 @@
 #include "aheadfit.h"
 #include "anthropic.h"
 #include "ask.h"
+#include "benchmark.h"
 #include "budget.h"
 #include "cache.h"
 #include "bytes.h"
@@ -3610,6 +3611,46 @@ static int test_aheadfit(void) {
     return failed;
 }
 
+// magma benchmark's reading of a round and its report: the figures of a run's output as printed, one with
+// a line missing refused; a path's folders never in the report, a name of the Mac or its user withheld
+// wherever it sits in the file's name, and Markdown's own characters left out.
+static int test_benchmark(void) {
+    static const char run[] = "expert cache: 7.45 GB of slots for 10.05 GB of experts, empty, streaming\n"
+                              "Metal holds 9.86 GB after the open, wired memory +9.88 GB since the open\n"
+                              "Metal holds 9.99 GB at the end, wired memory +9.88 GB since the open\n"
+                              "expert cache: 7099 experts read as whole layers, 7.10 GB in 1.52 s\n"
+                              "gen 0 19 p 0.3 second 18 p 0.3 '4'\n"
+                              "prompt 7936 tokens in 15.2 s, 520.4 tok/s; 256 generated in 3.6 s, 14.1 ms per token\n";
+    static const char whole[] = "expert cache: 10.05 GB read in 3.31 s\n"
+                                "Metal holds 12.40 GB after the open, wired memory +12.41 GB since the open\n"
+                                "prompt 7936 tokens in 15.2 s, 520.4 tok/s; 256 generated in 3.6 s, 14.1 ms per token\n";
+    magma_benchmark_round r, w, none;
+    int ok = magma_benchmark_parse(run, &r) == 0 && r.n_prompt == 7936 && r.n_reply == 256 && r.read == 520.4 &&
+             fabs(r.decode - 70.92) < 0.01 && r.cached == 7.45 && r.experts == 10.05 && r.held == 9.86 &&
+             magma_benchmark_parse(whole, &w) == 0 && w.cached == 10.05 && w.experts == 10.05 && w.held == 12.40 &&
+             magma_benchmark_parse(strchr(run, '\n') + 1, &none) != 0 && magma_benchmark_parse("", &none) != 0;
+    int failed = report(ok, "benchmark: a round's figures read from a run's output, one with a line missing refused");
+    static const char *const words[] = {"jane", "studio-of-jane", ""};
+    magma_benchmark_facts f = {.model_bytes = 24546591008u, .ram_bytes = 17179869184u, .gpu_cores = 16,
+                               .arch = "qwen4exp", .mac = "MacBookPro18,1", .chip = "Apple M1 Pro", .macos = "27.2",
+                               .options = "`--experts 7`", .round = {r, r}};
+    static const struct {
+        const char *path, *want;
+    } files[] = {{"/Users/jane/models/Qwen4-IQ2_S.gguf", "| Model | Qwen4-IQ2_S.gguf |"},
+                 {"/m/for-Jane-IQ2_S.gguf", "| Model | name withheld"},
+                 {"x|[y](http:z).gguf", "| Model | xyhttpz.gguf |"}};
+    ok = 1;
+    for (size_t k = 0; k < sizeof files / sizeof *files; k++) {
+        magma_bytes b = {0};
+        magma_benchmark_model(files[k].path, words, 3, f.model);
+        ok = ok && magma_benchmark_report(&b, &f) == 0 && magma_bytes_put(&b, "", 1) == 0 && strstr(b.p, files[k].want) &&
+             !strcasestr(b.p, "jane") && !strstr(b.p, "/m") && !strstr(b.p, "models") &&
+             strstr(b.p, "| 2 | 520 tok/s | 70.9 tok/s |") && strstr(b.p, "| 9.86 GB, 74% of the experts in it |");
+        magma_bytes_free(&b);
+    }
+    return report(ok, "benchmark: a report with no folder and no name of the Mac or its user") | failed;
+}
+
 // The map of the user's models (models.h) and the command lines it completes.
 static int test_models(void) {
     const char *tmp = getenv("TMPDIR");
@@ -5527,6 +5568,7 @@ int magma_selftest(void) {
     failed |= test_aheadfit();
     failed |= test_ask();
     failed |= test_models();
+    failed |= test_benchmark();
     failed |= test_budget();
     failed |= test_draft();
     failed |= test_top_scan();

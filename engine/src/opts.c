@@ -22,12 +22,12 @@
 #define ENGINE                                                                                                     \
     (B(KL) | B(GENERATE) | B(SPEED) | B(REPLAY) | SERVED | B(PREFILLCHECK) | B(OVERHEAD) | B(STEPCOST) |          \
      B(STEPCHECK) | B(QUEUECHECK) | B(RESTORECHECK) | B(SEQCHECK) | B(SEQSPEED) | B(KERNELTIME) | B(MTPCHECK) |     \
-     B(DFLASHCHECK) | B(KVKL) | B(AHEAD))
+     B(DFLASHCHECK) | B(KVKL) | B(AHEAD) | B(BENCHMARK))
 // Every command but those that print or write settings themselves.
 #define ALL (((1ull << MAGMA_CMD_COUNT) - 1) & ~(B(HELP) | B(WIZARD)))
 #define PROFILED                                                                                                   \
     (B(KL) | B(GENERATE) | B(SPEED) | B(REPLAY) | SERVED | B(LOAD) | B(REF) | B(RECOMMEND) | B(PREFILLCHECK) |    \
-     B(OVERHEAD) | B(STEPCOST) | B(SEQSPEED) | B(KERNELTIME) | B(AHEAD) | B(SETUP))
+     B(OVERHEAD) | B(STEPCOST) | B(SEQSPEED) | B(KERNELTIME) | B(AHEAD) | B(SETUP) | B(BENCHMARK))
 #define DEF MAGMA_OF_DEFAULT
 #define DIAG MAGMA_OPT_DIAGNOSTIC
 
@@ -134,18 +134,18 @@ const magma_opt_def magma_opts[MAGMA_OPT_COUNT] = {
     [MAGMA_OPT_CTX] = {"--ctx", "-c", MAGMA_T_UINT, 0, SERVED, 16, 1 << 20, DEF, 32768, NULL, NULL,
                        MAGMA_OPT_CURRENT, "<positions>", "the context every conversation shares",
                        "Context: the positions a conversation holds"},
-    [MAGMA_OPT_MTP] = {"--mtp", NULL, MAGMA_T_FLAG, 0, SERVED | B(GENERATE), 0, 0, 0, 0, NULL, NULL,
+    [MAGMA_OPT_MTP] = {"--mtp", NULL, MAGMA_T_FLAG, 0, SERVED | B(GENERATE) | B(BENCHMARK), 0, 0, 0, 0, NULL, NULL,
                        MAGMA_OPT_CURRENT, NULL,
                        "drafts one token a step with the model's MTP layer, checked with the next; needs an f16 KV "
                        "cache and the batched prompt",
                        "MTP: draft a token a step with the model's MTP layer"},
     // The head's default rows: ids under 32,768 cover 99.2% of the greedy picks on
     // 8K code and 95.3% on prose, an eighth of Ornith's output matrix.
-    [MAGMA_OPT_MTP_HEAD] = {"--mtp-head", NULL, MAGMA_T_UINT, 0, SERVED | B(GENERATE), 1, 1 << 30, DEF, 32768, NULL,
+    [MAGMA_OPT_MTP_HEAD] = {"--mtp-head", NULL, MAGMA_T_UINT, 0, SERVED | B(GENERATE) | B(BENCHMARK), 1, 1 << 30, DEF, 32768, NULL,
                             NULL, DIAG, "<rows>", "the MTP draft's head on the output matrix's first rows", NULL},
     // The default floor on the draft's top probability (upstream's top-10 softmax): at 8K it left
     // code at 1.098 times plain decoding against 1.089 with none, and prose at 0.956 against 0.836.
-    [MAGMA_OPT_MTP_FLOOR] = {"--mtp-floor", NULL, MAGMA_T_REAL, 0, SERVED | B(GENERATE), 0, 1, DEF | MAGMA_OF_MAX_OPEN,
+    [MAGMA_OPT_MTP_FLOOR] = {"--mtp-floor", NULL, MAGMA_T_REAL, 0, SERVED | B(GENERATE) | B(BENCHMARK), 0, 1, DEF | MAGMA_OF_MAX_OPEN,
                              0.75, NULL, NULL, DIAG, "<p>", "no draft when its top probability is below p", NULL},
     [MAGMA_OPT_HOST] = {"--host", NULL, MAGMA_T_TEXT, 0, SERVED, 0, 0, DEF, 0, "127.0.0.1", NULL, MAGMA_OPT_CURRENT,
                         "<127.x.x.x>", "the loopback address the server listens on", NULL},
@@ -207,7 +207,7 @@ const magma_opt_def magma_opts[MAGMA_OPT_COUNT] = {
                              "writes each draft's probability and whether it was kept", NULL},
     [MAGMA_OPT_MTP_SWEEP] = {"--mtp-sweep", NULL, MAGMA_T_TEXT, 0, B(GENERATE), 0, 0, 0, 0, NULL, NULL, DIAG, "<file>",
                              "writes the draft's outcomes at a range of floors", NULL},
-    [MAGMA_OPT_DFLASH] = {"--dflash", NULL, MAGMA_T_TEXT, 0, SERVED | B(GENERATE), 0, 0, MAGMA_OF_PATH, 0, NULL, NULL,
+    [MAGMA_OPT_DFLASH] = {"--dflash", NULL, MAGMA_T_TEXT, 0, SERVED | B(GENERATE) | B(BENCHMARK), 0, 0, MAGMA_OF_PATH, 0, NULL, NULL,
                           MAGMA_OPT_CURRENT, "<gguf>",
                           "each cycle checks the 7 tokens a DFlash 2 drafter (magma drafter) proposes; "
                           "unset, the file named as the model with .dflash added when it sits beside it (a link to "
@@ -218,7 +218,7 @@ const magma_opt_def magma_opts[MAGMA_OPT_COUNT] = {
                             "each one-token step encoded after the last one's pick, instead "
                             "of queued while the GPU runs the last one",
                             NULL},
-    [MAGMA_OPT_NO_DRAFT] = {"--no-draft", NULL, MAGMA_T_FLAG, 0, SERVED | B(GENERATE), 0, 0, 0, 0, NULL, NULL,
+    [MAGMA_OPT_NO_DRAFT] = {"--no-draft", NULL, MAGMA_T_FLAG, 0, SERVED | B(GENERATE) | B(BENCHMARK), 0, 0, 0, 0, NULL, NULL,
                             MAGMA_OPT_CURRENT, NULL,
                             "no drafter, not even the one beside the model: a token a step, in the exact mode "
                             "unless --fast",
@@ -334,6 +334,10 @@ const magma_cmd_def magma_cmds[MAGMA_CMD_COUNT] = {
                          0, 1, 0},
     [MAGMA_CMD_UNINSTALL] = {"uninstall", "", "deletes what magma made on this Mac; the models downloaded only after "
                              "asking", 0, 0, 0},
+    [MAGMA_CMD_BENCHMARK] = {"benchmark", "[<gguf>]",
+                             "measures how fast a model reads and writes on this Mac, with the options kept for it, and "
+                             "writes a report to share; with none, the default model",
+                             0, 1, 0},
     [MAGMA_CMD_LS] = {"ls", "", "the models added, the default marked, with their files and options", 0, 0, 0},
     [MAGMA_CMD_ADD] = {"add", "<gguf> [<name>]",
                        "adds a model under a short name, with the options its server starts with", 1, 2, 0},
@@ -698,7 +702,8 @@ void magma_help(FILE *out, int cmd) {
     if (cmd < 0 || cmd >= MAGMA_CMD_COUNT) {
         // Everyday use first, then the steps of setup one by one; every other command comes last.
         static const magma_cmd use[] = {MAGMA_CMD_SETUP,     MAGMA_CMD_SERVE,  MAGMA_CMD_LS,  MAGMA_CMD_ADD, MAGMA_CMD_RM,
-                                        MAGMA_CMD_UNINSTALL, MAGMA_CMD_WIZARD, MAGMA_CMD_RUN, MAGMA_CMD_HELP},
+                                        MAGMA_CMD_BENCHMARK, MAGMA_CMD_UNINSTALL, MAGMA_CMD_WIZARD, MAGMA_CMD_RUN,
+                                        MAGMA_CMD_HELP},
                                steps[] = {MAGMA_CMD_REALIGN, MAGMA_CMD_DRAFTER, MAGMA_CMD_PROFILE, MAGMA_CMD_AHEAD,
                                           MAGMA_CMD_RECOMMEND};
         char listed[MAGMA_CMD_COUNT] = {0};

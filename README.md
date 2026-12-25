@@ -82,6 +82,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 - **Moving the folder.** The binary finds its files from its own place, so the clone can be moved. To install it elsewhere, copy `engine/build/magma` to `<folder>/bin`, and `engine/kernels` and `engine/text` to `<folder>/share/magma/`.
 - **GPU memory limit.** macOS caps the memory the GPU can use. On a Mac with 16 GB, `sudo sysctl iogpu.wired_limit_mb=13312` raises the cap to 13 GiB, the value behind the figures above, and `sudo sysctl iogpu.wired_limit_mb=0` brings macOS's default back. Give the command before `magma setup`, which measures the Mac with the limit it finds. A reboot resets it: the server then refuses to start until you give the command again, or run `setup` again and have the measures repeated.
 - **Checking the engine.** `magma selftest` runs its tests on this Mac.
+- **Measuring your Mac.** `magma benchmark` measures how fast the default model, or the one you name, reads and writes on this Mac, in a minute or two; stop the server first. It shows a short report and keeps a copy in `~/.magma/benchmarks`. The report holds no folder and no name of yours, and nothing is sent.
 - **Removing it.** `magma uninstall` deletes what magma made in `~/.magma`, asks before deleting a model it downloaded and removes the Homebrew program; a clone is yours to delete. `brew uninstall magma` alone leaves `~/.magma`, tens of GB with a model.
 
 ## More than one model
@@ -94,6 +95,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 | `magma setup <name or gguf>` | prepares a model, or changes one's answers |
 | `magma add <gguf> [<name>] [options]` | adds a model as it is, with the server options given |
 | `magma rm <name>` | removes a model and the files made for it |
+| `magma benchmark [<name or gguf>]` | measures a model on this Mac with its options |
 | `magma serve [<name or gguf>] [options]` | starts the server on a model with its options; those given here win |
 
 ## API

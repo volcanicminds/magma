@@ -1,0 +1,300 @@
+#include "benchmark.h"
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <pwd.h>
+#include <spawn.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "fileio.h"
+#include "gguf.h"
+#include "gpu.h"
+#include "hwprobe.h"
+#include "model.h"
+#include "paths.h"
+#include "syscheck.h"
+#include "version.h"
+
+extern char **environ;
+
+// A prompt of code, the length of the README's 8K figures, and its reply. The text is one of the
+// kernels, which every install has: never the read-ahead's own text, which its matrices were fitted on.
+#define PROMPT_TOKENS 7936
+#define REPLY_TOKENS 256
+#define TEXT_FILE "ggml.metal"
+
+static int fail(const char *err) {
+    fflush(stdout);
+    fprintf(stderr, "benchmark: %s\n", err);
+    return 1;
+}
+
+int magma_benchmark_parse(const char *out, magma_benchmark_round *r) {
+    memset(r, 0, sizeof *r);
+    int found = 0;
+    for (const char *line = out; line && *line; line = strchr(line, '\n'), line += line != NULL) {
+        double s, ms, a, b;
+        char c;
+        if (sscanf(line, "prompt %u tokens in %lf s, %lf tok/s; %u generated in %lf s, %lf ms per token", &r->n_prompt, &s,
+                   &r->read, &r->n_reply, &s, &ms) == 6 && ms > 0) {
+            r->decode = 1e3 / ms;
+            found |= 1;
+        }
+        // Into locals first: other lines start as these do. With every expert cached the line is another.
+        if (sscanf(line, "expert cache: %lf GB of slots for %lf GB", &a, &b) == 2) {
+            r->cached = a, r->experts = b;
+            found |= 2;
+        } else if (sscanf(line, "expert cache: %lf GB read in %lf s", &a, &b) == 2) {
+            r->cached = r->experts = a;
+            found |= 2;
+        }
+        if (sscanf(line, "Metal holds %lf GB after %c", &a, &c) == 2) {
+            r->held = a;
+            found |= 4;
+        }
+    }
+    return found == 7 ? 0 : -1;
+}
+
+void magma_benchmark_model(const char *path, const char *const *words, int n, char out[256]) {
+    const char *slash = strrchr(path, '/'), *name = slash ? slash + 1 : path;
+    int held = 0;
+    for (int k = 0; k < n && !held; k++) held = *words[k] && strcasestr(name, words[k]) != NULL;
+    size_t at = 0;
+    if (held) at = (size_t)snprintf(out, 256, "name withheld, it holds a name of this Mac or of its user");
+    // The name is the file's owner's: what Markdown would read as its own is left out.
+    for (const char *s = name; !held && *s && at < 255; s++)
+        if (isalnum((unsigned char)*s) || strchr("-_.+ ", *s)) out[at++] = *s;
+    out[at] = '\0';
+}
+
+int magma_benchmark_report(magma_bytes *b, const magma_benchmark_facts *f) {
+    char t[2048], cores[32] = "", limit[48] = "unknown";
+    if (f->gpu_cores > 0) snprintf(cores, sizeof cores, ", %d GPU cores", f->gpu_cores);
+    if (f->wired_limit_mb == 0) snprintf(limit, sizeof limit, "macOS's default");
+    else if (f->wired_limit_mb > 0) snprintf(limit, sizeof limit, "%ld MB", f->wired_limit_mb);
+    const char *before = f->thermal[0] ? f->thermal[0] : "unknown", *after = f->thermal[1] ? f->thermal[1] : "unknown";
+    const magma_benchmark_round *r = f->round;
+    snprintf(t, sizeof t,
+             "| | |\n| --- | --- |\n"
+             "| magma | " MAGMA_VERSION " |\n"
+             "| Mac | %s, %s%s, %.0f GB |\n"
+             "| macOS | %s |\n"
+             "| GPU memory limit | %s |\n"
+             "| Model | %s |\n"
+             "| Model file | %s, %.1f GB%s |\n"
+             "| Drafter | %s |\n"
+             "| Options | %s |\n"
+             "| Memory held | %.2f GB, %.0f%% of the experts in it |\n"
+             "| Thermal state | %s before, %s after |\n\n"
+             "| Round | Prompt read, %u tokens | Decode, %u tokens |\n| --- | --- | --- |\n",
+             f->mac, f->chip, cores, f->ram_bytes / 1073741824.0, f->macos, limit, f->model, f->arch, f->model_bytes / 1e9,
+             f->ple ? ", its n-gram table in a file of its own" : "", f->drafter ? "yes" : "no",
+             *f->options ? f->options : "none", r->held, r->experts > 0 ? 100 * r->cached / r->experts : 100.0, before,
+             after, r->n_prompt, r->n_reply);
+    int bad = magma_bytes_puts(b, t);
+    for (int k = 0; k < MAGMA_BENCHMARK_ROUNDS && !bad; k++) {
+        snprintf(t, sizeof t, "| %d | %.0f tok/s | %.1f tok/s |\n", k + 1, r[k].read, r[k].decode);
+        bad = magma_bytes_puts(b, t);
+    }
+    return bad ? -1 : 0;
+}
+
+static void sysctl_text(const char *name, char *out, size_t len) {
+    size_t n = len;
+    if (sysctlbyname(name, out, &n, NULL, 0) != 0) snprintf(out, len, "unknown");
+    out[len - 1] = '\0';
+}
+
+static int gpu_cores(void) {
+    int n = 0;
+    const io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
+    if (!s) return 0;
+    CFTypeRef v = IORegistryEntryCreateCFProperty(s, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+    if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue(v, kCFNumberIntType, &n);
+    if (v) CFRelease(v);
+    IOObjectRelease(s);
+    return n;
+}
+
+// The user's login name, the words of the full one and the Mac's own name, those of three letters or
+// more, into words, their text in held.
+static int own_names(char held[1024], const char *words[16]) {
+    char host[256] = "";
+    gethostname(host, sizeof host - 1);
+    host[strcspn(host, ".")] = '\0';
+    const struct passwd *p = getpwuid(getuid());
+    snprintf(held, 1024, "%s,%s,%s", host, p ? p->pw_name : "", p ? p->pw_gecos : "");
+    int n = 0;
+    for (char *at = held, *w; n < 16 && (w = strsep(&at, ", "));)
+        if (strlen(w) >= 3) words[n++] = w;
+    return n;
+}
+
+static int read_facts(const magma_args *a, magma_benchmark_facts *f, char *err, size_t err_len) {
+    char held[1024];
+    const char *words[16];
+    magma_benchmark_model(a->pos[0], words, own_names(held, words), f->model);
+    magma_model m;
+    if (magma_model_open(&m, a->pos[0], err, err_len) != 0) return -1;
+    snprintf(f->arch, sizeof f->arch, "%s", magma_arch_names[m.hp.arch]);
+    f->model_bytes = m.gguf.len;
+    magma_model_close(&m);
+    f->ram_bytes = magma_ram_bytes();
+    sysctl_text("hw.model", f->mac, sizeof f->mac);
+    sysctl_text("machdep.cpu.brand_string", f->chip, sizeof f->chip);
+    sysctl_text("kern.osproductversion", f->macos, sizeof f->macos);
+    f->gpu_cores = gpu_cores();
+    f->wired_limit_mb = magma_wired_limit_mb();
+    char beside[PATH_MAX];
+    f->drafter = !magma_args_has(a, MAGMA_OPT_NO_DRAFT) && !magma_args_has(a, MAGMA_OPT_MTP) &&
+                 (magma_args_has(a, MAGMA_OPT_DFLASH) ||
+                  (snprintf(beside, sizeof beside, "%s.dflash", a->pos[0]) < PATH_MAX && access(beside, F_OK) == 0));
+    f->ple = magma_args_has(a, MAGMA_OPT_PLE);
+    size_t at = 0;
+    for (int o = 1; o < MAGMA_OPT_COUNT; o++) {
+        if (!magma_args_has(a, (magma_opt)o) || magma_opts[o].type == MAGMA_T_TEXT) continue;  // a text may be a path
+        const int flag = magma_opts[o].type == MAGMA_T_FLAG;
+        at += (size_t)snprintf(f->options + at, sizeof f->options - at, "%s`%s%s%s`", at ? " " : "", magma_opts[o].name,
+                               flag ? "" : " ", flag ? "" : a->v[o].text);
+        if (at >= sizeof f->options) break;
+    }
+    return 0;
+}
+
+// Runs this binary with argv[1..], what it prints on either stream into b; its exit code, or -1 with
+// the reason in err.
+static int run_self(char *argv[], magma_bytes *b, char *err, size_t err_len) {
+    char exe[PATH_MAX], part[4096];
+    uint32_t size = sizeof exe;
+    int fd[2];
+    if (_NSGetExecutablePath(exe, &size) != 0 || pipe(fd) != 0) {
+        magma_errf(err, err_len, "cannot start magma again: %s", strerror(errno));
+        return -1;
+    }
+    argv[0] = exe;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&fa, fd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, fd[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&fa, fd[0]);
+    posix_spawn_file_actions_addclose(&fa, fd[1]);
+    fflush(NULL);
+    pid_t pid;
+    const int e = posix_spawn(&pid, exe, &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(fd[1]);
+    if (e) {
+        close(fd[0]);
+        magma_errf(err, err_len, "cannot start magma again: %s", strerror(e));
+        return -1;
+    }
+    int bad = 0, status;
+    for (ssize_t n; (n = read(fd[0], part, sizeof part)) > 0 || (n < 0 && errno == EINTR);)
+        if (n > 0 && !bad) bad = magma_bytes_put(b, part, (size_t)n);
+    close(fd[0]);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (bad) magma_errf(err, err_len, "out of memory");
+    return bad ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+}
+
+// A step of the measure: 0, or -1 with its last lines printed and the reason in err.
+static int step(char *argv[], magma_bytes *b, char *err, size_t err_len) {
+    b->n = 0;
+    const int code = run_self(argv, b, err, err_len);
+    if (code < 0) return -1;
+    if (magma_bytes_put(b, "", 1) != 0) {
+        magma_errf(err, err_len, "out of memory");
+        return -1;
+    }
+    if (code == 0) return 0;
+    size_t at = b->n - 1;
+    for (int lines = 0; at && lines < 6; at--) lines += b->p[at - 1] == '\n';
+    fflush(stdout);
+    fprintf(stderr, "%s", (const char *)b->p + at);
+    magma_errf(err, err_len, "magma %s ended with code %d", argv[1], code);
+    return -1;
+}
+
+// The prompt's ids: the first PROMPT_TOKENS of the text's into path.
+static int write_prompt(const char *gguf, const char *path, magma_bytes *b, char *err, size_t err_len) {
+    char text[PATH_MAX];
+    snprintf(text, sizeof text, "%s/" TEXT_FILE, magma_kernel_dir());
+    char *argv[] = {NULL, (char *)magma_cmds[MAGMA_CMD_TOKENIZE].name, (char *)gguf, text, (char *)path, NULL};
+    if (step(argv, b, err, err_len) != 0) return -1;
+    size_t len, at = 0;
+    char *ids = magma_file_read(path, 16 << 20, &len, err, err_len);
+    if (!ids) return -1;
+    int n = 0;
+    while (at < len && n < PROMPT_TOKENS) {
+        at += strspn(ids + at, " \n");
+        const size_t w = strcspn(ids + at, " \n");
+        n += w > 0;
+        at += w;
+    }
+    int rc = -1;
+    if (n == PROMPT_TOKENS) rc = magma_file_replace(path, ids, at, err, err_len);
+    else magma_errf(err, err_len, "%s: %d tokens, fewer than the %d of the prompt", text, n, PROMPT_TOKENS);
+    free(ids);
+    return rc;
+}
+
+int magma_benchmark(const magma_args *a, FILE *out) {
+    static magma_benchmark_facts f;
+    char err[1024], ids[PATH_MAX], path[PATH_MAX], n_reply[16], stamp[32];
+    if (magma_home_make("tmp", err, sizeof err) != 0 || magma_home_make("benchmarks", err, sizeof err) != 0 ||
+        read_facts(a, &f, err, sizeof err) != 0)
+        return fail(err);
+    const time_t t = time(NULL);
+    strftime(stamp, sizeof stamp, "%Y-%m-%d-%H%M%S", localtime(&t));
+    if (snprintf(ids, sizeof ids, "%s/tmp/benchmark-%d.ids", magma_home(), (int)getpid()) >= PATH_MAX ||
+        snprintf(path, sizeof path, "%s/benchmarks/%s.md", magma_home(), stamp) >= PATH_MAX)
+        return fail("the path of magma's folder is too long");
+    snprintf(n_reply, sizeof n_reply, "%d", REPLY_TOKENS);
+    fprintf(out, "Measuring %s: %d rounds, a prompt of %d tokens and a reply of %d each. A minute or two: stop magma's "
+            "server first, and leave the Mac to it.\n", f.model, MAGMA_BENCHMARK_ROUNDS, PROMPT_TOKENS, REPLY_TOKENS);
+    magma_bytes b = {0}, report = {0};
+    int rc = write_prompt(a->pos[0], ids, &b, err, sizeof err);
+    char *argv[8 + 2 * MAGMA_OPT_COUNT] = {NULL, (char *)magma_cmds[MAGMA_CMD_GENERATE].name, a->pos[0], n_reply, ids};
+    int n = 5;
+    for (int o = 1; o < MAGMA_OPT_COUNT; o++) {
+        if (!magma_args_has(a, (magma_opt)o) || !magma_cmd_takes(MAGMA_CMD_GENERATE, (magma_opt)o)) continue;
+        argv[n++] = (char *)magma_opts[o].name;
+        if (magma_opts[o].type != MAGMA_T_FLAG) argv[n++] = (char *)a->v[o].text;
+    }
+    f.thermal[0] = magma_thermal_name(magma_thermal_state());
+    for (int k = 0; k < MAGMA_BENCHMARK_ROUNDS && !rc; k++) {
+        uint64_t wired;
+        const int known = magma_wired_bytes(&wired, NULL, 0) == 0;
+        rc = step(argv, &b, err, sizeof err);
+        if (known) magma_memory_settle(wired);
+        if (rc) break;
+        if ((rc = magma_benchmark_parse((const char *)b.p, &f.round[k])) != 0) {
+            magma_errf(err, sizeof err, "magma generate's figures were not found in what it printed");
+            break;
+        }
+        fprintf(out, "round %d: prompt read at %.0f tok/s, decode at %.1f\n", k + 1, f.round[k].read, f.round[k].decode);
+        fflush(out);
+    }
+    unlink(ids);
+    f.thermal[1] = magma_thermal_name(magma_thermal_state());
+    if (!rc && (rc = magma_benchmark_report(&report, &f)) != 0) magma_errf(err, sizeof err, "out of memory");
+    if (!rc) rc = magma_file_replace(path, report.p, report.n, err, sizeof err);
+    if (!rc) fprintf(out, "\n%.*s\nKept in %s; nothing was sent.\n", (int)report.n, (const char *)report.p, path);
+    magma_bytes_free(&b);
+    magma_bytes_free(&report);
+    return rc ? fail(err) : 0;
+}

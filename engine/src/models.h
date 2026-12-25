@@ -67,8 +67,8 @@ int magma_entry_set(magma_entry *e, magma_opt o, const char *text);
 int magma_entry_from_args(magma_entry *e, const magma_args *a, char *err, size_t err_len);
 
 // Gives a command line read (magma_args_read) its model: when the command takes a GGUF first and the
-// argument there is a name of the map at path, or serve is given none, the argument becomes that
-// entry's GGUF. Its files are added where the command takes them, and for serve its options, each only
+// argument there is a name of the map at path, or serve or benchmark is given none, the argument becomes that
+// entry's GGUF. Its files are added where the command takes them, and for those two its options, each only
 // where the command line sets neither it nor an option that excludes it. A name wins over a file of
 // the working folder, which ./name still gives. *m keeps the texts a points to and must outlive it;
 // zeroed by the caller, freed with magma_models_free. 0, or -1 with the reason in err.

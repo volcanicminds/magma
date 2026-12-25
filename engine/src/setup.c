@@ -761,7 +761,7 @@ static int ends_with(const char *s, const char *end) {
 
 int magma_uninstall(const char *map, int yes, FILE *in, FILE *out) {
     // The folders magma makes in its own; models apart, since it may hold what the user put there.
-    static const char *const made[] = {"ahead", "drafters", "tmp", "states"};
+    static const char *const made[] = {"ahead", "drafters", "tmp", "states", "benchmarks"};
     char err[1024], path[PATH_MAX];
     const char *home = magma_home();
     magma_ask_io io = magma_ask_open(in, out);
