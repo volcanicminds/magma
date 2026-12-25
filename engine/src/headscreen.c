@@ -252,6 +252,15 @@ uint32_t magma_headscreen_listed(const magma_headscreen *h) {
     return n;
 }
 
+uint32_t magma_headscreen_astray(const magma_headscreen *h, uint32_t n_tok) {
+    const int32_t *row = (const int32_t *)((const uint8_t *)magma_buf_ptr(h->work) + h->chunk);
+    const uint32_t n_chunk = chunks(h->n_vocab);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < n_tok * n_chunk; i++)
+        n += (uint32_t)row[i] >= h->n_vocab || (uint32_t)row[i] / MAGMA_HS_CHUNK != i % n_chunk;
+    return n;
+}
+
 void magma_headscreen_whole(const magma_headscreen *h, const float *x, float *y) {
     job j = {.h = h, .x = x, .y = y};
     rows_apply(h, &j, whole_part);

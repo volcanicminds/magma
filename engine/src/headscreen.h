@@ -45,6 +45,9 @@ uint32_t magma_headscreen_settle(const magma_headscreen *h, uint32_t n_tok, cons
                                  uint32_t best_stride);
 // The rows the last launch multiplied, over its inputs, or more than its list holds.
 uint32_t magma_headscreen_listed(const magma_headscreen *h);
+// How many of the rows the last launch, of n_tok inputs, scored first are not in their chunk, the
+// head's end included: 0, whatever the inputs hold. For the check.
+uint32_t magma_headscreen_astray(const magma_headscreen *h, uint32_t n_tok);
 // Every score of the input x into y[0..n_vocab), on the CPU: the whole product, summed in another
 // order than the GPU's.
 void magma_headscreen_whole(const magma_headscreen *h, const float *x, float *y);

@@ -3047,8 +3047,9 @@ static void check_headscreen(kc *c) {
             fail(c, "output head's codes");
             goto done;
         }
+        const uint32_t astray = magma_headscreen_astray(h, n_tok);
         const uint32_t again = magma_headscreen_settle(h, n_tok, x, got, best, SCREEN_BEST_STRIDE);
-        uint64_t n_diff = k ? again != n_tok : again == 0;
+        uint64_t n_diff = astray + (k ? again != n_tok : again == 0);
         for (uint32_t t = 0; t < n_tok; t++) {
             uint32_t pick;
             memcpy(&pick, best + t * SCREEN_BEST_STRIDE, sizeof pick);

@@ -156,7 +156,9 @@ kernel void headscreen_scan(
         const int i = lane < nsg ? ids[t][lane] : INT_MAX;
         const float top = simd_max(k);
         const int id = simd_min(k == top ? i : INT_MAX);
-        if (lane == 0) chunk[t*args.n_chunk + g] = id;
+        // Estimates that are not numbers have no best: the chunk's first row, since headscreen_seed
+        // reads and writes at whatever row stands here.
+        if (lane == 0) chunk[t*args.n_chunk + g] = id == INT_MAX ? int(g)*MAGMA_HS_CHUNK : id;
     }
 }
 
