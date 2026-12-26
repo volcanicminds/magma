@@ -3177,7 +3177,8 @@ static int attention(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, co
             magma_errf(err, err_len, "positions %u to %u, outside the context of %u tokens", p, p + n - 1, f->n_ctx);
             return -1;
         }
-        if (kv_room(f, (uint64_t)p + n, err, err_len) != 0) return -1;
+        // The MTP draft's own cache has the whole context's rows, and its cell may be the first past the trunk's.
+        if (!mtp && kv_room(f, (uint64_t)p + n, err, err_len) != 0) return -1;
     }
     const at_layer *A = &f->at[il];
     const uint32_t hd = hp->head_dim, nh = hp->n_head;
