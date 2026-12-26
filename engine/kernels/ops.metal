@@ -1446,13 +1446,13 @@ kernel void causal_mask(
 // last). With n_pool = (pos + 1) / pool whole pools scored, the cells of the n_top best, equal
 // scores taken lowest pool first (as llama.cpp's kernel_top_k_f32_i32, which ranks ties in column
 // order), and the cells after the last whole pool up to pos; with n_pool <= n_top every cell up to
-// pos. One threadgroup: a radix select of the n_top-th largest key on the scores' bits,
-// four 8-bit passes (a simdgroup's count of a bucket stays under 2^16 while n_pool <= 2047 * the
-// threads, which the host checks), then each thread lists a contiguous run of pools, its ties
-// ranked after those of the runs before it, from the count of pools kept before it; the
-// host sizes n_idx for the most cells a row can show. Threadgroups are a multiple of 32 threads, at
-// most 1024. One threadgroup per token t of a batch, at pos + t, its score row args.n_pool floats
-// apart.
+// pos. One threadgroup: a radix select of the n_top-th largest key on the scores' bits, at most
+// four 8-bit passes, fewer when a bucket holds just the keys still wanted (a simdgroup's count of a
+// bucket stays under 2^16 while n_pool <= 2047 * the threads, which the host checks), then each
+// thread lists a contiguous run of pools, its ties ranked after those of the runs before it, from
+// the count of pools kept before it; the host sizes n_idx for the most cells a row can show.
+// Threadgroups are a multiple of 32 threads, at most 1024. One threadgroup per token t of a batch,
+// at pos + t, its score row args.n_pool floats apart.
 kernel void qsa_list(
         constant magma_kargs_qsa_list & args,
         device const float * score,
@@ -1467,7 +1467,7 @@ kernel void qsa_list(
     // the many equal top bytes of a pass contend within a simdgroup only.
     threadgroup atomic_uint histo[32*128];
     threadgroup uint total[256];
-    threadgroup uint found[2];
+    threadgroup uint found[3];
     threadgroup uint part_above[32], part_ties[32], part_kept[32];
     score += (uint64_t) t*args.n_pool;
     idx   += (uint64_t) t*args.n_idx;
@@ -1507,6 +1507,7 @@ kernel void qsa_list(
                     if (acc + c >= desired) {
                         found[0] = j;
                         found[1] = acc;
+                        found[2] = c;
                         break;
                     }
                     acc += c;
@@ -1515,7 +1516,14 @@ kernel void qsa_list(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         prefix |= found[0] << (uint) shift;
         desired -= found[1];
+        // A bucket of just the keys still wanted ends the search: every key from its lowest up is kept,
+        // with no tie to rank. n_pool > n_top puts a key below it, so prefix is not 0.
+        const bool whole = found[2] == desired;
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (whole) {
+            --prefix;
+            break;
+        }
     }
     const uint thr = prefix;
     const int chunk = (n_pool + ntg - 1)/ntg, lo = min((int) tid*chunk, n_pool), hi = min(lo + chunk, n_pool);

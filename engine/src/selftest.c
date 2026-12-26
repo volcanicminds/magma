@@ -3021,6 +3021,7 @@ static int test_qsa_batch(void) {
     } cases[] = {
         {"small", 32, 2, 4, 8, 30, 40},
         {"Qwen4's shape across its first sparse position", 128, 4, 4, 512, 2050, 250},
+        {"Qwen4's shape with several pools a thread", 128, 4, 4, 512, 40000, 6},
     };
     int failed = 0;
     for (size_t c = 0; !failed && c < sizeof cases / sizeof cases[0]; c++) {
