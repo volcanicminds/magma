@@ -116,15 +116,19 @@ static int refuse_existing(const char *out, char *err, size_t err_len) {
     return -1;
 }
 
-FILE *magma_part_open(const char *out, int src, char *part, char *err, size_t err_len) {
+// Whether the file open as fd is the one path names.
+static int is_file(int fd, const char *path) {
+    struct stat a, b;
+    return fd >= 0 && fstat(fd, &a) == 0 && lstat(path, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+FILE *magma_part_open(const char *out, int src, int src2, char *part, char *err, size_t err_len) {
     if (refuse_existing(out, err, err_len) != 0) return NULL;
     if (snprintf(part, PATH_MAX, "%s.part", out) >= PATH_MAX) {
         magma_errf(err, err_len, "%s: path too long", out);
         return NULL;
     }
-    struct stat from, there;
-    if (src >= 0 && fstat(src, &from) == 0 && lstat(part, &there) == 0 && from.st_dev == there.st_dev &&
-        from.st_ino == there.st_ino) {
+    if (is_file(src, part) || is_file(src2, part)) {
         magma_errf(err, err_len, "%s is the file read, and the copy is written under that name first: rename it", part);
         return NULL;
     }

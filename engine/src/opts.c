@@ -355,6 +355,8 @@ const magma_cmd_def magma_cmds[MAGMA_CMD_COUNT] = {
                       1, 1, 0},
     [MAGMA_CMD_REALIGN] = {"realign", "<gguf> <out gguf>",
                            "a copy of a model aligned to 4 KiB, checked against it: less CPU work while decoding", 2, 2, 0},
+    [MAGMA_CMD_MIX] = {"mix", "<gguf> <second gguf> <layers> <out gguf>",
+                       "a copy of a model with the experts of some layers (0-9,11) from another quantization of it", 4, 4, 0},
     [MAGMA_CMD_DRAFTER] = {"drafter", "<checkpoint folder> <out gguf>",
                            "converts a DFlash 2 drafter's config.json and model.safetensors to the GGUF magma reads", 2, 2,
                            0},
@@ -714,12 +716,15 @@ void magma_help(FILE *out, int cmd) {
                                         MAGMA_CMD_BENCHMARK, MAGMA_CMD_UNINSTALL, MAGMA_CMD_WIZARD, MAGMA_CMD_RUN,
                                         MAGMA_CMD_HELP},
                                steps[] = {MAGMA_CMD_REALIGN, MAGMA_CMD_DRAFTER, MAGMA_CMD_PROFILE, MAGMA_CMD_AHEAD,
-                                          MAGMA_CMD_RECOMMEND};
+                                          MAGMA_CMD_RECOMMEND},
+                               files[] = {MAGMA_CMD_MIX};
         char listed[MAGMA_CMD_COUNT] = {0};
         fprintf(out, "usage: magma [options] <command> <arguments> [options]\n");
         for (size_t k = 0; k < sizeof use / sizeof *use; k++) print_cmd(out, use[k], listed);
         fprintf(out, "\nthe steps of setup, one by one:\n");
         for (size_t k = 0; k < sizeof steps / sizeof *steps; k++) print_cmd(out, steps[k], listed);
+        fprintf(out, "\na model of your own:\n");
+        for (size_t k = 0; k < sizeof files / sizeof *files; k++) print_cmd(out, files[k], listed);
         fprintf(out, "\nmeasures and checks of the engine:\n");
         for (int c = 0; c < MAGMA_CMD_COUNT; c++)
             if (!listed[c]) print_cmd(out, (magma_cmd)c, listed);

@@ -32,7 +32,7 @@ Run the binary where the Metal GPU is visible: a sandbox that hides the device m
 | `chat.c`, `reply.c`, `tokenizer.c`, `unicode.c`, `json.c`, `sampler.c` | chat prompts, replies and tool calls, tokens, sampling |
 | `schema.c`, `schemagbnf.c`, `grammar.c` | tool schemas turned into grammars, and the grammars' matcher |
 | `ref.c`, `refgpu.c`, `quant.c`, `dfref.c` | the CPU reference the kernels are checked against |
-| `realign.c`, `dfconvert.c`, `aheadfit.c` | a model's copy aligned to 4 KiB, a DFlash 2 drafter's checkpoint converted to the GGUF magma reads, the read-ahead's matrices fitted on a text |
+| `realign.c`, `dfconvert.c`, `aheadfit.c` | a model's copy aligned to 4 KiB, with the experts of some layers from a second file if asked, a DFlash 2 drafter's checkpoint converted to the GGUF magma reads, the read-ahead's matrices fitted on a text |
 | `selftest.c`, `kcheck.c`, `kld.c`, `qsacheck.c` | the checks |
 
 `text/` holds the text `magma ahead` reads. In `kernels/`, the files named `ggml*` hold kernels taken from llama.cpp, `rtile.metal` holds the register tile of the fast mode, `headscreen.metal` its output head's, `dflash.metal` the drafter's kernels and `ops.metal` the smaller kernels of the engine's own. The headers are shared between the C code and the kernels.

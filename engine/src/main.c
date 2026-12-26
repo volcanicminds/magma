@@ -6316,10 +6316,13 @@ static int run_command(const magma_args *a, const char *argv0) {
     case MAGMA_CMD_BENCHMARK:
         return magma_benchmark(a, stdout);
     case MAGMA_CMD_REALIGN:
+    case MAGMA_CMD_MIX:
     case MAGMA_CMD_DRAFTER: {
         char err[1024];
-        if ((a->cmd == MAGMA_CMD_REALIGN ? magma_realign : magma_dfconvert)(P[0], P[1], stdout, err, sizeof err) == 0)
-            return 0;
+        const int rc = a->cmd == MAGMA_CMD_REALIGN ? magma_realign(P[0], P[1], stdout, err, sizeof err)
+                       : a->cmd == MAGMA_CMD_MIX   ? magma_mix(P[0], P[1], P[2], P[3], stdout, err, sizeof err)
+                                                   : magma_dfconvert(P[0], P[1], stdout, err, sizeof err);
+        if (rc == 0) return 0;
         fprintf(stderr, "%s\n", err);
         return 1;
     }

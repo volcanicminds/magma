@@ -16,7 +16,19 @@
 int magma_realign(const char *in, const char *out, FILE *show, char *err, size_t err_len);
 
 // Whether copy is in realigned: every metadata value's bytes equal but the alignment's, every tensor's
-// name, type, shape and bytes equal, every offset on the grid. With slices and on_grid, the expert slices
-// and those of them that start and end on the grid. 0, or -1 with the first difference in err.
+// name, type, shape and bytes equal, every offset on the grid. slices and on_grid, each if not NULL, get
+// the expert slices and those of them that start and end on the grid. 0, or -1 with the first difference
+// in err.
 int magma_realign_check(const char *in, const char *copy, uint64_t *slices, uint64_t *on_grid, char *err,
                         size_t err_len);
+
+// The same copy with the routed experts of some blocks taken from donor, another quantization of the same
+// model: layers names the blocks, numbers and ranges as "0-9,11". Metadata, router and every other tensor
+// stay in's. Refused when the architectures differ, or a block's experts are missing from one of the files,
+// of another shape, or of a type magma does not read; that donor is the same model is the caller's to know.
+int magma_mix(const char *in, const char *donor, const char *layers, const char *out, FILE *show, char *err,
+              size_t err_len);
+
+// magma_realign_check for a mix: the blocks in layers must hold donor's experts, all the rest in's.
+int magma_mix_check(const char *in, const char *donor, const char *layers, const char *copy, uint64_t *slices,
+                    uint64_t *on_grid, char *err, size_t err_len);

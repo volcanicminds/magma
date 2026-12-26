@@ -3559,6 +3559,8 @@ static int test_convert(void) {
         magma_gguf_close(&g);
     }
     if (!ok) printf("  %s\n", err);
+    // The counts are optional: setup checks a copy it finds with neither.
+    ok = ok && magma_realign_check(in, out, NULL, NULL, err, sizeof err) == 0;
     failed |= report(ok, "a GGUF realigned to 4 KiB, its bytes the original's");
     // One byte changed in the copy's data is found, and a copy there already is not written over.
     const int fd = open(out, O_RDWR);
@@ -3570,6 +3572,125 @@ static int test_convert(void) {
     if (null) fclose(null);
     unlink(in);
     unlink(out);
+    rmdir(dir);
+    return failed;
+}
+
+// A model of blocks 0 to n_blocks - 1, two experts of 4 rows of 32 values each, and one tensor more; the
+// data's bytes count up from first.
+static void make_moe_gguf(blob *b, uint32_t type, int n_blocks, const char *arch, uint8_t first) {
+    static const char *const proj[] = {"gate", "up", "down"};
+    const uint64_t size = (type == MAGMA_T_F32 ? 128 : 34) * 4 * 2, step = (size + 31) / 32 * 32;
+    memset(b, 0, sizeof *b);
+    put(b, "GGUF", 4);
+    put_u32(b, 3);
+    put_u64(b, (uint64_t)n_blocks * 3 + 1);
+    put_u64(b, 1);
+    put_str(b, "general.architecture");
+    put_u32(b, MAGMA_V_STRING);
+    put_str(b, arch);
+    for (int i = 0; i <= n_blocks * 3; i++) {
+        char name[64] = "t";
+        if (i < n_blocks * 3) snprintf(name, sizeof name, "blk.%d.ffn_%s_exps.weight", i / 3, proj[i % 3]);
+        put_str(b, name);
+        put_u32(b, 3);
+        put(b, (const uint64_t[]){32, 4, 2}, 24);
+        put_u32(b, type);
+        put_u64(b, step * (uint64_t)i);
+    }
+    b->len = (b->len + 31) / 32 * 32;
+    for (uint64_t i = 0; i < step * ((uint64_t)n_blocks * 3 + 1); i++) b->data[b->len++] = (uint8_t)(first + i * 7);
+}
+
+// A mix (realign.h): the named blocks' experts are the second file's, all the rest the model's.
+static int test_mix(void) {
+    int failed = 0;
+    const char *tmp = getenv("TMPDIR");
+    char dir[1024], in[1100], donor[1100], other[1100], out[1100], part[1110], err[1024] = "";
+    snprintf(dir, sizeof dir, "%s/magma-mix-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) return report(0, "mix: a temporary directory");
+    snprintf(in, sizeof in, "%s/in.gguf", dir);
+    snprintf(donor, sizeof donor, "%s/donor.gguf", dir);
+    snprintf(other, sizeof other, "%s/other.gguf", dir);
+    snprintf(out, sizeof out, "%s/out.gguf", dir);
+    snprintf(part, sizeof part, "%s.part", out);
+    blob a, d, o;
+    make_moe_gguf(&a, MAGMA_T_F32, 2, "test", 0);
+    make_moe_gguf(&d, MAGMA_T_Q8_0, 2, "test", 100);
+    make_moe_gguf(&o, MAGMA_T_Q8_0, 2, "tset", 100);
+    FILE *null = fopen("/dev/null", "w");
+    magma_gguf g, ga, gd;
+    int ok = null && magma_file_replace(in, a.data, a.len, err, sizeof err) == 0 &&
+             magma_file_replace(donor, d.data, d.len, err, sizeof err) == 0 &&
+             magma_file_replace(other, o.data, o.len, err, sizeof err) == 0 &&
+             magma_mix(in, donor, "1", out, null, err, sizeof err) == 0 && access(part, F_OK) != 0;
+    // Read here with the parser alone, not with the check the command itself runs.
+    uint64_t last = 0;  // where block 1's gate begins in the mix
+    if (ok && magma_gguf_open(&g, out, NULL, err, sizeof err) == 0) {
+        ok = magma_gguf_parse(&ga, a.data, a.len, NULL, err, sizeof err) == 0;
+        if (ok && magma_gguf_parse(&gd, d.data, d.len, NULL, err, sizeof err) != 0) {
+            magma_gguf_close(&ga);
+            ok = 0;
+        }
+        if (ok) {
+            uint8_t got[1024];
+            ok = g.n_tensors == 7;
+            for (uint64_t i = 0; ok && i < 7; i++) {
+                const int mixed = i >= 3 && i < 6;
+                const magma_tensor *w = mixed ? &gd.tensors[i] : &ga.tensors[i], *t = &g.tensors[i];
+                const uint8_t *want = mixed ? d.data + gd.data_start + w->offset : a.data + ga.data_start + w->offset;
+                ok = t->type == w->type && t->size == w->size && t->size <= sizeof got && t->offset % 4096 == 0 &&
+                     pread(g.fd, got, t->size, (off_t)(g.data_start + t->offset)) == (ssize_t)t->size &&
+                     memcmp(got, want, t->size) == 0;
+            }
+            last = g.data_start + g.tensors[3].offset;
+            magma_gguf_close(&ga);
+            magma_gguf_close(&gd);
+        }
+        magma_gguf_close(&g);
+    } else {
+        ok = 0;
+    }
+    if (!ok) printf("  %s\n", err);
+    failed |= report(ok, "a mix: block 1's experts the second file's, all the rest the model's");
+
+    ok = magma_mix_check(in, donor, "0-1", out, NULL, NULL, err, sizeof err) != 0 &&
+         magma_mix_check(in, donor, "0", out, NULL, NULL, err, sizeof err) != 0 &&
+         magma_realign_check(in, out, NULL, NULL, err, sizeof err) != 0 &&
+         magma_mix_check(in, donor, "1,1", out, NULL, NULL, err, sizeof err) == 0;
+    const int fd = open(out, O_RDWR);
+    const uint8_t wrong = 0xA5;
+    ok = ok && fd >= 0 && pwrite(fd, &wrong, 1, (off_t)last + 10) == 1 &&
+         magma_mix_check(in, donor, "1", out, NULL, NULL, err, sizeof err) != 0 && strstr(err, "bytes differ");
+    if (fd >= 0) close(fd);
+    unlink(out);
+    failed |= report(ok, "a mix of other blocks than the ones named, or with a changed byte, found");
+
+    // Every refusal leaves no file behind.
+    static const char *const lists[] = {"", "a", "1-0", "1,", ",1", "0--1", "-1", "0-", "0 1", "2", "0-5"};
+    ok = null != NULL;
+    for (size_t i = 0; i < sizeof lists / sizeof *lists; i++)
+        if (null && (magma_mix(in, donor, lists[i], out, null, err, sizeof err) == 0 || access(out, F_OK) == 0 ||
+                     access(part, F_OK) == 0)) {
+            printf("  layers \"%s\" accepted\n", lists[i]);
+            unlink(out);
+            ok = 0;
+        }
+    ok = ok && magma_mix(in, other, "1", out, null, err, sizeof err) != 0 && strstr(err, "one architecture");
+    // The second file named as the mix's temporary file: refused, and still whole.
+    size_t kept_len = 0;
+    char *kept = NULL;
+    ok = ok && magma_file_replace(part, d.data, d.len, err, sizeof err) == 0 &&
+         magma_mix(in, part, "1", out, null, err, sizeof err) != 0 && strstr(err, "is the file read") &&
+         (kept = magma_file_read(part, d.len, &kept_len, err, sizeof err)) != NULL && kept_len == d.len &&
+         memcmp(kept, d.data, d.len) == 0;
+    free(kept);
+    failed |= report(ok, "a mix refused: bad layers, another architecture, the second file as the temporary one");
+    if (null) fclose(null);
+    unlink(part);
+    unlink(in);
+    unlink(donor);
+    unlink(other);
     rmdir(dir);
     return failed;
 }
@@ -5615,6 +5736,7 @@ int magma_selftest(void) {
     failed |= test_thermal_awake();
     failed |= test_profile();
     failed |= test_convert();
+    failed |= test_mix();
     failed |= test_aheadfit();
     failed |= test_ask();
     failed |= test_models();
