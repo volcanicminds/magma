@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "bytes.h"
+#include "exl3.h"
 #include "gguf.h"
 #include "kargs.h"
 #include "kernels.h"
@@ -75,6 +76,7 @@ typedef struct {
 // expert cache holds.
 typedef struct {
     magma_arg attn_norm, post_norm, router, shexp_gate_inp, shexp[MAGMA_N_PROJ];
+    magma_arg exl3[MAGMA_EXL3_N];  // the scales of EXL3's experts, from MAGMA_EXL3_SU on, when they are that type
 } ffn_layer;
 
 // qwen4exp's hyper-connection tensors of a layer, in place of its two norms, and those of its
@@ -322,6 +324,7 @@ struct magma_fwd {
     uint64_t qfull, k, v, attn, tmp;
     uint64_t ik, imean;                       // qwen4exp's indexer: the raw key, a pool's mean
     uint64_t logits, eg, eu, ed, sg, su, sd;  // the MoE block
+    uint64_t runs;                            // a step's experts grouped (magma_k_exl3_runs), of EXL3's experts
     uint64_t glogits;                         // the read-ahead guesses' router logits, one a token
     uint64_t node[MAGMA_FWD_N_NODES];           // magma_fwd_layer's intermediates
     uint64_t pred_norm;                       // the next layer's router input
@@ -1384,6 +1387,7 @@ static int fwd_layout(magma_fwd *f, const magma_model *m, uint32_t n_ctx, int kv
     const uint32_t n = hp->n_embd, nu = hp->n_expert_used;
     f->logits = take(&scratch_len, hp->n_expert);
     f->glogits = take(&scratch_len, (uint64_t)MAGMA_FWD_MAX_STEP * hp->n_expert);
+    f->runs = take_bytes(&scratch_len, magma_k_exl3_runs_bytes());
     f->eg = take(&scratch_len, (uint64_t)nu * hp->n_ff_exp);
     f->eu = take(&scratch_len, (uint64_t)nu * hp->n_ff_exp);
     f->ed = take(&scratch_len, (uint64_t)nu * n);
@@ -1572,6 +1576,8 @@ magma_fwd *magma_fwd_new(magma_gpu *gpu, const magma_model *m, const magma_weigh
                  bind(f, w, L->post_norm, 1, &F->post_norm, err, err_len);
         }
         for (int p = 0; p < MAGMA_N_PROJ && !rc; p++) rc = bind(f, w, L->shexp[p], 0, &F->shexp[p], err, err_len);
+        for (int k = MAGMA_EXL3_SU; k < MAGMA_EXL3_N && L->exl3[k] && !rc; k++)
+            rc = bind(f, w, L->exl3[k], 0, &F->exl3[k], err, err_len);
         if (rc) {
             magma_fwd_free(f);
             return NULL;
@@ -3251,6 +3257,33 @@ static expert_src experts_of(const magma_fwd *f, uint32_t il) {
     return s;
 }
 
+// Whether layer il's routed experts are EXL3's codes, and what their launchers read (kernels.h), the
+// experts in s's slots. Their input turned goes in eu, the separate up product's output, which these
+// never write: [n_tok][n_embd] in the room of [n_tok][n_used][n_ff].
+static int is_exl3(const magma_fwd *f, uint32_t il) { return magma_layer_at(f->m, il)->exl3[MAGMA_EXL3_SU] != NULL; }
+
+static magma_k_exl3 exl3_of(const magma_fwd *f, uint32_t il, const expert_src *s) {
+    const magma_hparams *hp = &f->m->hp;
+    const magma_arg *scale = f->ff[il].exl3;
+    return (magma_k_exl3){
+        .n_embd = hp->n_embd,
+        .n_ff = hp->n_ff_exp,
+        .n_expert = hp->n_expert,
+        .n_used = hp->n_expert_used,
+        .n_slot = s->n_slot,
+        .expert_bytes = magma_layer_at(f->m, il)->expert_bytes[MAGMA_PROJ_GATE],
+        .gate = s->pool[MAGMA_PROJ_GATE],
+        .up = s->pool[MAGMA_PROJ_UP],
+        .down = s->pool[MAGMA_PROJ_DOWN],
+        .slots = s->table,
+        .su = scale[MAGMA_EXL3_SU],
+        .sv_gate = scale[MAGMA_EXL3_SV_GATE],
+        .sv_up = scale[MAGMA_EXL3_SV_UP],
+        .su_down = scale[MAGMA_EXL3_SU_DOWN],
+        .sv_down = scale[MAGMA_EXL3_SV_DOWN],
+    };
+}
+
 static int experts(magma_batch *b, const magma_fwd *f, uint32_t il, int proj, uint32_t n_tok, magma_arg x, magma_arg ids,
                    magma_arg y, char *err, size_t err_len) {
     const magma_layer *L = magma_layer_at(f->m, il);
@@ -3364,11 +3397,17 @@ static int moe(magma_fwd *f, magma_batch *b, uint32_t il, const fwd_rows *r, mag
     const int guess = f->st.token_ahead > 0 && il + 1 < hp->n_layer;  // stream_arm's choice
     const magma_arg fit = {f->ahead_fit, il * f->ahead_fit_stride}, glogits = {f->scratch, f->glogits};
     const uint32_t pause = !mtp && f->st.on ? f->st.next + 2 * il + 1 : 0;  // the fence's value, 0 for none
-    // The guess's product reads the router's input and writes logits of its own: one concurrent
-    // group with the router's, then both routes in one launch.
-    magma_batch_concurrent(b, guess);
+    const int exl3 = is_exl3(f, il);
+    const expert_src src = experts_of(f, il);
+    const magma_k_exl3 X = exl3 ? exl3_of(f, il, &src) : (magma_k_exl3){0};
+    const magma_arg runs = {f->scratch, f->runs};
+    // The guess's product reads the router's input and writes logits of its own, and so does the turn
+    // EXL3's experts read it through: one concurrent group with the router's, then both routes in one
+    // launch.
+    magma_batch_concurrent(b, guess || exl3);
     const int router =
         matvec_n(f, b, router_of(f, il), F->router, nt, in, logits, err, err_len) ||
+        (exl3 && magma_k_exl3_in(b, &X, nt, 0, in, eu, err, err_len)) ||
         (guess &&
          (f->ahead_fit
               ? magma_k_matvec_n(b, MAGMA_T_BF16, hp->n_embd, hp->n_expert, nt, fit, in, glogits, err, err_len)
@@ -3380,11 +3419,16 @@ static int moe(magma_fwd *f, magma_batch *b, uint32_t il, const fwd_rows *r, mag
                : magma_k_route(b, hp->n_expert, nu, hp->n_expert_norm, nt, logits, ids, weights, err, err_len)) ||
         // A pause runs the shared expert, which reads no expert slot, while the service fills them;
         // without one it keeps its place after the routed experts.
-        (pause && (magma_batch_publish(b, f->st.fence, pause, err, err_len) ||
-                   shared_expert(f, b, L, F, hp->n_ff_shexp, nt, in, sg, su, sd, err, err_len) ||
+        (pause && magma_batch_publish(b, f->st.fence, pause, err, err_len)) ||
+        (exl3 && nt > 1 && magma_k_exl3_runs(b, &X, nt, ids, runs, err, err_len)))
+        return -1;
+    // The grouping reads the ids alone: the shared expert's first launch does not wait for it.
+    if (pause && exl3 && nt > 1) magma_batch_beside(b);
+    if ((pause && (shared_expert(f, b, L, F, hp->n_ff_shexp, nt, in, sg, su, sd, err, err_len) ||
                    magma_batch_await(b, f->st.fence, pause, err, err_len))) ||
-        experts_swiglu(b, f, il, nt, in, ids, eg, eu, err, err_len) ||
-        experts(b, f, il, MAGMA_PROJ_DOWN, nt, eg, ids, ed, err, err_len) ||
+        (exl3 ? magma_k_exl3_step(b, &X, nt, eu, ids, runs, eg, ed, err, err_len)
+              : experts_swiglu(b, f, il, nt, in, ids, eg, eu, err, err_len) ||
+                    experts(b, f, il, MAGMA_PROJ_DOWN, nt, eg, ids, ed, err, err_len)) ||
         (!pause && shared_expert(f, b, L, F, hp->n_ff_shexp, nt, in, sg, su, sd, err, err_len)) ||
         magma_k_moe_combine(b, hp->n_embd, nu, nt, ed, weights, sd, F->shexp_gate_inp, in, out, err, err_len))
         return -1;
@@ -4300,6 +4344,12 @@ static int prompt_routed(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t n_t
     // grouping and write regions of their own, so they form a concurrent group.
     if (magma_k_matmul_id_map(b, n_tok, hp->n_expert_used, hp->n_expert, eids, p_arg(f, f->p.mm_id), err, err_len))
         return -1;
+    if (is_exl3(f, il)) {
+        expert_src s = experts_of(f, il);
+        s.table = table, s.n_slot = n_slot;
+        const magma_k_exl3 X = exl3_of(f, il, &s);
+        return magma_k_exl3_prompt(b, &X, n_tok, eu, p_arg(f, f->p.mm_id), eg, y, err, err_len);
+    }
     // Gate and up with a fused kernel: their products and swiglu in one launch, eg's bytes rounded to
     // f16, which the down product reads; y keeps its bits.
     const magma_layer *L = &f->m->layers[il];
@@ -4639,9 +4689,14 @@ static int prompt_stage_rounds(magma_fwd *f, magma_batch *b, uint32_t il, const 
 }
 
 // The f16 copy of a micro-batch's MoE input in that the fused expert kernel reads (prompt_routed),
-// into eu, which the unfused products overwrite.
+// into eu, which the unfused products overwrite; turned for EXL3's experts.
 static int moe_in_f16(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t n_tok, magma_arg in, char *err,
                       size_t err_len) {
+    if (is_exl3(f, il)) {
+        const expert_src s = experts_of(f, il);
+        const magma_k_exl3 X = exl3_of(f, il, &s);
+        return magma_k_exl3_in(b, &X, n_tok, 1, in, p_arg(f, f->p.eu), err, err_len);
+    }
     return prompt_fused(f, il) &&
                    magma_k_to_f16(b, n_tok * f->m->hp.n_embd, in, p_arg(f, f->p.eu), err, err_len)
                ? -1

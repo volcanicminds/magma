@@ -79,6 +79,7 @@ struct magma_batch {
     int timed;  // holds the GPU's stamps: a dispatch per encoder
     int group;            // a concurrent group is open (magma_batch_concurrent)
     uint32_t in_group;    // dispatches added since it opened
+    int beside;           // the next dispatch takes no barrier (magma_batch_beside)
     uint32_t enc_n;       // dispatches in the current encoder
     uint32_t n_timed;
     uint16_t key[MAGMA_TIMING_MAX];  // each timed dispatch's entry in the GPU's times
@@ -588,6 +589,10 @@ int magma_batch_add(magma_batch *b, const magma_dispatch *d, char *err, size_t e
         for (uint32_t i = 0; i < d->n_args; i++)
             if (!d->args[i].buf || d->args[i].offset >= d->args[i].buf->len)
                 return fail(b, err, err_len, [NSString stringWithFormat:@"%s: argument %u outside its buffer", k, i]);
+        if (d->indirect && (!d->indirect->buf || d->indirect->offset % 4 ||
+                            d->indirect->offset + sizeof(MTLDispatchThreadgroupsIndirectArguments) > d->indirect->buf->len ||
+                            d->per_thread))
+            return fail(b, err, err_len, [NSString stringWithFormat:@"%s: indirect threadgroups outside their buffer", k]);
         if (d->shmem % 16 || d->shmem > b->gpu->max_shmem)
             return fail(b, err, err_len, [NSString stringWithFormat:@"%s: threadgroup memory %u not a multiple of 16 "
                                                                     "or above the device's %llu", k, d->shmem,
@@ -629,7 +634,9 @@ int magma_batch_add(magma_batch *b, const magma_dispatch *d, char *err, size_t e
         id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)b->enc;
         // The barrier makes the dispatch wait for, and see the writes of, every one before it in the
         // encoder; inside a concurrent group only the first one waits.
-        if (!b->timed && b->enc_n > 0 && !(b->group && b->in_group > 0)) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (!b->timed && b->enc_n > 0 && !(b->group && b->in_group > 0) && !b->beside)
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        b->beside = 0;
         b->enc_n++;
         if (b->group) b->in_group++;
         [enc setComputePipelineState:pso];
@@ -639,7 +646,11 @@ int magma_batch_add(magma_batch *b, const magma_dispatch *d, char *err, size_t e
         if (d->shmem) [enc setThreadgroupMemoryLength:d->shmem atIndex:0];
         const MTLSize grid = MTLSizeMake(d->grid[0], d->grid[1], d->grid[2]);
         const MTLSize group = MTLSizeMake(d->group[0], d->group[1], d->group[2]);
-        if (d->per_thread)
+        if (d->indirect)
+            [enc dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>)d->indirect->buf->buffer
+                                   indirectBufferOffset:d->indirect->offset
+                                  threadsPerThreadgroup:group];
+        else if (d->per_thread)
             [enc dispatchThreads:grid threadsPerThreadgroup:group];
         else
             [enc dispatchThreadgroups:grid threadsPerThreadgroup:group];
@@ -653,6 +664,8 @@ void magma_batch_concurrent(magma_batch *b, int on) {
     b->group = on != 0;
     b->in_group = 0;
 }
+
+void magma_batch_beside(magma_batch *b) { b->beside = 1; }
 
 int magma_batch_in_group(const magma_batch *b) { return b->group; }
 

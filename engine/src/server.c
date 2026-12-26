@@ -1727,7 +1727,7 @@ int magma_serve_check(const magma_model *m, char *err, size_t err_len) {
     for (uint32_t i = 0; i < m->hp.n_layer; i++)
         for (int p = 0; p < MAGMA_N_PROJ; p++) {
             const magma_tensor *t = m->layers[i].exps[p];
-            if (magma_k_matvec_id_has(t->type)) continue;
+            if (magma_k_matvec_id_has(t->type) || t->type == MAGMA_T_EXL3) continue;
             magma_errf(err, err_len, "%.*s is %s: magma runs routed experts of 4 bits or fewer", (int)t->name.len,
                        t->name.ptr, magma_type_name(t->type));
             return -1;

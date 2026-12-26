@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "exl3.h"
 #include "gguf.h"
 #include "kargs.h"
 
@@ -2742,6 +2743,209 @@ int magma_k_had128(magma_batch *b, uint32_t n, uint32_t n_vec, magma_arg x, magm
         .group = {32, 1, 1},
     };
     return magma_batch_add(b, &d, err, err_len);
+}
+
+_Static_assert(MAGMA_EXL3_ROWS == MAGMA_EXL3_BLOCK, "a threadgroup turns whole blocks");
+_Static_assert(MAGMA_EXL3_RUN == MAGMA_MATVEC_MAX_TOK, "a run holds a step's tokens");
+
+// The checks the EXL3 launchers share: m's shape and buffers, and n_tok tokens' x of x_size bytes a value.
+static int exl3_fits(const char *what, const magma_k_exl3 *m, uint32_t n_tok, char *err, size_t err_len) {
+    const uint64_t rows = m->n_expert, half = sizeof(uint16_t);
+    uint64_t pool;
+    if (m->n_embd == 0 || m->n_ff == 0 || m->n_embd % MAGMA_EXL3_ROWS || m->n_ff % MAGMA_EXL3_ROWS ||
+        (uint64_t)m->n_embd * m->n_expert > INT32_MAX || (uint64_t)m->n_ff * m->n_expert > INT32_MAX || m->n_expert == 0 ||
+        m->n_expert > 1024 || m->n_used == 0 || m->n_used > MM_ID_MAX_USED || m->n_slot == 0 || m->n_slot > INT32_MAX ||
+        n_tok == 0 || n_tok > INT32_MAX / m->n_used || m->expert_bytes % 4 ||
+        m->expert_bytes < (uint64_t)m->n_embd * m->n_ff / 4 ||
+        __builtin_mul_overflow((uint64_t)m->n_slot, m->expert_bytes, &pool)) {
+        snprintf(err, err_len, "%s: %u by %u, %u of %u experts for %u tokens, %u slots of %llu bytes", what, m->n_embd,
+                 m->n_ff, m->n_used, m->n_expert, n_tok, m->n_slot, (unsigned long long)m->expert_bytes);
+        return -1;
+    }
+    return fits(m->gate, pool, "exl3 gate", err, err_len) && fits(m->up, pool, "exl3 up", err, err_len) &&
+                   fits(m->down, pool, "exl3 down", err, err_len) &&
+                   fits(m->slots, rows * sizeof(int32_t), "exl3 slot table", err, err_len) &&
+                   fits(m->su, m->n_embd * half, "exl3 input scales", err, err_len) &&
+                   fits(m->sv_gate, rows * m->n_ff * half, "exl3 gate scales", err, err_len) &&
+                   fits(m->sv_up, rows * m->n_ff * half, "exl3 up scales", err, err_len) &&
+                   fits(m->su_down, rows * m->n_ff * half, "exl3 down input scales", err, err_len) &&
+                   fits(m->sv_down, rows * m->n_embd * half, "exl3 down scales", err, err_len)
+               ? 0
+               : -1;
+}
+
+static magma_kargs_exl3_id exl3_args(const magma_k_exl3 *m, int down) {
+    return (magma_kargs_exl3_id){
+        .ncols = (int32_t)(down ? m->n_ff : m->n_embd),
+        .nrows = (int32_t)(down ? m->n_embd : m->n_ff),
+        .n_used = (int32_t)m->n_used,
+        .n_expert = (int32_t)m->n_expert,
+        .n_slot = (int32_t)m->n_slot,
+        .words = m->expert_bytes / 4,
+    };
+}
+
+int magma_k_exl3_in(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, int half, magma_arg x, magma_arg y,
+                    char *err, size_t err_len) {
+    const uint64_t n = (uint64_t)n_tok * m->n_embd;
+    if (exl3_fits("exl3 input", m, n_tok, err, err_len) || !fits(x, n * sizeof(float), "exl3 input", err, err_len) ||
+        !fits(y, n * (half ? sizeof(uint16_t) : sizeof(float)), "exl3 turned input", err, err_len))
+        return -1;
+    const magma_kargs_exl3_id args = exl3_args(m, 0);
+    const magma_arg bufs[] = {x, m->su, y};
+    const magma_dispatch d = {
+        .kernel = half ? "moe_exl3_in_h" : "moe_exl3_in",
+        .consts = &args,
+        .consts_len = sizeof args,
+        .args = bufs,
+        .n_args = 3,
+        .grid = {m->n_embd / MAGMA_EXL3_ROWS, n_tok, 1},
+        .group = {32, 1, 1},
+    };
+    return magma_batch_add(b, &d, err, err_len);
+}
+
+uint64_t magma_k_exl3_runs_bytes(void) { return sizeof(magma_exl3_runs) + MAGMA_EXL3_IDS * sizeof(magma_exl3_run); }
+
+int magma_k_exl3_runs(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg ids, magma_arg runs, char *err,
+                      size_t err_len) {
+    if (exl3_fits("exl3 runs", m, n_tok, err, err_len)) return -1;
+    if (n_tok > MAGMA_MATVEC_MAX_TOK || n_tok * m->n_used > MAGMA_EXL3_IDS) {
+        snprintf(err, err_len, "exl3 runs: %u tokens of %u experts", n_tok, m->n_used);
+        return -1;
+    }
+    if (!fits(ids, (uint64_t)n_tok * m->n_used * sizeof(int32_t), "exl3 ids", err, err_len) ||
+        !fits(runs, magma_k_exl3_runs_bytes(), "exl3 runs", err, err_len))
+        return -1;
+    const magma_kargs_exl3_runs args = {
+        .n_tok = (int32_t)n_tok,
+        .n_used = (int32_t)m->n_used,
+        .n_expert = (int32_t)m->n_expert,
+        .groups = {(int32_t)(m->n_ff / MAGMA_EXL3_ROWS), (int32_t)(m->n_embd / MAGMA_EXL3_ROWS)},
+    };
+    const magma_arg bufs[] = {ids, runs, {runs.buf, runs.offset + sizeof(magma_exl3_runs)}};
+    const magma_dispatch d = {
+        .kernel = "moe_exl3_runs",
+        .consts = &args,
+        .consts_len = sizeof args,
+        .args = bufs,
+        .n_args = 3,
+        .grid = {1, 1, 1},
+        .group = {1, 1, 1},
+        .shmem = MAGMA_EXL3_IDS * 6 + 1024,  // moe_exl3_scratch
+    };
+    return magma_batch_add(b, &d, err, err_len);
+}
+
+// The gate and up, or the down, of a decode step: one launch for one token's ids, one a class of runs
+// otherwise, together in a concurrent group.
+static int exl3_step(magma_batch *b, const magma_k_exl3 *m, int down, uint32_t n_tok, const magma_arg *bufs,
+                     uint32_t n_bufs, magma_arg runs, char *err, size_t err_len) {
+    static const char *const one[2] = {"moe_exl3_gu_1", "moe_exl3_down_1"};
+    static const char *const names[2][MAGMA_EXL3_CLASSES] = {
+        {"moe_exl3_gu_r1", "moe_exl3_gu_r2", "moe_exl3_gu_r3", "moe_exl3_gu_r4", "moe_exl3_gu_r6", "moe_exl3_gu_r8"},
+        {"moe_exl3_down_r1", "moe_exl3_down_r2", "moe_exl3_down_r3", "moe_exl3_down_r4", "moe_exl3_down_r6",
+         "moe_exl3_down_r8"}};
+    static const uint32_t width[MAGMA_EXL3_CLASSES] = {1, 2, 3, 4, 6, 8};
+    magma_kargs_exl3_id args = exl3_args(m, down);
+    const uint32_t classes = n_tok == 1 ? 1 : MAGMA_EXL3_CLASS(n_tok) + 1;
+    int rc = 0;
+    if (classes > 1) magma_batch_concurrent(b, 1);
+    for (uint32_t c = 0; c < classes && !rc; c++) {
+        args.cls = (int32_t)c;
+        const magma_arg grid = {runs.buf, runs.offset + offsetof(magma_exl3_runs, grid) +
+                                              (down * MAGMA_EXL3_CLASSES + c) * 3 * sizeof(uint32_t)};
+        const magma_dispatch d = {
+            .kernel = n_tok == 1 ? one[down] : names[down][c],
+            .consts = &args,
+            .consts_len = sizeof args,
+            .args = bufs,
+            .n_args = n_bufs,
+            .grid = {(uint32_t)args.nrows / MAGMA_EXL3_ROWS, n_tok * m->n_used, 1},
+            .group = {32, 8, 1},
+            .shmem = (down ? 1 : 2) * width[c] * MAGMA_EXL3_ROWS * sizeof(float),
+            .indirect = n_tok == 1 ? NULL : &grid,
+        };
+        rc = magma_batch_add(b, &d, err, err_len);
+    }
+    if (classes > 1) magma_batch_concurrent(b, 0);
+    return rc;
+}
+
+int magma_k_exl3_step(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg xr, magma_arg ids, magma_arg runs,
+                      magma_arg g, magma_arg y, char *err, size_t err_len) {
+    if (exl3_fits("exl3 step", m, n_tok, err, err_len)) return -1;
+    if (n_tok > MAGMA_MATVEC_MAX_TOK || n_tok * m->n_used > MAGMA_EXL3_IDS) {
+        snprintf(err, err_len, "exl3 step: %u tokens of %u experts", n_tok, m->n_used);
+        return -1;
+    }
+    const uint64_t n = (uint64_t)n_tok * m->n_used;
+    if (!fits(xr, (uint64_t)n_tok * m->n_embd * sizeof(float), "exl3 turned input", err, err_len) ||
+        !fits(ids, n * sizeof(int32_t), "exl3 ids", err, err_len) ||
+        (n_tok > 1 && !fits(runs, magma_k_exl3_runs_bytes(), "exl3 runs", err, err_len)) ||
+        !fits(g, n * m->n_ff * sizeof(float), "exl3 gate and up", err, err_len) ||
+        !fits(y, n * m->n_embd * sizeof(float), "exl3 output", err, err_len))
+        return -1;
+    // One token's kernels read its ids; the others the list, whose head stands in the ids' place.
+    const magma_arg list = n_tok == 1 ? ids : runs,
+                    entries = n_tok == 1 ? ids : (magma_arg){runs.buf, runs.offset + sizeof(magma_exl3_runs)};
+    const magma_arg gu[] = {m->gate, m->up, m->sv_gate, m->sv_up, m->su_down, xr, m->slots, g, list, entries};
+    const magma_arg down[] = {m->down, m->sv_down, g, m->slots, y, list, entries};
+    return exl3_step(b, m, 0, n_tok, gu, 10, runs, err, err_len) || exl3_step(b, m, 1, n_tok, down, 7, runs, err, err_len)
+               ? -1
+               : 0;
+}
+
+int magma_k_exl3_prompt(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg xr, magma_arg scratch,
+                        magma_arg g, magma_arg y, char *err, size_t err_len) {
+    if (exl3_fits("exl3 prompt", m, n_tok, err, err_len)) return -1;
+    const uint64_t n = (uint64_t)n_tok * m->n_used;
+    if (!fits(xr, (uint64_t)n_tok * m->n_embd * sizeof(uint16_t), "exl3 turned input", err, err_len) ||
+        !fits(scratch, magma_k_matmul_id_scratch_bytes(n_tok, m->n_used, m->n_expert), "exl3 grouping", err, err_len) ||
+        !fits(g, n * m->n_ff * sizeof(uint16_t), "exl3 gate and up", err, err_len) ||
+        !fits(y, n * m->n_embd * sizeof(float), "exl3 output", err, err_len))
+        return -1;
+    const magma_arg entries = {scratch.buf, scratch.offset + mm_id_entries_at(n_tok, m->n_used, m->n_expert, NULL)};
+    const uint32_t tiles = (uint32_t)mm_id_max_tiles(n_tok, m->n_used, m->n_expert);
+    // One turned input a token for gate and up, one a token and slot for the down.
+    ggml_metal_kargs_mul_mm_id args = {
+        .ne00 = (int32_t)m->n_embd,
+        .ne02 = (int32_t)m->n_slot,
+        .nb02 = m->expert_bytes,
+        .ne11 = 1,
+        .nb11 = m->n_embd * sizeof(uint16_t),
+        .nb12 = m->n_embd * sizeof(uint16_t),
+        .ne20 = (int32_t)m->n_used,
+        .ne0 = (int32_t)m->n_ff,
+        .ne1 = (int32_t)m->n_used,
+    };
+    const magma_arg gu[] = {m->gate, m->up, m->sv_gate, m->sv_up, m->su_down, xr, scratch, entries, m->slots, g};
+    const magma_dispatch d_gu = {
+        .kernel = "moe_exl3_mm_gu",
+        .consts = &args,
+        .consts_len = sizeof args,
+        .args = gu,
+        .n_args = 10,
+        .grid = {tiles, m->n_ff / MAGMA_EXL3_ROWS, 1},
+        .group = {32, 8, 1},
+        .shmem = 8 * 32 * 40 * sizeof(uint16_t),  // MM_GU_LD halves a stage row; the 64 by 128 sums fit
+    };
+    if (magma_batch_add(b, &d_gu, err, err_len)) return -1;
+    args.ne00 = (int32_t)m->n_ff, args.ne0 = (int32_t)m->n_embd;
+    args.ne11 = (int32_t)m->n_used;
+    args.nb11 = m->n_ff * sizeof(uint16_t), args.nb12 = args.nb11 * m->n_used;
+    const magma_arg down[] = {m->down, m->sv_down, g, scratch, entries, m->slots, y};
+    const magma_dispatch d_down = {
+        .kernel = "moe_exl3_mm_down",
+        .consts = &args,
+        .consts_len = sizeof args,
+        .args = down,
+        .n_args = 7,
+        .grid = {tiles, m->n_embd / MAGMA_EXL3_ROWS, 1},
+        .group = {32, 4, 1},
+        .shmem = 32 * MAGMA_EXL3_ROWS * sizeof(float),  // the sums, over the stages
+    };
+    return magma_batch_add(b, &d_down, err, err_len);
 }
 
 int magma_k_add(magma_batch *b, uint32_t n, magma_arg x1, magma_arg x2, magma_arg y, char *err, size_t err_len) {

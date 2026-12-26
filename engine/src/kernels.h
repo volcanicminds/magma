@@ -380,6 +380,32 @@ int magma_k_exl3_mcg(magma_batch *b, uint32_t ncols, uint32_t nrows, uint32_t n_
 // n values (a multiple of 128), sign holding n halves.
 int magma_k_had128(magma_batch *b, uint32_t n, uint32_t n_vec, magma_arg x, magma_arg sign, magma_arg y, char *err,
                    size_t err_len);
+// A layer's routed experts from EXL3's codes (moe_exl3.metal; exl3.h has the format): n_embd and n_ff
+// multiples of 128, the pools' slots of expert_bytes each, one slot table for the three; scale holds
+// the F16 tensors from MAGMA_EXL3_SU on, by expert, not by slot.
+typedef struct {
+    uint32_t n_embd, n_ff, n_expert, n_used, n_slot;
+    uint64_t expert_bytes;
+    magma_arg gate, up, down, slots;
+    magma_arg su, sv_gate, sv_up, su_down, sv_down;
+} magma_k_exl3;
+// The MoE input x, [n_tok][n_embd], scaled and turned for the layer's gates and ups, into y as floats or
+// halves. Once for every product over the same x.
+int magma_k_exl3_in(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, int half, magma_arg x, magma_arg y,
+                    char *err, size_t err_len);
+// A decode step of up to MAGMA_MATVEC_MAX_TOK tokens. magma_k_exl3_runs groups its ids, [n_tok][n_used],
+// by expert into runs (magma_k_exl3_runs_bytes; needed from 2 tokens on, and reads no slot); then with xr
+// of magma_k_exl3_in, the gate and up into g, silu(gate) * up as the down reads it, [n_tok][n_used][n_ff]
+// floats, and the down of g into y, [n_tok][n_used][n_embd]. Zeros for an expert with no slot.
+uint64_t magma_k_exl3_runs_bytes(void);
+int magma_k_exl3_runs(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg ids, magma_arg runs, char *err,
+                      size_t err_len);
+int magma_k_exl3_step(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg xr, magma_arg ids, magma_arg runs,
+                      magma_arg g, magma_arg y, char *err, size_t err_len);
+// The same products of a prompt's batch over magma_k_matmul_id_map's grouping in scratch: xr and g
+// halves, the rows of an expert with no slot unwritten.
+int magma_k_exl3_prompt(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg xr, magma_arg scratch,
+                        magma_arg g, magma_arg y, char *err, size_t err_len);
 // y = silu(g) * u over n values; y may be g or u.
 int magma_k_swiglu(magma_batch *b, uint32_t n, magma_arg g, magma_arg u, magma_arg y, char *err, size_t err_len);
 

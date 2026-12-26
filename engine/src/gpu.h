@@ -98,6 +98,10 @@ typedef struct {
     uint32_t group[3];  // threads per threadgroup
     int per_thread;
     uint32_t shmem;     // bytes
+    // When set, the threadgroups are the three uint32_t there as the GPU finds them, written by an
+    // earlier dispatch (one of them zero: nothing runs); grid is then the most they can be, which a
+    // timed dispatch is listed under.
+    const magma_arg *indirect;
 } magma_dispatch;
 
 // Dispatches added to a batch run one after the other, each seeing the writes of the ones before,
@@ -120,6 +124,10 @@ int magma_batch_end(magma_batch *b, char *err, size_t err_len);
 // group sees the writes of all of them. The caller guarantees that no dispatch of a group reads or
 // writes memory another dispatch of the same group writes. A timed batch runs them one after the other.
 void magma_batch_concurrent(magma_batch *b, int on);
+// The next dispatch, in a group or not, runs beside the one before it: it waits for none, and what
+// comes after sees the writes of both. The caller guarantees that neither touches what the other
+// writes, and that all the next one reads was written before the last barrier.
+void magma_batch_beside(magma_batch *b);
 // Whether a concurrent group is open: a launcher that splits one product into independent
 // dispatches opens a group of its own only when none is.
 int magma_batch_in_group(const magma_batch *b);

@@ -23,9 +23,23 @@ static inline uint exl3_state(uint w0, uint w1, short j) {
     return (b == 0 ? w0 : (w0 >> b) | (w1 << (32 - b))) & 0xffffu;
 }
 
-static inline float exl3_mcg(uint s) {
+static inline half exl3_mcg(uint s) {
     const half2 h = as_type<half2>(((s * 0xCBAC1FEDu) & 0x8fff8fffu) ^ 0x3b603b60u);
-    return float(h.x + h.y);
+    return h.x + h.y;
+}
+
+// The 128-point Hadamard over 1/sqrt(128) of a simdgroup's values, 4 a lane.
+static inline void exl3_had(thread float *v, ushort lane) {
+    const float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
+    v[0] = a + c, v[1] = b + d, v[2] = a - c, v[3] = b - d;
+    for (ushort m = 1; m < 32; m <<= 1)
+#pragma clang loop unroll(full)
+        for (short k = 0; k < 4; k++) {
+            const float o = simd_shuffle_xor(v[k], m);
+            v[k] = (lane & m) ? o - v[k] : v[k] + o;
+        }
+#pragma clang loop unroll(full)
+    for (short k = 0; k < 4; k++) v[k] *= 0.08838834764831845f;
 }
 
 template <short NQ, short LV, short RL>
@@ -95,12 +109,6 @@ kernel void kernel_had128(constant magma_kargs_had128 &args [[buffer(0)]],
     const uint sbase = tgpig.x * 128 + 4 * tiisg;
     float v[4];
     for (short k = 0; k < 4; k++) v[k] = x[base + k] * float(sign[sbase + k]);
-    float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
-    v[0] = a + c, v[1] = b + d, v[2] = a - c, v[3] = b - d;
-    for (ushort m = 1; m < 32; m <<= 1)
-        for (short k = 0; k < 4; k++) {
-            const float o = simd_shuffle_xor(v[k], m);
-            v[k] = (tiisg & m) ? o - v[k] : v[k] + o;
-        }
-    for (short k = 0; k < 4; k++) y[base + k] = v[k] * 0.08838834764831845f;  // 1/sqrt(128)
+    exl3_had(v, tiisg);
+    for (short k = 0; k < 4; k++) y[base + k] = v[k];
 }
