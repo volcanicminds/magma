@@ -31,6 +31,7 @@
 #include "json.h"
 #include "chat.h"
 #include "dfconvert.h"
+#include "exl3.h"
 #include "gguf.h"
 #include "gpu.h"
 #include "http.h"
@@ -3695,6 +3696,200 @@ static int test_mix(void) {
     return failed;
 }
 
+// EXL3's experts (exl3.h): two experts of 128 by 128 in block 1 of a small model, from a folder's one file.
+enum { EX_DIM = 128, EX_CODES = EX_DIM * EX_DIM / 4, EX_EXPERTS = 2 };
+
+static uint8_t ex_byte(int e, int p, int part, int i) {
+    return (uint8_t)((uint32_t)(i + 1) * (2654435761u + 2u * (uint32_t)(e * 64 + p * 8 + part)) >> 19);
+}
+
+// The folder's file. The scales are fp16 of 0.5 and up; gate and up have one input scale.
+static size_t make_exl3_file(uint8_t *f, uint32_t mcg, int own_su) {
+    static const char *const proj[] = {"gate", "up", "down"}, *const what[] = {"trellis", "suh", "svh", "mcg"};
+    static const char *const shape[] = {"[8,8,32]", "[128]", "[128]", "[]"};
+    static const size_t size[] = {EX_CODES, 2 * EX_DIM, 2 * EX_DIM, 4};
+    char *h = (char *)f + 8;
+    size_t n = 0, at = 0;
+    n += (size_t)sprintf(h, "{\"__metadata__\":{\"format\":\"pt\"}");
+    for (int k = 0; k < EX_EXPERTS * 3 * 4; k++, at += size[(k - 1) % 4])
+        n += (size_t)sprintf(h + n, ",\"model.language_model.layers.1.mlp.experts.%d.%s_proj.%s\":{\"dtype\":\"%s\","
+                             "\"shape\":%s,\"data_offsets\":[%zu,%zu]}", k / 12, proj[k / 4 % 3], what[k % 4],
+                             k % 4 == 3 ? "I32" : k % 4 ? "F16" : "I16", shape[k % 4], at, at + size[k % 4]);
+    h[n++] = '}';
+    memcpy(f, &(uint64_t){n}, 8);
+    n += 8;
+    for (int k = 0; k < EX_EXPERTS * 3 * 4; k++) {
+        const int e = k / 12, p = k / 4 % 3, part = k % 4;
+        if (part == 3) memcpy(f + n, &mcg, 4);
+        for (int i = 0; part == 0 && i < EX_CODES; i++) f[n + (size_t)i] = ex_byte(e, p, 0, i);
+        for (int i = 0; part % 3 && i < EX_DIM; i++) {
+            const int shared = part == 1 && p < 2 && !own_su;
+            const uint16_t v = (uint16_t)(0x3800 | ex_byte(shared ? 0 : e, shared ? 0 : p, part, i));
+            memcpy(f + n + 2 * (size_t)i, &v, 2);
+        }
+        n += size[part];
+    }
+    return n;
+}
+
+// y = W x of expert e's matrix p from the format's own words: weight t of a tile by inputs, then by
+// outputs, is the 16 bits of the stream that end with its two, its value rounded to fp16; the rotations as signs, row by row.
+static void ex_expected(int e, int p, const float *x, double *y) {
+    static double c[EX_DIM][EX_DIM];  // [output][input]
+    for (int tile = 0; tile < 64; tile++) {
+        uint32_t w[16];
+        uint8_t b[64];
+        for (int i = 0; i < 64; i++) b[i] = ex_byte(e, p, 0, tile * 64 + i);
+        memcpy(w, b, 64);
+        for (int t = 0; t < 256; t++) {
+            uint32_t v = 0;
+            for (int j = 0; j < 16; j++) {
+                const int bit = (2 * t + 2 - 16 + j + 512) % 512;
+                v = v << 1 | (w[bit / 32] >> (31 - bit % 32) & 1);
+            }
+            v = (v * 0xCBAC1FEDu & 0x8fff8fffu) ^ 0x3b603b60u;
+            const uint8_t *half = (const uint8_t *)&v;
+            const int in = t / 8 % 4 * 2 + (const int[]){0, 1, 8, 9}[t % 4], out = t / 32 + t % 8 / 4 * 8;
+            c[tile % 8 * 16 + out][tile / 8 * 16 + in] = (double)(_Float16)(magma_f16(half) + magma_f16(half + 2));
+        }
+    }
+    double r[EX_DIM] = {0};
+    for (int i = 0; i < EX_DIM; i++)
+        for (int k = 0; k < EX_DIM; k++) {
+            const uint16_t su = (uint16_t)(0x3800 | ex_byte(p < 2 ? 0 : e, p < 2 ? 0 : p, 1, k));
+            r[i] += (__builtin_popcount(i & k) & 1 ? -1 : 1) * (double)x[k] * magma_f16((const uint8_t *)&su);
+        }
+    for (int o = 0; o < EX_DIM; o++) {
+        y[o] = 0;
+        for (int k = 0; k < EX_DIM; k++) {
+            double sum = 0;
+            for (int i = 0; i < EX_DIM; i++) sum += c[k][i] * r[i];
+            y[o] += (__builtin_popcount(o & k) & 1 ? -1 : 1) * sum;
+        }
+        const uint16_t sv = (uint16_t)(0x3800 | ex_byte(e, p, 2, o));
+        y[o] *= magma_f16((const uint8_t *)&sv) / EX_DIM;
+    }
+}
+
+static int write_file(const char *path, const void *p, size_t n) {
+    char err[512];
+    return magma_file_replace(path, p, n, err, sizeof err);
+}
+
+// A mix with a folder of EXL3's files: the codes in the kernels' order and the scales as tensors after the
+// model's own, whose products are the format's; every refusal by name.
+static int test_mix_exl3(void) {
+    static uint8_t f[65536], model[4096 + 7 * 131072];
+    int failed = 0;
+    const char *tmp = getenv("TMPDIR");
+    char dir[1024], in[1100], folder[1100], file[1200], out[1100], err[1024] = "";
+    snprintf(dir, sizeof dir, "%s/magma-exl3-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) return report(0, "exl3: a temporary directory");
+    snprintf(in, sizeof in, "%s/in.gguf", dir);
+    snprintf(folder, sizeof folder, "%s/exl3", dir);
+    snprintf(file, sizeof file, "%s/model.safetensors", folder);
+    snprintf(out, sizeof out, "%s/out.gguf", dir);
+    // The model: two blocks' experts in F32 and one tensor more, all of [128, 128, 2].
+    blob b;
+    memset(&b, 0, sizeof b);
+    put(&b, "GGUF", 4);
+    put_u32(&b, 3);
+    put_u64(&b, 7);
+    put_u64(&b, 1);
+    put_str(&b, "general.architecture");
+    put_u32(&b, MAGMA_V_STRING);
+    put_str(&b, "test");
+    for (int i = 0; i < 7; i++) {
+        char name[64] = "t";
+        if (i < 6) snprintf(name, sizeof name, "blk.%d.%s", i / 3, magma_exl3_suffix[i % 3]);
+        put_str(&b, name);
+        put_u32(&b, 3);
+        put(&b, (const uint64_t[]){EX_DIM, EX_DIM, EX_EXPERTS}, 24);
+        put_u32(&b, MAGMA_T_F32);
+        put_u64(&b, 131072 * (uint64_t)i);
+    }
+    memcpy(model, b.data, b.len);
+    const size_t head = (b.len + 31) / 32 * 32;
+    for (size_t i = head; i < head + 7 * 131072; i++) model[i] = (uint8_t)(i * 7);
+    const size_t len = make_exl3_file(f, 0xCBAC1FEDu, 0);
+    FILE *null = fopen("/dev/null", "w");
+    int ok = null && mkdir(folder, 0700) == 0 && write_file(in, model, head + 7 * 131072) == 0 &&
+             write_file(file, f, len) == 0 && magma_mix(in, folder, "1", out, null, err, sizeof err) == 0;
+    magma_gguf g;
+    uint64_t gate_at = 0;
+    if (ok && magma_gguf_open(&g, out, NULL, err, sizeof err) == 0) {
+        ok = g.n_tensors == 12;
+        const magma_tensor *t[MAGMA_EXL3_N];
+        for (int k = 0; ok && k < MAGMA_EXL3_N; k++) {
+            char name[64];
+            snprintf(name, sizeof name, "blk.1.%s", magma_exl3_suffix[k]);
+            t[k] = magma_gguf_tensor(&g, name);
+            ok = t[k] && t[k]->type == (k < 3 ? (uint32_t)MAGMA_T_EXL3 : (uint32_t)MAGMA_T_F16) && t[k]->offset % 4096 == 0;
+        }
+        const magma_tensor *own = magma_gguf_tensor(&g, "blk.0.ffn_gate_exps.weight");
+        ok = ok && own && own->type == MAGMA_T_F32 && memcmp(g.base + g.data_start + own->offset, model + head, own->size) == 0;
+        if (ok) gate_at = g.data_start + t[0]->offset;
+        double worst = 0, planted = 0;
+        for (int e = 0; ok && e < EX_EXPERTS; e++)
+            for (int p = 0; ok && p < 3; p++) {
+                const uint8_t *at = g.base + g.data_start;
+                static uint8_t codes[EX_CODES];
+                float x[EX_DIM], y[EX_DIM], z[EX_DIM];
+                double want[EX_DIM], d = 0, dz = 0, norm = 0;
+                for (int i = 0; i < EX_DIM; i++) x[i] = (float)(ex_byte(e, p, 5, i) - 128) / 64.0f;
+                ex_expected(e, p, x, want);
+                memcpy(codes, at + t[p]->offset + (size_t)e * EX_CODES, EX_CODES);
+                const uint8_t *su = at + t[p < 2 ? MAGMA_EXL3_SU : MAGMA_EXL3_SU_DOWN]->offset + (p < 2 ? 0 : 2 * EX_DIM * e),
+                              *sv = at + t[p == 0 ? MAGMA_EXL3_SV_GATE : p == 1 ? MAGMA_EXL3_SV_UP : MAGMA_EXL3_SV_DOWN]->offset +
+                                    2 * EX_DIM * e;
+                ok = magma_exl3_matvec(codes, su, sv, EX_DIM, EX_DIM, x, y) == 0;
+                codes[777] ^= 0x10;
+                ok = ok && magma_exl3_matvec(codes, su, sv, EX_DIM, EX_DIM, x, z) == 0;
+                for (int i = 0; i < EX_DIM; i++) {
+                    d += (y[i] - want[i]) * (y[i] - want[i]);
+                    dz += (z[i] - want[i]) * (z[i] - want[i]);
+                    norm += want[i] * want[i];
+                }
+                worst = fmax(worst, sqrt(d / norm));
+                planted = p == 0 && e == 0 ? sqrt(dz / norm) : fmin(planted, sqrt(dz / norm));
+            }
+        ok = ok && worst < 1e-5 && planted > 1e-3;
+        if (!ok) printf("  %llu tensors, relative error %.2g, planted %.2g\n", (unsigned long long)g.n_tensors, worst, planted);
+        magma_gguf_close(&g);
+    } else {
+        ok = 0;
+        printf("  %s\n", err);
+    }
+    failed |= report(ok, "EXL3's experts into a model: codes and scales give the format's products, a changed bit does not");
+
+    const int fd = open(out, O_RDWR);
+    uint8_t byte = 0;
+    ok = fd >= 0 && pread(fd, &byte, 1, (off_t)gate_at + 5000) == 1 && (byte ^= 1, 1) &&
+         pwrite(fd, &byte, 1, (off_t)gate_at + 5000) == 1 &&
+         magma_mix_check(in, folder, "1", out, NULL, NULL, err, sizeof err) != 0 && strstr(err, "bytes differ") != NULL;
+    if (fd >= 0) close(fd);
+    unlink(out);
+    failed |= report(ok, "EXL3's experts into a model: a changed byte in the copy found");
+
+    ok = null && magma_mix(in, folder, "0", out, null, err, sizeof err) != 0 && strstr(err, "none of the folder's files") &&
+         write_file(file, f, make_exl3_file(f, 1, 0)) == 0 && magma_mix(in, folder, "1", out, null, err, sizeof err) != 0 &&
+         strstr(err, "mcg codebook") && write_file(file, f, make_exl3_file(f, 0xCBAC1FEDu, 1)) == 0 &&
+         magma_mix(in, folder, "1", out, null, err, sizeof err) != 0 && strstr(err, "input scales") &&
+         write_file(file, f, len - 1) == 0 && magma_mix(in, folder, "1", out, null, err, sizeof err) != 0 &&
+         unlink(file) == 0 && magma_mix(in, folder, "1", out, null, err, sizeof err) != 0 && strstr(err, "no safetensors file") &&
+         access(out, F_OK) != 0;
+    if (!ok) printf("  %s\n", err);
+    failed |= report(ok, "EXL3's experts into a model refused: a layer not there, another codebook, input scales of an "
+                         "expert's own, a cut file, an empty folder");
+    if (null) fclose(null);
+    unlink(out);
+    unlink(file);
+    rmdir(folder);
+    unlink(in);
+    rmdir(dir);
+    return failed;
+}
+
 // The read-ahead's fit (aheadfit.h): the solution w meets the ridge's own equation, (x'x + a I) w' =
 // x'y with a the ridge's share of x'x's mean diagonal, summed here row by row over more rows than the
 // fit takes at a time.
@@ -5737,6 +5932,7 @@ int magma_selftest(void) {
     failed |= test_profile();
     failed |= test_convert();
     failed |= test_mix();
+    failed |= test_mix_exl3();
     failed |= test_aheadfit();
     failed |= test_ask();
     failed |= test_models();

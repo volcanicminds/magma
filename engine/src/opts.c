@@ -355,7 +355,7 @@ const magma_cmd_def magma_cmds[MAGMA_CMD_COUNT] = {
                       1, 1, 0},
     [MAGMA_CMD_REALIGN] = {"realign", "<gguf> <out gguf>",
                            "a copy of a model aligned to 4 KiB, checked against it: less CPU work while decoding", 2, 2, 0},
-    [MAGMA_CMD_MIX] = {"mix", "<gguf> <second gguf> <layers> <out gguf>",
+    [MAGMA_CMD_MIX] = {"mix", "<gguf> <second gguf or EXL3 folder> <layers> <out gguf>",
                        "a copy of a model with the experts of some layers (0-9,11) from another quantization of it", 4, 4, 0},
     [MAGMA_CMD_DRAFTER] = {"drafter", "<checkpoint folder> <out gguf>",
                            "converts a DFlash 2 drafter's config.json and model.safetensors to the GGUF magma reads", 2, 2,

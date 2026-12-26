@@ -4,13 +4,10 @@
 
 #include <dispatch/dispatch.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include "bytes.h"
@@ -18,6 +15,7 @@
 #include "gguf.h"
 #include "json.h"
 #include "quant.h"
+#include "safetensors.h"
 
 #define ARCH "dflash2"
 #define ALIGN 32u
@@ -145,13 +143,11 @@ static float bf16_f32(uint16_t v) {
     return f;
 }
 
-// The checkpoint: its safetensors file mapped, the header's JSON, which tensors were read.
+// The checkpoint: its configuration, its safetensors file, which tensors were read.
 typedef struct {
-    const uint8_t *map;
-    size_t len;
-    uint64_t base;  // file offset of the data
-    magma_json_doc *cfg_doc, *st_doc;
-    const magma_json *cfg, *df, *st;
+    magma_json_doc *cfg_doc;
+    const magma_json *cfg, *df;
+    magma_safetensors st;
     uint8_t *used;
 } ckpt;
 
@@ -207,35 +203,8 @@ static int open_ckpt(ckpt *c, const char *dir, char *err, size_t err_len) {
         magma_errf(err, err_len, "%s: the path is too long", dir);
         return -1;
     }
-    const int fd = open(path, O_RDONLY);
-    struct stat st;
-    if (fd < 0 || fstat(fd, &st) != 0) {
-        magma_errf(err, err_len, "%s: %s", path, strerror(errno));
-        if (fd >= 0) close(fd);
-        return -1;
-    }
-    c->len = (size_t)st.st_size;
-    void *map = c->len > 8 ? mmap(NULL, c->len, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
-    close(fd);
-    if (map == MAP_FAILED) {
-        magma_errf(err, err_len, "%s: cannot map it", path);
-        return -1;
-    }
-    c->map = map;
-    uint64_t head;
-    memcpy(&head, c->map, 8);
-    if (head > c->len - 8) {
-        magma_errf(err, err_len, "%s: cut, or not a safetensors file", path);
-        return -1;
-    }
-    c->base = 8 + head;
-    c->st_doc = magma_json_parse((const char *)c->map + 8, head, why, sizeof why);
-    c->st = c->st_doc ? magma_json_root(c->st_doc) : NULL;
-    if (!c->st || c->st->type != MAGMA_J_OBJECT) {
-        magma_errf(err, err_len, "%s: its header: %s", path, c->st ? "not an object" : why);
-        return -1;
-    }
-    if (!(c->used = calloc(c->st->obj.n + 1, 1))) {
+    if (magma_st_open(&c->st, path, err, err_len)) return -1;
+    if (!(c->used = calloc(c->st.n + 1, 1))) {
         magma_errf(err, err_len, "out of memory");
         return -1;
     }
@@ -243,9 +212,8 @@ static int open_ckpt(ckpt *c, const char *dir, char *err, size_t err_len) {
 }
 
 static void close_ckpt(ckpt *c) {
-    if (c->map) munmap((void *)c->map, c->len);
+    magma_st_close(&c->st);
     if (c->cfg_doc) magma_json_free(c->cfg_doc);
-    if (c->st_doc) magma_json_free(c->st_doc);
     free(c->used);
 }
 
@@ -332,37 +300,23 @@ static int get_f32(const magma_json *in, const char *key, float *v, char *err, s
 
 // The checkpoint's tensor of that name, its bytes and shape checked, marked as read.
 static int get_src(ckpt *c, const char *name, src *s, char *err, size_t err_len) {
-    size_t k = 0;
-    while (k < c->st->obj.n && strcmp(c->st->obj.k[k]->str.s, name) != 0) k++;
-    if (k == c->st->obj.n) {
+    const magma_st_tensor *t = magma_st_find(&c->st, name);
+    if (!t) {
         magma_errf(err, err_len, "model.safetensors: no tensor %s", name);
         return -1;
     }
-    const magma_json *t = c->st->obj.v[k], *shape = magma_json_get(t, "shape"), *at = magma_json_get(t, "data_offsets");
-    if (!magma_json_is_string(magma_json_get(t, "dtype"), "BF16")) {
+    if (strcmp(t->dtype, "BF16") != 0) {
         magma_errf(err, err_len, "model.safetensors: %s is not BF16, the only type read", name);
         return -1;
     }
-    int ok = shape && shape->type == MAGMA_J_ARRAY && shape->arr.n >= 1 && shape->arr.n <= 4 && at &&
-             at->type == MAGMA_J_ARRAY && at->arr.n == 2 && at->arr.v[0]->type == MAGMA_J_INT &&
-             at->arr.v[1]->type == MAGMA_J_INT;
-    uint64_t bytes = 2;
-    for (size_t d = 0; ok && d < shape->arr.n; d++) {
-        const magma_json *n = shape->arr.v[d];
-        ok = n->type == MAGMA_J_INT && n->i > 0 && (uint64_t)n->i <= c->len / bytes;
-        if (ok) bytes *= s->shape[d] = (uint64_t)n->i;
-    }
-    if (ok) {
-        const int64_t a = at->arr.v[0]->i, b = at->arr.v[1]->i;
-        ok = a >= 0 && b >= a && (uint64_t)b <= c->len - c->base && (uint64_t)(b - a) == bytes;
-        s->p = c->map + c->base + a;
-        s->n_dims = (uint32_t)shape->arr.n;
-    }
-    if (!ok) {
-        magma_errf(err, err_len, "model.safetensors: %s has a shape or a place that does not hold", name);
+    if (t->n_dims == 0 || t->n_dims > 4 || t->size == 0) {
+        magma_errf(err, err_len, "model.safetensors: %s holds no values or has more than 4 dimensions", name);
         return -1;
     }
-    c->used[k] = 1;
+    s->p = t->p;
+    s->n_dims = t->n_dims;
+    memcpy(s->shape, t->shape, t->n_dims * sizeof *t->shape);
+    c->used[t - c->st.t] = 1;
     return 0;
 }
 
@@ -564,9 +518,9 @@ static int plan(conv *v, head *kv, const char *model_name, char *err, size_t err
     if (plan_whole(v, "selector.predecessor.weight", "candidate_selector.predecessor_codebook", MAGMA_T_BF16, err, err_len) ||
         plan_whole(v, "selector.successor.weight", "candidate_selector.successor_codebook", MAGMA_T_BF16, err, err_len))
         return -1;
-    for (size_t k = 0; k < c->st->obj.n; k++)
-        if (!c->used[k] && strcmp(c->st->obj.k[k]->str.s, "__metadata__") != 0) {
-            magma_errf(err, err_len, "model.safetensors: %s is a tensor this port does not read", c->st->obj.k[k]->str.s);
+    for (size_t k = 0; k < c->st.n; k++)
+        if (!c->used[k]) {
+            magma_errf(err, err_len, "model.safetensors: %s is a tensor this port does not read", c->st.t[k].name);
             return -1;
         }
     return 0;

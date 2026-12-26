@@ -297,17 +297,20 @@ static int head_mats(const magma_model *m, const magma_tensor **out) {
     return n;
 }
 
+// A weight type's bit in a mask: ggml's, all below 31 (magma_weight_type_ok), or EXL3's.
+static uint32_t type_bit(uint32_t type) { return 1u << (type == MAGMA_T_EXL3 ? 31 : type); }
+
 // Layer 0, then each layer with a projection of routed experts in a type that projection has not
 // had in the layers before (Ornith's IQ2_XS down experts after layer 0's IQ3_XXS ones, Qwen4's
 // IQ3_S gate and IQ4_XS up and down experts). Returns their count; with new, a bit per projection
 // that brings its type first (all of layer 0's).
 static int expert_layers(const magma_model *m, uint32_t *out, uint32_t *new, int max) {
-    uint32_t seen[MAGMA_N_PROJ] = {0};  // bit per ggml type id; the weight types are all below 32 (magma_weight_type_ok)
+    uint32_t seen[MAGMA_N_PROJ] = {0};
     int n = 0;
     for (uint32_t il = 0; il < m->hp.n_layer && n < max; il++) {
         uint32_t fresh = 0;
         for (int p = 0; p < MAGMA_N_PROJ; p++) {
-            const uint32_t bit = 1u << m->layers[il].exps[p]->type;
+            const uint32_t bit = type_bit(m->layers[il].exps[p]->type);
             if (!(seen[p] & bit)) fresh |= 1u << p;
             seen[p] |= bit;
         }
@@ -338,7 +341,7 @@ static uint32_t gpu_types(const magma_model *m) {
         const magma_layer *L = magma_layer_at(m, il);
         const int n = layer_mats(L, mats);
         for (int i = 0; i < n; i++) want |= 1u << mats[i]->type;
-        for (int p = 0; p < MAGMA_N_PROJ; p++) want |= 1u << L->exps[p]->type;
+        for (int p = 0; p < MAGMA_N_PROJ; p++) want |= type_bit(L->exps[p]->type);
     }
     int n = head_mats(m, mats);
     for (int i = 0; i < n; i++) want |= 1u << mats[i]->type;

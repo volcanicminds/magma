@@ -5,6 +5,7 @@
 #ifndef MAGMA_MODEL_H
 #define MAGMA_MODEL_H
 
+#include "exl3.h"
 #include "gguf.h"
 
 #define MAGMA_MAX_LAYERS 64
@@ -79,6 +80,7 @@ typedef struct {
     const magma_tensor *router, *exps[MAGMA_N_PROJ];
     const magma_tensor *shexp_gate_inp, *shexp[MAGMA_N_PROJ];
     uint64_t expert_bytes[MAGMA_N_PROJ];  // one expert's contiguous slice of each projection
+    const magma_tensor *exl3[MAGMA_EXL3_N];  // experts of type MAGMA_T_EXL3 (all three, or none and NULL)
 } magma_layer;
 
 typedef struct {

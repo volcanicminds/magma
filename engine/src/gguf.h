@@ -27,6 +27,9 @@ enum {
     MAGMA_T_IQ4_XS = 23,
     MAGMA_T_IQ1_M = 29,
     MAGMA_T_BF16 = 30,
+    // This engine's own, far from ggml's: EXL3's codes (exl3.h). Its bytes a row are an average, a row's
+    // values lie across the 64 bytes of 16-row tiles.
+    MAGMA_T_EXL3 = 0x4C58,
 };
 
 // GGUF metadata value types.

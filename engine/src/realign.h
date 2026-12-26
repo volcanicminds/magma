@@ -23,7 +23,8 @@ int magma_realign_check(const char *in, const char *copy, uint64_t *slices, uint
                         size_t err_len);
 
 // The same copy with the routed experts of some blocks taken from donor, another quantization of the same
-// model: layers names the blocks, numbers and ranges as "0-9,11". Metadata, router and every other tensor
+// model, a GGUF or a folder with EXL3's safetensors files (exl3.h: the scales become tensors of their own, after
+// all the others): layers names the blocks, numbers and ranges as "0-9,11". Metadata, router and every other tensor
 // stay in's. Refused when the architectures differ, or a block's experts are missing from one of the files,
 // of another shape, or of a type magma does not read; that donor is the same model is the caller's to know.
 int magma_mix(const char *in, const char *donor, const char *layers, const char *out, FILE *show, char *err,

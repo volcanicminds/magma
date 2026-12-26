@@ -6,9 +6,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "bytes.h"
+#include "exl3.h"
 #include "fileio.h"
 #include "gguf.h"
 #include "model.h"
@@ -77,21 +79,42 @@ static const magma_kv *find_alignment(const magma_gguf *g, uint64_t *index) {
     return NULL;
 }
 
+// A tensor made from EXL3's files: tensor k (MAGMA_EXL3_*) of block il.
+typedef struct {
+    magma_tensor t;
+    char name[64];
+    magma_exl3_dims dims;
+    uint32_t il;
+    int k;
+} made;
+
 // What a copy is made from: the original g, whose metadata, names and shapes it has, and for a mix a
-// second file. from[i] holds the type and the bytes of the copy's tensor i: g's own, or donor's.
+// second file or a folder of EXL3's. from[i] holds the type and the bytes of the copy's tensor i of n:
+// g's own, donor's or one of made; past g's count the tensors g does not have.
 typedef struct {
     magma_gguf g, donor;
+    magma_exl3 *exl3;
+    made *made;
+    uint64_t n, n_made;
     const magma_tensor **from;
     uint32_t n_mixed;             // blocks whose experts are donor's
     uint64_t mixed_bytes, own_bytes;  // those experts' bytes, donor's and g's
 } source;
 
-static const magma_gguf *file_of(const source *s, uint64_t i) {
-    return s->from[i] == &s->g.tensors[i] ? &s->g : &s->donor;
+// Bytes [done, done + n) of the copy's tensor i into buf (as read_span's). 0 or -1.
+static int read_source(const source *s, uint64_t i, uint64_t done, uint64_t n, uint8_t *buf) {
+    const magma_tensor *t = s->from[i];
+    if (i < s->g.n_tensors && t == &s->g.tensors[i])
+        return read_span(s->g.fd, s->g.len, buf, n, s->g.data_start + t->offset + done);
+    if (!s->exl3) return read_span(s->donor.fd, s->donor.len, buf, n, s->donor.data_start + t->offset + done);
+    const made *m = (const made *)((const char *)t - offsetof(made, t));
+    return magma_exl3_read(s->exl3, m->il, &m->dims, m->k, done, n, buf);
 }
 
 static void source_close(source *s) {
     free(s->from);
+    free(s->made);
+    magma_exl3_close(s->exl3);
     magma_gguf_close(&s->g);
     magma_gguf_close(&s->donor);
 }
@@ -121,6 +144,52 @@ static int mix_block(source *s, unsigned long il, char *err, size_t err_len) {
     return 0;
 }
 
+// Block il's experts from EXL3's files, their scales as tensors of their own.
+static int exl3_block(source *s, uint32_t il, char *err, size_t err_len) {
+    const magma_tensor *own[MAGMA_EXL3_N] = {0};
+    made *m = &s->made[s->n_made];
+    memset(m, 0, MAGMA_EXL3_N * sizeof *m);
+    for (int k = 0; k < MAGMA_EXL3_N; k++) {
+        snprintf(m[k].name, sizeof m[k].name, "blk.%u.%s", il, magma_exl3_suffix[k]);
+        own[k] = magma_gguf_tensor(&s->g, m[k].name);
+        const int codes = k <= MAGMA_EXL3_DOWN;
+        if (codes != (own[k] != NULL)) {
+            magma_errf(err, err_len, "%s is %s the first file", m[k].name, codes ? "not in" : "already in");
+            return -1;
+        }
+    }
+    const uint64_t *ne = own[MAGMA_EXL3_GATE]->ne;
+    if (s->from[own[MAGMA_EXL3_GATE] - s->g.tensors] != own[MAGMA_EXL3_GATE]) return 0;  // a block named twice
+    if (ne[0] > UINT32_MAX || ne[1] > UINT32_MAX || ne[2] > UINT32_MAX) {
+        magma_errf(err, err_len, "%s is too large", m->name);
+        return -1;
+    }
+    const magma_exl3_dims dims = {(uint32_t)ne[0], (uint32_t)ne[1], (uint32_t)ne[2]};
+    if (magma_exl3_check(s->exl3, il, &dims, err, err_len)) return -1;
+    for (int k = 0; k < MAGMA_EXL3_N; k++) {
+        magma_tensor *t = &m[k].t;
+        uint32_t block, bytes;
+        t->n_dims = magma_exl3_shape(&dims, k, t->ne);
+        t->type = k <= MAGMA_EXL3_DOWN ? MAGMA_T_EXL3 : MAGMA_T_F16;
+        if (own[k] && (own[k]->n_dims != t->n_dims || memcmp(own[k]->ne, t->ne, sizeof t->ne))) {
+            magma_errf(err, err_len, "%s is not of the gate's shape", m[k].name);
+            return -1;
+        }
+        magma_type_block(t->type, &block, &bytes);
+        t->size = t->ne[0] / block * bytes * t->ne[1] * t->ne[2];
+        t->name = (magma_str){m[k].name, strlen(m[k].name)};
+        m[k].dims = dims;
+        m[k].il = il;
+        m[k].k = k;
+        s->from[own[k] ? (uint64_t)(own[k] - s->g.tensors) : s->n++] = t;
+        s->mixed_bytes += t->size;
+        if (own[k]) s->own_bytes += own[k]->size;
+    }
+    s->n_made += MAGMA_EXL3_N;
+    s->n_mixed++;
+    return 0;
+}
+
 // The blocks of layers, numbers and ranges as "0-9,11", take donor's experts.
 static int mix_blocks(source *s, const char *layers, char *err, size_t err_len) {
     for (const char *p = layers;;) {
@@ -140,7 +209,11 @@ static int mix_blocks(source *s, const char *layers, char *err, size_t err_len) 
         }
         // A block past the model's last ends the loop: its experts are in neither file.
         for (unsigned long il = a;; il++) {
-            if (mix_block(s, il, err, err_len)) return -1;
+            if (s->exl3 && il > UINT32_MAX) {
+                magma_errf(err, err_len, "layers \"%s\": no layer %lu", layers, il);
+                return -1;
+            }
+            if (s->exl3 ? exl3_block(s, (uint32_t)il, err, err_len) : mix_block(s, il, err, err_len)) return -1;
             if (il == z) break;
         }
         if (!*end) return 0;
@@ -148,11 +221,17 @@ static int mix_blocks(source *s, const char *layers, char *err, size_t err_len) 
     }
 }
 
-// Opens in and, for a mix, donor (else NULL). 0, or -1 with the reason in err and nothing left open.
+// Opens in and, for a mix, donor (else NULL), a GGUF or a folder with EXL3's files. 0, or -1 with the reason in err and nothing left open.
 static int source_open(source *s, const char *in, const char *donor, const char *layers, char *err, size_t err_len) {
     memset(s, 0, sizeof *s);
     if (magma_gguf_open(&s->g, in, NULL, err, err_len)) return -1;
-    if (!(s->from = malloc((s->g.n_tensors + 1) * sizeof *s->from))) {
+    // Each block with experts has three tensors of g's: room for every block's as EXL3.
+    const uint64_t blocks = s->g.n_tensors / 3 + 1;
+    struct stat st;
+    const int folder = donor && stat(donor, &st) == 0 && S_ISDIR(st.st_mode);
+    s->from = malloc((s->g.n_tensors + blocks * MAGMA_EXL3_N) * sizeof *s->from);
+    s->made = folder ? malloc(blocks * MAGMA_EXL3_N * sizeof *s->made) : NULL;
+    if (!s->from || (folder && !s->made)) {
         magma_errf(err, err_len, "out of memory");
         goto fail;
     }
@@ -160,8 +239,11 @@ static int source_open(source *s, const char *in, const char *donor, const char 
         magma_errf(err, err_len, "%s: a file with no tensors", in);
         goto fail;
     }
-    for (uint64_t i = 0; i < s->g.n_tensors; i++) s->from[i] = &s->g.tensors[i];
-    if (donor) {
+    s->n = s->g.n_tensors;
+    for (uint64_t i = 0; i < s->n; i++) s->from[i] = &s->g.tensors[i];
+    if (folder) {
+        if (!(s->exl3 = magma_exl3_open(donor, err, err_len)) || mix_blocks(s, layers, err, err_len)) goto fail;
+    } else if (donor) {
         if (magma_gguf_open(&s->donor, donor, NULL, err, err_len)) goto fail;
         const magma_kv *a = magma_gguf_find(&s->g, "general.architecture"),
                        *b = magma_gguf_find(&s->donor, "general.architecture");
@@ -173,7 +255,7 @@ static int source_open(source *s, const char *in, const char *donor, const char 
         if (mix_blocks(s, layers, err, err_len)) goto fail;
     }
     // Uncached: tens of GB do not pass through the file cache.
-    if (fcntl(s->g.fd, F_NOCACHE, 1) || (donor && fcntl(s->donor.fd, F_NOCACHE, 1))) {
+    if (fcntl(s->g.fd, F_NOCACHE, 1) || (donor && !folder && fcntl(s->donor.fd, F_NOCACHE, 1))) {
         magma_errf(err, err_len, "uncached reads refused: %s", strerror(errno));
         goto fail;
     }
@@ -183,7 +265,7 @@ fail:
     return -1;
 }
 
-// The copy's header, padded to the grid, and each tensor's offset in it (off, n_tensors long); *data_len
+// The copy's header, padded to the grid, and each tensor's offset in it (off, s->n long); *data_len
 // is the data section's length. 0, or -1 with the reason in err.
 static int new_header(const source *s, magma_bytes *h, uint64_t *off, uint64_t *data_len, char *err, size_t err_len) {
     const magma_gguf *g = &s->g;
@@ -202,6 +284,7 @@ static int new_header(const source *s, magma_bytes *h, uint64_t *off, uint64_t *
     const uint64_t n_kv = g->n_kv + (a ? 0 : 1);
     int bad = magma_bytes_put(h, g->base, FIXED_HEADER) || magma_bytes_put(h, kv_start, (size_t)(kv_end - kv_start));
     if (!bad) {
+        memcpy(h->p + 8, &s->n, 8);
         memcpy(h->p + 16, &n_kv, 8);
         if (a) {  // the value follows the key and its 4-byte type
             char *v = h->p + ((const uint8_t *)a->key.ptr + a->key.len + 4 - g->base);
@@ -212,15 +295,16 @@ static int new_header(const source *s, magma_bytes *h, uint64_t *off, uint64_t *
                   magma_bytes_put(h, &u32_type, 4) || magma_bytes_put(h, &grid32, 4);
         }
     }
-    // The tensor infos in the original's order, each tensor on the grid after the one before.
+    // The tensor infos in the original's order, then the ones it does not have, each tensor on the grid
+    // after the one before.
     uint64_t next = 0;
-    for (uint64_t i = 0; !bad && i < g->n_tensors; i++) {
-        const magma_tensor *t = &g->tensors[i];
+    for (uint64_t i = 0; !bad && i < s->n; i++) {
+        const magma_tensor *t = s->from[i];
         off[i] = next;
-        next = up(next + s->from[i]->size);
+        next = up(next + t->size);
         bad = magma_bytes_put(h, &t->name.len, 8) || magma_bytes_put(h, t->name.ptr, t->name.len) ||
               magma_bytes_put(h, &t->n_dims, 4) || magma_bytes_put(h, t->ne, 8ull * t->n_dims) ||
-              magma_bytes_put(h, &s->from[i]->type, 4) || magma_bytes_put(h, &off[i], 8);
+              magma_bytes_put(h, &t->type, 4) || magma_bytes_put(h, &off[i], 8);
     }
     if (bad || magma_bytes_put(h, zeros, up(h->n) - h->n)) {
         magma_errf(err, err_len, "out of memory");
@@ -235,7 +319,7 @@ static int write_copy(const char *in, const char *donor, const char *layers, con
                       size_t err_len) {
     source s;
     if (source_open(&s, in, donor, layers, err, err_len)) return -1;
-    const uint64_t n_tensors = s.g.n_tensors;
+    const uint64_t n_tensors = s.n;
     magma_bytes h = {0};
     char part[PATH_MAX];
     FILE *f = NULL;
@@ -247,7 +331,7 @@ static int write_copy(const char *in, const char *donor, const char *layers, con
         goto end;
     }
     if (new_header(&s, &h, off, &data_len, err, err_len)) goto end;
-    if (!(f = magma_part_open(out, s.g.fd, donor ? s.donor.fd : -1, part, err, err_len))) goto end;
+    if (!(f = magma_part_open(out, s.g.fd, donor && !s.exl3 ? s.donor.fd : -1, part, err, err_len))) goto end;
     const int fd = fileno(f);
     struct statfs fs;
     const uint64_t need = h.n + data_len, room = fstatfs(fd, &fs) == 0 ? (uint64_t)fs.f_bavail * fs.f_bsize : UINT64_MAX;
@@ -263,11 +347,11 @@ static int write_copy(const char *in, const char *donor, const char *layers, con
     int bad = write_all(fd, h.p, h.n, 0);
     for (uint64_t i = 0; !bad && i < n_tensors; i++) {
         const magma_tensor *t = s.from[i];
-        const magma_gguf *g = file_of(&s, i);
         for (uint64_t done = 0; !bad && done < t->size; done += CHUNK) {
             const uint64_t n = t->size - done < CHUNK ? t->size - done : CHUNK;
-            if (read_span(g->fd, g->len, buf, n, g->data_start + t->offset + done)) {
-                magma_errf(err, err_len, "%s: reading %.*s failed", g == &s.g ? in : donor, (int)t->name.len, t->name.ptr);
+            if (read_source(&s, i, done, n, buf)) {
+                magma_errf(err, err_len, "%s: reading %.*s failed", i < s.g.n_tensors && t == &s.g.tensors[i] ? in : donor,
+                           (int)t->name.len, t->name.ptr);
                 goto end;
             }
             memset(buf + n, 0, up(n) - n);  // the padding to the next tensor's block
@@ -307,8 +391,9 @@ int magma_mix(const char *in, const char *donor, const char *layers, const char 
     return write_copy(in, donor, layers, out, show, err, err_len);
 }
 
-static int same_metadata(const magma_gguf *a, const magma_gguf *b, char *err, size_t err_len) {
-    if (b->alignment != GRID || a->version != b->version || a->n_tensors != b->n_tensors || a->n_tensors == 0) {
+// b against a and the n tensors it should hold.
+static int same_metadata(const magma_gguf *a, uint64_t n, const magma_gguf *b, char *err, size_t err_len) {
+    if (b->alignment != GRID || a->version != b->version || b->n_tensors != n || n == 0) {
         magma_errf(err, err_len, "the copy's alignment, version or tensor count is not the expected one");
         return -1;
     }
@@ -358,10 +443,9 @@ int magma_mix_check(const char *in, const char *donor, const char *layers, const
         magma_errf(err, err_len, "uncached reads refused: %s", strerror(errno));
         goto end;
     }
-    if (same_metadata(&s.g, &b, err, err_len)) goto end;
-    for (uint64_t i = 0; i < s.g.n_tensors; i++) {
+    if (same_metadata(&s.g, s.n, &b, err, err_len)) goto end;
+    for (uint64_t i = 0; i < s.n; i++) {
         const magma_tensor *ta = s.from[i], *tb = &b.tensors[i];
-        const magma_gguf *a = file_of(&s, i);
         const int name_len = (int)ta->name.len;
         if (ta->name.len != tb->name.len || memcmp(ta->name.ptr, tb->name.ptr, ta->name.len) || ta->n_dims != tb->n_dims ||
             ta->type != tb->type || ta->size != tb->size || memcmp(ta->ne, tb->ne, sizeof ta->ne)) {
@@ -380,7 +464,7 @@ int magma_mix_check(const char *in, const char *donor, const char *layers, const
         }
         for (uint64_t done = 0; done < ta->size; done += CHUNK) {
             const uint64_t n = ta->size - done < CHUNK ? ta->size - done : CHUNK;
-            if (read_span(a->fd, a->len, ba, n, a->data_start + ta->offset + done) || read_span(b.fd, b.len, bb, n, at + done)) {
+            if (read_source(&s, i, done, n, ba) || read_span(b.fd, b.len, bb, n, at + done)) {
                 magma_errf(err, err_len, "tensor %.*s: reading it failed", name_len, ta->name.ptr);
                 goto end;
             }

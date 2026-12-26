@@ -108,7 +108,7 @@ int magma_ref_matvec(uint32_t type, const uint8_t *data, uint64_t row_bytes, uin
 }
 
 int magma_ref_tensor_ok(const magma_tensor *t) {
-    return magma_dequant_ok(t->type) && t->ne[0] <= MAGMA_REF_MAX_ROW;
+    return (magma_dequant_ok(t->type) || t->type == MAGMA_T_EXL3) && t->ne[0] <= MAGMA_REF_MAX_ROW;
 }
 
 // y[0..rows) = W[first_row + i] . x, W's rows of length ne[0].
@@ -122,6 +122,23 @@ static void matvec(const magma_ref *r, const magma_tensor *t, uint64_t first_row
     const uint64_t rb = magma_tensor_row_bytes(t);
     if (magma_ref_matvec(t->type, magma_tensor_data(r->m, t) + first_row * rb, rb, (uint32_t)t->ne[0], rows, x, y) != 0)
         abort();  // unreachable: magma_ref_new refuses tensors it could not multiply
+}
+
+// y = expert e's projection p of x.
+static void expert_matvec(const magma_ref *r, const magma_layer *W, int p, uint32_t e, const float *x, float *y) {
+    const magma_tensor *t = W->exps[p];
+    const uint32_t ncols = (uint32_t)t->ne[0], nrows = (uint32_t)t->ne[1];
+    if (t->type != MAGMA_T_EXL3) {
+        matvec(r, t, (uint64_t)e * nrows, nrows, x, y);
+        return;
+    }
+    static const int su[] = {MAGMA_EXL3_SU, MAGMA_EXL3_SU, MAGMA_EXL3_SU_DOWN},
+                     sv[] = {MAGMA_EXL3_SV_GATE, MAGMA_EXL3_SV_UP, MAGMA_EXL3_SV_DOWN};
+    const uint64_t in = p == MAGMA_PROJ_DOWN ? 2ull * e * ncols : 0;
+    if (magma_exl3_matvec(magma_tensor_data(r->m, t) + e * W->expert_bytes[p],
+                          magma_tensor_data(r->m, W->exl3[su[p]]) + in,
+                          magma_tensor_data(r->m, W->exl3[sv[p]]) + 2ull * e * nrows, ncols, nrows, x, y) != 0)
+        abort();  // out of memory
 }
 
 void magma_ref_rms_norm(const float *x, const float *w, uint32_t n, double eps, float *y) {
@@ -667,11 +684,11 @@ static void moe(magma_ref *r, uint32_t il, const float *in, float *out) {
     memset(out, 0, n * sizeof(float));
     for (uint32_t s = 0; s < nu; s++) {
         const uint32_t e = sel[s];
-        matvec(r, W->exps[MAGMA_PROJ_GATE], (uint64_t)e * nff, nff, in, r->eg);
-        matvec(r, W->exps[MAGMA_PROJ_UP], (uint64_t)e * nff, nff, in, r->eu);
+        expert_matvec(r, W, MAGMA_PROJ_GATE, e, in, r->eg);
+        expert_matvec(r, W, MAGMA_PROJ_UP, e, in, r->eu);
         magma_ref_swiglu(r->eg, r->eu, nff, r->eg);
         trace(r, "exp_act", (int)il, r->eg, nff);
-        matvec(r, W->exps[MAGMA_PROJ_DOWN], (uint64_t)e * n, n, r->eg, r->ed);
+        expert_matvec(r, W, MAGMA_PROJ_DOWN, e, r->eg, r->ed);
         for (uint32_t i = 0; i < n; i++) out[i] = (float)(out[i] + w[s] * r->ed[i]);
     }
     trace(r, "ffn_moe_out", (int)il, out, n);

@@ -81,6 +81,34 @@ static const magma_tensor *need(binder *b, int il, const char *suffix, uint32_t 
     return need_as(b, il, suffix, n_dims, ne0, ne1, ne2, magma_weight_type_ok);
 }
 
+static int is_exl3(uint32_t type) { return type == MAGMA_T_EXL3; }
+static int is_f16(uint32_t type) { return type == MAGMA_T_F16; }
+
+// Layer il's routed experts, whose index is the outermost dimension, so that each is a contiguous slice.
+// Either every projection has a kernel of its own type, or all three are EXL3's codes with their scales.
+static void need_experts(binder *b, magma_layer *L, int il, const magma_hparams *hp) {
+    const magma_exl3_dims d = {hp->n_embd, hp->n_ff_exp, hp->n_expert};
+    char name[96];
+    snprintf(name, sizeof name, "blk.%d.%s", il, magma_exl3_suffix[MAGMA_EXL3_SU]);
+    const int exl3 = magma_gguf_tensor(&b->m->gguf, name) != NULL;
+    for (int k = 0; k < (exl3 ? MAGMA_EXL3_N : MAGMA_N_PROJ); k++) {
+        uint64_t ne[4];
+        const uint32_t n_dims = magma_exl3_shape(&d, k, ne);
+        const magma_tensor *t = need_as(b, il, magma_exl3_suffix[k], n_dims, ne[0], ne[1], ne[2],
+                                        !exl3 ? magma_weight_type_ok : k < MAGMA_N_PROJ ? is_exl3 : is_f16);
+        if (!t) return;
+        if (exl3) L->exl3[k] = t;
+        if (k >= MAGMA_N_PROJ) continue;
+        L->exps[k] = t;
+        L->expert_bytes[k] = t->size / hp->n_expert;
+    }
+    if (exl3 && ((uint32_t)il >= hp->n_layer || hp->n_embd % MAGMA_EXL3_BLOCK || hp->n_ff_exp % MAGMA_EXL3_BLOCK)) {
+        magma_errf(b->err, b->err_len, "blk.%d: EXL3's experts in the MTP layer, or of %u by %u", il, hp->n_embd,
+                   hp->n_ff_exp);
+        b->failed = 1;
+    }
+}
+
 // A tensor the CPU decodes (magma_dequant), kept out of the GPU's buffers (used 2, see bind_model).
 static const magma_tensor *need_cpu(binder *b, int il, const char *suffix, uint32_t n_dims, uint64_t ne0, uint64_t ne1) {
     const magma_tensor *t = need_as(b, il, suffix, n_dims, ne0, ne1, 1, magma_dequant_ok);
@@ -481,15 +509,11 @@ static int bind_model(magma_model *m, char *err, size_t err_len) {
             L->ple_conv1d = need_cpu(&b, i, "ple_conv1d.weight", 2, hp->ple_conv, H);
         }
         L->router = need(&b, i, "ffn_gate_inp.weight", 2, E, X, 1);
-        L->exps[MAGMA_PROJ_GATE] = need(&b, i, "ffn_gate_exps.weight", 3, E, hp->n_ff_exp, X);
-        L->exps[MAGMA_PROJ_UP] = need(&b, i, "ffn_up_exps.weight", 3, E, hp->n_ff_exp, X);
-        L->exps[MAGMA_PROJ_DOWN] = need(&b, i, "ffn_down_exps.weight", 3, hp->n_ff_exp, E, X);
+        need_experts(&b, L, i, hp);
         L->shexp_gate_inp = need(&b, i, "ffn_gate_inp_shexp.weight", 1, E, 1, 1);
         L->shexp[MAGMA_PROJ_GATE] = need(&b, i, "ffn_gate_shexp.weight", 2, E, hp->n_ff_shexp, 1);
         L->shexp[MAGMA_PROJ_UP] = need(&b, i, "ffn_up_shexp.weight", 2, E, hp->n_ff_shexp, 1);
         L->shexp[MAGMA_PROJ_DOWN] = need(&b, i, "ffn_down_shexp.weight", 2, hp->n_ff_shexp, E, 1);
-        // The expert index is the outermost dimension, so each expert is a contiguous slice.
-        for (int p = 0; p < MAGMA_N_PROJ && !b.failed; p++) L->expert_bytes[p] = L->exps[p]->size / X;
     }
     if (m->has_mtp && !b.failed) {
         const int i = (int)hp->n_layer;
