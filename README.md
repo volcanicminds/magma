@@ -24,18 +24,27 @@ The server handles one request at a time and reads text only. Images, `response_
 
 ## Performance
 
-magma 0.2.0, measured on 27 December 2026, against [Splash](https://github.com/paperniuk/splash) 1.9.1-m1, measured on 22 December: M1 Pro 16 GB, Qwen4-35B-A3B at IQ2_S with a DFlash 2 drafter, memory budgets of 10.4 to 10.5 GB for magma and 11.1 GB for Splash, code prompts of 7,936 (8K), 130,816 (128K) and 261,888 (256K) tokens, 256 tokens decoded greedily.
+magma 0.2.0 against [Splash](https://github.com/paperniuk/splash) 1.9.1-m1 and [llama.cpp](https://github.com/ggml-org/llama.cpp) at commit `a730967`, all on Qwen4-35B-A3B at IQ2_S and an M1 Pro with 16 GB. magma and llama.cpp were measured on 27 December 2026, Splash on 22 December. The prompts are code of 7,936 (8K), 130,816 (128K) and 261,888 (256K) tokens, followed by 256 tokens decoded greedily.
 
-| | magma, 8K | Splash, 8K | magma, 128K | Splash, 128K | magma, 256K | Splash, 256K |
-| --- | --- | --- | --- | --- | --- | --- |
-| Prompt read, tokens a second | 516 | 490 | 507 | 472 | 483 | 451 |
-| Decode of Splash's text, ms a token | 12.8 | 15.4 | 14.2 | 24.7 | 17.2 | 26.1 |
-| Decode of Splash's text, tokens a second | 78 | 65 | 71 | 40 | 58 | 38 |
-| Rise in wired memory, GB | 10.23 | 10.72 | 10.40 | 11.38 | 10.34 | 10.94 |
+| Context | | magma | Splash | llama.cpp |
+| --- | --- | --- | --- | --- |
+| 8K | Prompt read, tokens a second | 516 | 490 | 298 |
+| | Decode, tokens a second | 78 | 65 | 29 |
+| | Rise in wired memory, GB | 10.23 | 10.72 | 12.65 |
+| 128K | Prompt read, tokens a second | 507 | 472 | 204 |
+| | Decode, tokens a second | 71 | 40 | 12 |
+| | Rise in wired memory, GB | 10.40 | 11.38 | 10.91 |
+| 256K | Prompt read, tokens a second | 483 | 451 | 182 |
+| | Decode, tokens a second | 58 | 38 | 11 |
+| | Rise in wired memory, GB | 10.34 | 10.94 | 11.08 |
 
-Each figure is the middle of the range over repeated runs, which differ by less than 4%, or by up to 8% for the decode at 256K, where Splash wrote two different texts and magma decoded both. At 256K magma's expert cache is just under the minimum it recommends for this model, and it says so at the start.
+Each figure is the middle of the range over repeated runs, which differ by less than 4%, or by up to 8% for the decode at 256K, where Splash wrote two different texts and magma decoded both. llama.cpp's 256K is a single run. At 256K magma's expert cache is just under the minimum it recommends for this model, and it says so at the start.
 
-Both engines write slightly different texts, so magma was made to decode Splash's; on its own text it took 14.9 ms a token (67 tokens a second) at 8K, and at 128K it wrote the same text as Splash. These runs used a GPU wired limit raised to 13,312 MiB, the realigned model and read-ahead matrices fitted on other texts than the one `magma ahead` uses. Other prompts, Macs and macOS's default limit have not been measured.
+magma and Splash used a DFlash 2 drafter, with memory budgets of 10.4 to 10.5 GB and 11.1 GB. The speed of a drafter depends on the text and the two engines write slightly different ones, so magma was made to decode Splash's; on its own text it decoded 67 tokens a second at 8K, and at 128K it wrote the same text as Splash.
+
+llama.cpp has the fastest settings found for it in 26 trials on this Mac: the KV cache at 8 bits and no drafter, which made it slower here (28 tokens a second at 8K with drafts of 3 tokens, 21 with 7). At 8K the whole model is in GPU memory. At 128K that no longer fits, so it runs with its own cache of experts (`--moe-cache-fit`), set to 4,500 MiB at 128K and 2,000 MiB at 256K, sizes that decoded about twice as fast as the ones it picks by itself. Leaving the experts of six layers to the CPU decoded faster still at 128K, 18 tokens a second against 15 in a trial with a short prompt, but read the prompt 2.7 times slower.
+
+All runs used a GPU wired limit raised to 13,312 MiB, and magma's the realigned model and read-ahead matrices fitted on other texts than the one `magma ahead` uses. Other prompts, Macs and macOS's default limit have not been measured.
 
 ## Quick start
 
