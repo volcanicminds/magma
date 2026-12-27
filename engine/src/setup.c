@@ -38,7 +38,12 @@ typedef struct {
 } remote;
 
 static const remote MODELS[] = {
-    {"qwen4", "Qwen4-35B-A3B-IQ2_S.gguf",
+    {"qwen4", "Qwen4-35B-A3B-IQ2_S-EXL3.gguf",
+     "https://huggingface.co/volcanicminds/Qwen4-35B-A3B-IQ2_S-EXL3-magma/resolve/"
+     "2708c7be0073e21fd1e8a8c5b1919438c187c6d6/Qwen4-35B-A3B-IQ2_S-EXL3.gguf",
+     "ee9e0b4c395ed47f6d1315d6b51fe50c4e9076156ca77403bb52f9573a527b22",
+     "Qwen4-35B-A3B at IQ2_S with EXL3 experts, 22.6 GB, Apache-2.0, with a drafter", 22628515840},
+    {"qwen4-iq2s", "Qwen4-35B-A3B-IQ2_S.gguf",
      "https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/resolve/beca70cfdea28322e3ed11e224848936fb0ccfc6/"
      "Qwen4-35B-A3B-IQ2_S.gguf",
      "0eef48f3c7bf8d73966717c33cfac3662f02ff7d7d64419106d4c43a1300f317",
@@ -345,11 +350,12 @@ static int choose(setup *s, const char *given) {
         else found.v[n++] = found.v[k];
     }
     found.n = n;
-    // The default: the map's own, else a known file already here, else any, else the first download.
+    // The default: the map's own, else a known file already here, the first in MODELS' order, else any, else the
+    // first download.
     size_t def = s->m.n + found.n;
     if (found.n) def = s->m.n;
-    for (size_t k = found.n; k-- > 0;)
-        for (int i = 0; i < N_MODELS; i++)
+    for (int i = N_MODELS; i-- > 0;)
+        for (size_t k = found.n; k-- > 0;)
             if (strcmp(base_name(found.v[k]), MODELS[i].file) == 0) def = s->m.n + k;
     for (size_t k = 0; k < s->m.n; k++)
         if (strcmp(s->m.v[k].name, s->m.def) == 0) def = k;
