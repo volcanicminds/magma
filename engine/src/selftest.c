@@ -3800,22 +3800,10 @@ static int write_file(const char *path, const void *p, size_t n) {
     return magma_file_replace(path, p, n, err, sizeof err);
 }
 
-// A mix with a folder of EXL3's files: the codes in the kernels' order and the scales as tensors after the
-// model's own, whose products are the format's; every refusal by name.
-static int test_mix_exl3(void) {
-    static uint8_t f[65536], model[4096 + 7 * 131072];
-    int failed = 0;
-    const char *tmp = getenv("TMPDIR");
-    char dir[1024], in[1100], folder[1100], file[1200], beside[1200], out[1100], again[1110], err[1024] = "";
-    snprintf(dir, sizeof dir, "%s/magma-exl3-XXXXXX", tmp && *tmp ? tmp : "/tmp");
-    if (!mkdtemp(dir)) return report(0, "exl3: a temporary directory");
-    snprintf(in, sizeof in, "%s/in.gguf", dir);
-    snprintf(folder, sizeof folder, "%s/exl3", dir);
-    snprintf(file, sizeof file, "%s/model.safetensors", folder);
-    snprintf(beside, sizeof beside, "%s/._model.safetensors", folder);  // as macOS leaves on other disks
-    snprintf(out, sizeof out, "%s/out.gguf", dir);
-    snprintf(again, sizeof again, "%s/again.gguf", dir);
-    // The model: two blocks' experts in F32 and one tensor more, all of [128, 128, 2].
+// A model of two blocks' experts and one tensor more, all of [128, 128, 2] in type, F32 or Q4_0, into out;
+// its bytes are multiples of step. Its length.
+static size_t make_exl3_model(uint8_t *out, uint32_t type, int step) {
+    const size_t size = type == MAGMA_T_F32 ? 131072 : 18432;
     blob b;
     memset(&b, 0, sizeof b);
     put(&b, "GGUF", 4);
@@ -3831,15 +3819,52 @@ static int test_mix_exl3(void) {
         put_str(&b, name);
         put_u32(&b, 3);
         put(&b, (const uint64_t[]){EX_DIM, EX_DIM, EX_EXPERTS}, 24);
-        put_u32(&b, MAGMA_T_F32);
-        put_u64(&b, 131072 * (uint64_t)i);
+        put_u32(&b, type);
+        put_u64(&b, size * (uint64_t)i);
     }
-    memcpy(model, b.data, b.len);
+    memcpy(out, b.data, b.len);
     const size_t head = (b.len + 31) / 32 * 32;
-    for (size_t i = head; i < head + 7 * 131072; i++) model[i] = (uint8_t)(i * 7);
+    for (size_t i = head; i < head + 7 * size; i++) out[i] = (uint8_t)(i * (size_t)step);
+    return head + 7 * size;
+}
+
+// Whether the two files hold the same bytes, more than none.
+static int same_files(const char *a, const char *b) {
+    FILE *fa = fopen(a, "rb"), *fb = fopen(b, "rb");
+    long n = 0;
+    int same = fa && fb, ca = 0;
+    while (same && (ca = getc(fa)) != EOF) {
+        same = ca == getc(fb);
+        n++;
+    }
+    same = same && getc(fb) == EOF && n > 0;
+    if (fa) fclose(fa);
+    if (fb) fclose(fb);
+    return same;
+}
+
+// A mix with a folder of EXL3's files: the codes in the kernels' order and the scales as tensors after the
+// model's own, whose products are the format's; every refusal by name.
+static int test_mix_exl3(void) {
+    static uint8_t f[65536], model[4096 + 7 * 131072], donor[4096 + 7 * 18432];
+    int failed = 0;
+    const char *tmp = getenv("TMPDIR");
+    char dir[1024], in[1100], folder[1100], file[1200], beside[1200], out[1100], again[1110], q4[1100], direct[1100], err[1024] = "";
+    snprintf(dir, sizeof dir, "%s/magma-exl3-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) return report(0, "exl3: a temporary directory");
+    snprintf(in, sizeof in, "%s/in.gguf", dir);
+    snprintf(folder, sizeof folder, "%s/exl3", dir);
+    snprintf(file, sizeof file, "%s/model.safetensors", folder);
+    snprintf(beside, sizeof beside, "%s/._model.safetensors", folder);  // as macOS leaves on other disks
+    snprintf(out, sizeof out, "%s/out.gguf", dir);
+    snprintf(again, sizeof again, "%s/again.gguf", dir);
+    snprintf(q4, sizeof q4, "%s/q4.gguf", dir);
+    snprintf(direct, sizeof direct, "%s/direct.gguf", dir);
+    const size_t model_len = make_exl3_model(model, MAGMA_T_F32, 7), donor_len = make_exl3_model(donor, MAGMA_T_Q4_0, 11),
+                 head = model_len - 7 * 131072;
     const size_t len = make_exl3_file(f, 0xCBAC1FEDu, 0);
     FILE *null = fopen("/dev/null", "w");
-    int ok = null && mkdir(folder, 0700) == 0 && write_file(in, model, head + 7 * 131072) == 0 &&
+    int ok = null && mkdir(folder, 0700) == 0 && write_file(in, model, model_len) == 0 &&
              write_file(file, f, len) == 0 && write_file(beside, f, 100) == 0 &&
              magma_mix(in, folder, "1", out, null, err, sizeof err) == 0;
     magma_gguf g;
@@ -3889,11 +3914,29 @@ static int test_mix_exl3(void) {
     }
     failed |= report(ok, "EXL3's experts into a model: codes and scales give the format's products, a changed bit does not");
 
-    ok = null && magma_mix(out, in, "1", again, null, err, sizeof err) != 0 && strstr(err, "in the first file") &&
-         magma_mix(in, out, "1", again, null, err, sizeof err) != 0 && strstr(err, "in the second file") &&
+    ok = null && magma_mix(in, out, "1", again, null, err, sizeof err) != 0 && strstr(err, "in the second file") &&
+         magma_mix(out, folder, "1", again, null, err, sizeof err) != 0 && strstr(err, "already in the first file") &&
          access(again, F_OK) != 0;
     if (!ok) printf("  %s\n", err);
-    failed |= report(ok, "a mix refused: a GGUF's experts over EXL3's, or EXL3's from a GGUF");
+    failed |= report(ok, "a mix refused: EXL3's from a GGUF, or over EXL3's");
+
+    // A GGUF's experts over EXL3's: the file is the one the model itself gives with them, no scale left.
+    ok = null && write_file(q4, donor, donor_len) == 0 && magma_mix(in, q4, "1", direct, null, err, sizeof err) == 0 &&
+         magma_mix(out, q4, "1", again, null, err, sizeof err) == 0 && same_files(direct, again) &&
+         magma_mix_check(out, q4, "1", again, NULL, NULL, err, sizeof err) == 0 &&
+         magma_mix_check(out, q4, "0", again, NULL, NULL, err, sizeof err) != 0;
+    unlink(again);
+    ok = ok && magma_mix(out, q4, "0", again, null, err, sizeof err) == 0 && !same_files(direct, again) &&
+         magma_gguf_open(&g, again, NULL, err, sizeof err) == 0;
+    if (ok) {
+        ok = g.n_tensors == 12;
+        magma_gguf_close(&g);
+    }
+    if (!ok) printf("  %s\n", err);
+    failed |= report(ok, "a mix of a GGUF's experts over EXL3's: the block's scales go, another block's stay");
+    unlink(again);
+    unlink(direct);
+    unlink(q4);
 
     const int fd = open(out, O_RDWR);
     uint8_t byte = 0;
