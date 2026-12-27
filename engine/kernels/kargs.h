@@ -737,14 +737,41 @@ typedef struct {
     int32_t n;
 } magma_kargs_had128;
 
+// A decode step's token and expert pairs grouped by expert (moe_runs.metal), so that an expert's
+// weights are decoded once for the tokens that chose it.
+#define MAGMA_MOE_RUN 8  // pairs an expert's weights serve once decoded, at most
+// The kernels by run length: 1, 2, 3, 4, 5 to 6, 7 to 8 pairs.
+#define MAGMA_MOE_CLASSES 6
+#define MAGMA_MOE_CLASS(n) ((n) <= 4 ? (n) - 1 : ((n) + 3) / 2)
+#define MAGMA_MOE_IDS 64  // a step's pairs, at most
+typedef struct {
+    int32_t expert, n;
+    int32_t at[MAGMA_MOE_RUN];  // token * n_used + slot
+} magma_moe_run;
+// The head of the list: the indirect launches' threadgroups, of gate and up then of the down, and each
+// class's first run; the runs follow in the order of their class.
+typedef struct {
+    uint32_t grid[2][MAGMA_MOE_CLASSES][3];
+    int32_t  first[MAGMA_MOE_CLASSES];
+    int32_t  pad[2];
+} magma_moe_runs;
+typedef struct {
+    int32_t n_tok, n_used, n_expert;
+    int32_t groups[2][2];  // threadgroups a run, of gate and up, of the down: of one pair, of more
+} magma_kargs_moe_runs;
+#define MAGMA_MOE_ROWS 128  // a shared expert's rows a threadgroup
+#define MAGMA_MOE_TABLES (2*IQR_SMEM_IQ2_XS)  // bytes of its tables, whose values are halves, the sums after them
+typedef struct {
+    int32_t ncols, nrows;
+    int32_t n_used, n_slot;
+    int32_t cls;  // the runs a launch takes
+    int32_t pad;
+    uint64_t expert_bytes;
+} magma_kargs_moe_shared;
+
 // The routed experts from EXL3's codes (moe_exl3.metal), every matrix's sides multiples of
 // MAGMA_EXL3_ROWS, the threadgroup's rows: a whole Hadamard block.
 #define MAGMA_EXL3_ROWS 128
-#define MAGMA_EXL3_RUN 8  // tokens an expert's weights serve once decoded, at most
-// The kernels by run length: 1, 2, 3, 4, 5 to 6, 7 to 8 tokens.
-#define MAGMA_EXL3_CLASSES 6
-#define MAGMA_EXL3_CLASS(n) ((n) <= 4 ? (n) - 1 : ((n) + 3) / 2)
-#define MAGMA_EXL3_IDS 64  // a decode step's token and expert pairs, at most
 typedef struct {
     int32_t ncols, nrows;
     int32_t n_used, n_expert;
@@ -752,22 +779,6 @@ typedef struct {
     int32_t cls;      // the runs a launch takes
     uint64_t words;   // 32-bit words from a slot of a pool to the next
 } magma_kargs_exl3_id;
-
-// A decode step's pairs grouped by expert (moe_exl3_runs): the runs in the order of their class,
-// the first of each, and the indirect launches' threadgroups, of gate and up then of the down.
-typedef struct {
-    int32_t expert, n;
-    int32_t at[MAGMA_EXL3_RUN];  // token * n_used + slot
-} magma_exl3_run;
-typedef struct {
-    uint32_t grid[2][MAGMA_EXL3_CLASSES][3];
-    int32_t  first[MAGMA_EXL3_CLASSES];
-    int32_t  pad[2];
-} magma_exl3_runs;
-typedef struct {
-    int32_t n_tok, n_used, n_expert;
-    int32_t groups[2];  // threadgroups a run, of gate and up, of the down
-} magma_kargs_exl3_runs;
 
 // The output head behind 1-bit codes (headscreen.metal): nt inputs of MAGMA_HS_DIM values, the best
 // kth scores of each wanted exact. The rows go in n_chunk chunks of MAGMA_HS_CHUNK, a seed is the

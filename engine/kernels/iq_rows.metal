@@ -392,7 +392,7 @@ template<> struct iqr_same<iqr_iq2_s, iqr_iq2_s> { enum { value = 1 }; typedef i
 // mul_mv_id_impl's with one output; an up of another format has packed rows and slots (the host
 // checks it).
 template<typename G, typename FU>
-kernel void kernel_mul_mv_id_swiglu(
+static inline void mul_mv_id_swiglu_impl(
         constant ggml_metal_kargs_mul_mv_id & args,
         device const char * src0s,
         device const char * src1,
@@ -400,12 +400,12 @@ kernel void kernel_mul_mv_id_swiglu(
         device const char * ids,
         device const int32_t * slots,
         device const char * src0s_b,
-        threadgroup  char * shmem [[threadgroup(0)]],
-        uint3  tgpig[[threadgroup_position_in_grid]],
-        ushort tiitg[[thread_index_in_threadgroup]],
-        ushort tiisg[[thread_index_in_simdgroup]],
-        ushort sgitg[[simdgroup_index_in_threadgroup]],
-        ushort3 ntg [[threads_per_threadgroup]]) {
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiitg,
+        ushort tiisg,
+        ushort sgitg,
+        ushort3 ntg) {
     typedef typename iqr_same<G, FU>::gate FG;
     constexpr bool same = iqr_same<G, FU>::value;
     constexpr short nr0 = N_R0_IQR, nsg = N_SG_IQR/2;  // simdgroups a matrix
@@ -454,6 +454,24 @@ kernel void kernel_mul_mv_id_swiglu(
         const float g = s[sg*nr0 + tiisg];
         out[first_row + tiisg] = g/(1.0f + exp(-g))*s[(nsg + sg)*nr0 + tiisg];
     }
+}
+
+template<typename G, typename FU>
+kernel void kernel_mul_mv_id_swiglu(
+        constant ggml_metal_kargs_mul_mv_id & args,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        device const int32_t * slots,
+        device const char * src0s_b,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    mul_mv_id_swiglu_impl<G, FU>(args, src0s, src1, dst, ids, slots, src0s_b, shmem, tgpig, tiitg, tiisg, sgitg, ntg);
 }
 
 typedef decltype(kernel_mul_mv_id_swiglu<iqr_iq2_xs, iqr_iq2_xs>) kernel_mul_mv_id_swiglu_t;

@@ -70,8 +70,9 @@ const magma_opt_def magma_opts[MAGMA_OPT_COUNT] = {
                          NULL},
     [MAGMA_OPT_FAST] = {"--fast", NULL, MAGMA_T_FLAG, 1, ENGINE, 0, 0, 0, 0, NULL, NULL, MAGMA_OPT_CURRENT, NULL,
                         "the fast mode, generate's and serve's default with a drafter: the "
-                        "decode's dense products through the register tile at every step size; a row is the same "
-                        "in a step of any size, the text may differ from the plain decode's",
+                        "decode's dense products through the register tile, and an expert several tokens of a step "
+                        "chose decoded once for them; the text may differ from the plain decode's, and "
+                        "between two runs whose steps differ",
                         NULL},
     [MAGMA_OPT_EXACT] = {"--exact", NULL, MAGMA_T_FLAG, 1, ENGINE, 0, 0, 0, 0, NULL, NULL, MAGMA_OPT_CURRENT, NULL,
                          "the exact mode, the default but for generate and serve with a drafter: every pick "

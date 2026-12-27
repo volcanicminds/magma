@@ -509,14 +509,63 @@ int magma_k_matvec_swiglu(magma_batch *b, uint32_t type, uint32_t ncols, uint32_
     return magma_batch_add(b, &d, err, err_len);
 }
 
+_Static_assert(MAGMA_MOE_RUN == MAGMA_MATVEC_MAX_TOK, "a run holds a step's tokens");
+static const uint32_t moe_run_width[MAGMA_MOE_CLASSES] = {1, 2, 3, 4, 6, 8};  // the inputs of a class's kernels
+
+int magma_k_moe_runs_has(uint32_t type, uint32_t ncols, uint32_t nrows) {
+    return type == MAGMA_T_IQ2_XS && ncols > 0 && ncols % 256 == 0 && nrows > 0 && nrows % MAGMA_MOE_ROWS == 0;
+}
+
+uint64_t magma_k_moe_runs_bytes(void) { return sizeof(magma_moe_runs) + MAGMA_MOE_IDS * sizeof(magma_moe_run); }
+
+int magma_k_moe_runs(magma_batch *b, uint32_t type, uint32_t n_embd, uint32_t n_ff, uint32_t n_expert, uint32_t n_used,
+                     uint32_t n_tok, magma_arg ids, magma_arg runs, char *err, size_t err_len) {
+    const int exl3 = type == MAGMA_T_EXL3;
+    if ((exl3 ? n_embd == 0 || n_ff == 0 || n_embd % MAGMA_EXL3_ROWS || n_ff % MAGMA_EXL3_ROWS
+              : !magma_k_moe_runs_has(type, n_embd, n_ff) || !magma_k_moe_runs_has(type, n_ff, n_embd)) ||
+        n_expert == 0 || n_expert > 1024 || n_used == 0 || n_used > MAGMA_MOE_IDS || n_tok == 0 ||
+        n_tok > MAGMA_MATVEC_MAX_TOK || n_tok * n_used > MAGMA_MOE_IDS) {
+        snprintf(err, err_len, "expert runs: type %u, %u by %u, %u of %u experts for %u tokens", type, n_embd, n_ff, n_used,
+                 n_expert, n_tok);
+        return -1;
+    }
+    if (!fits(ids, (uint64_t)n_tok * n_used * sizeof(int32_t), "expert runs ids", err, err_len) ||
+        !fits(runs, magma_k_moe_runs_bytes(), "expert runs", err, err_len))
+        return -1;
+    // The rows a threadgroup of the runs of one pair takes: for IQ2_XS the matvec_id launches'.
+    const uint32_t rows_gu = exl3 ? MAGMA_EXL3_ROWS : launch_id(mv_type_of(type), n_embd).rows_per_group / 2,
+                   rows_down = exl3 ? MAGMA_EXL3_ROWS : launch_id(mv_type_of(type), n_ff).rows_per_group;
+    const magma_kargs_moe_runs args = {
+        .n_tok = (int32_t)n_tok,
+        .n_used = (int32_t)n_used,
+        .n_expert = (int32_t)n_expert,
+        .groups = {{(int32_t)(n_ff / rows_gu), (int32_t)(n_ff / MAGMA_MOE_ROWS)},
+                   {(int32_t)(n_embd / rows_down), (int32_t)(n_embd / MAGMA_MOE_ROWS)}},
+    };
+    const magma_arg bufs[] = {ids, runs, {runs.buf, runs.offset + sizeof(magma_moe_runs)}};
+    const magma_dispatch d = {
+        .kernel = "moe_runs",
+        .consts = &args,
+        .consts_len = sizeof args,
+        .args = bufs,
+        .n_args = 3,
+        .grid = {1, 1, 1},
+        .group = {MAGMA_MOE_IDS, 1, 1},
+        .shmem = MAGMA_MOE_IDS * 6,  // moe_runs_scratch
+    };
+    return magma_batch_add(b, &d, err, err_len);
+}
+
 // magma_k_matvec_id's launch, or with w_b and y_b magma_k_matvec_id_pair's: the pair kernel computes
 // w's product into y and w_b's into y_b, the same slots and inputs, in one launch of twice the grid.
 // With w_b and utype, magma_k_matvec_id_swiglu's: silu(w's product) times w_b's, of type *utype and
 // u_bytes an expert, into y, the grid of one product with a threadgroup's rows those of half its simdgroups.
+// With runs, a launch a class of magma_k_moe_runs' list in the place of the one.
 static int matvec_id(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_slot,
                      uint64_t expert_bytes, uint32_t n_ids, uint32_t n_tok, int shared_x, magma_arg w,
                      const magma_arg *w_b, const uint32_t *utype, uint64_t u_bytes, magma_arg x, magma_arg ids,
-                     magma_arg slots, uint32_t n_table, magma_arg y, const magma_arg *y_b, char *err, size_t err_len) {
+                     magma_arg slots, uint32_t n_table, magma_arg y, const magma_arg *y_b, const magma_arg *runs,
+                     char *err, size_t err_len) {
     const mv_type *t;
     mv_launch l;
     uint64_t row_bytes, read_bytes;
@@ -621,14 +670,61 @@ static int matvec_id(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nro
         .group = {32, (uint32_t)l.nsg, 1},
         .shmem = shmem,
     };
-    return magma_batch_add(b, &d, err, err_len);
+    if (!runs) return magma_batch_add(b, &d, err, err_len);
+    // Guard: the shared kernels take one format, whole threadgroups and, as the list, the pairs of one step.
+    if (pair || swiglu != shared_x || !magma_k_moe_runs_has(type, ncols, nrows) || (swiglu && *utype != type) ||
+        n_tok * n_ids > MAGMA_MOE_IDS) {
+        snprintf(err, err_len, "matvec_id: no launch by runs of type %u, %u x %u, %u ids", type, nrows, ncols,
+                 n_tok * n_ids);
+        return -1;
+    }
+    if (!fits(*runs, magma_k_moe_runs_bytes(), "matvec_id runs", err, err_len)) return -1;
+    static const char *const names[2][MAGMA_MOE_CLASSES] = {
+        {"moe_sh_mv_iq2_xs_1", "moe_sh_mv_iq2_xs_2", "moe_sh_mv_iq2_xs_3", "moe_sh_mv_iq2_xs_4", "moe_sh_mv_iq2_xs_6",
+         "moe_sh_mv_iq2_xs_8"},
+        {"moe_sh_swiglu_iq2_xs_1", "moe_sh_swiglu_iq2_xs_2", "moe_sh_swiglu_iq2_xs_3", "moe_sh_swiglu_iq2_xs_4",
+         "moe_sh_swiglu_iq2_xs_6", "moe_sh_swiglu_iq2_xs_8"}};
+    magma_kargs_moe_shared shared = {
+        .ncols = (int32_t)ncols,
+        .nrows = (int32_t)nrows,
+        .n_used = (int32_t)n_ids,
+        .n_slot = (int32_t)n_slot,
+        .expert_bytes = expert_bytes,
+    };
+    const magma_arg entries = {runs->buf, runs->offset + sizeof(magma_moe_runs)};
+    const magma_arg one[] = {w, x, y, ids, slots, w_b ? *w_b : entries, entries},
+                    more_sw[] = {w, w_b ? *w_b : w, x, slots, y, *runs, entries}, more[] = {w, x, slots, y, *runs, entries};
+    int rc = 0;
+    magma_batch_concurrent(b, 1);
+    // The widest first: its threadgroups are the longest, and one that starts last keeps the rest waiting.
+    for (uint32_t left = MAGMA_MOE_CLASS(n_tok) + 1; left > 0 && !rc; left--) {
+        const uint32_t c = left - 1;
+        const magma_arg grid = {runs->buf, runs->offset + offsetof(magma_moe_runs, grid) +
+                                               ((swiglu ? 0 : MAGMA_MOE_CLASSES) + c) * 3 * sizeof(uint32_t)};
+        magma_dispatch dc = d;
+        dc.kernel = names[swiglu][c], dc.indirect = &grid, dc.n_args = swiglu ? 7 : 6;
+        dc.args = one;
+        dc.grid[0] = nrows / l.rows_per_group, dc.grid[1] = n_tok * n_ids, dc.grid[2] = 1;
+        if (c > 0) {
+            shared.cls = (int32_t)c;
+            dc.consts = &shared, dc.consts_len = sizeof shared;
+            dc.args = swiglu ? more_sw : more;
+            dc.n_fc = 0;
+            dc.grid[0] = nrows / MAGMA_MOE_ROWS;
+            dc.group[1] = 8;
+            dc.shmem = MAGMA_MOE_TABLES + (swiglu ? 2 : 1) * moe_run_width[c] * MAGMA_MOE_ROWS * (uint32_t)sizeof(float);
+        }
+        rc = magma_batch_add(b, &dc, err, err_len);
+    }
+    magma_batch_concurrent(b, 0);
+    return rc;
 }
 
 int magma_k_matvec_id(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_slot,
                     uint64_t expert_bytes, uint32_t n_ids, uint32_t n_tok, int shared_x, magma_arg w, magma_arg x,
                     magma_arg ids, magma_arg slots, uint32_t n_table, magma_arg y, char *err, size_t err_len) {
     return matvec_id(b, type, ncols, nrows, n_slot, expert_bytes, n_ids, n_tok, shared_x, w, NULL, NULL, 0, x, ids,
-                     slots, n_table, y, NULL, err, err_len);
+                     slots, n_table, y, NULL, NULL, err, err_len);
 }
 
 int magma_k_matvec_id_pair(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_slot,
@@ -644,7 +740,7 @@ int magma_k_matvec_id_pair(magma_batch *b, uint32_t type, uint32_t ncols, uint32
                    ? -1
                    : 0;
     return matvec_id(b, type, ncols, nrows, n_slot, expert_bytes, n_ids, n_tok, 1, w, &w_b, NULL, 0, x, ids, slots,
-                     n_table, y, &y_b, err, err_len);
+                     n_table, y, &y_b, NULL, err, err_len);
 }
 
 int magma_k_matvec_id_swiglu(magma_batch *b, uint32_t gtype, uint32_t utype, uint32_t ncols, uint32_t nrows,
@@ -652,7 +748,15 @@ int magma_k_matvec_id_swiglu(magma_batch *b, uint32_t gtype, uint32_t utype, uin
                            magma_arg wg, magma_arg wu, magma_arg x, magma_arg ids, magma_arg slots, uint32_t n_table,
                            magma_arg y, char *err, size_t err_len) {
     return matvec_id(b, gtype, ncols, nrows, n_slot, g_bytes, n_ids, n_tok, 1, wg, &wu, &utype, u_bytes, x, ids, slots,
-                     n_table, y, NULL, err, err_len);
+                     n_table, y, NULL, NULL, err, err_len);
+}
+
+int magma_k_matvec_id_runs(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_slot,
+                           uint64_t expert_bytes, uint32_t n_ids, uint32_t n_tok, magma_arg w, const magma_arg *wu,
+                           magma_arg x, magma_arg ids, magma_arg runs, magma_arg slots, uint32_t n_table, magma_arg y,
+                           char *err, size_t err_len) {
+    return matvec_id(b, type, ncols, nrows, n_slot, expert_bytes, n_ids, n_tok, wu != NULL, w, wu, wu ? &type : NULL,
+                     expert_bytes, x, ids, slots, n_table, y, NULL, &runs, err, err_len);
 }
 
 // The matrix-matrix kernels' tile: 64 matrix rows by 32 token vectors (or 32 entries of one
@@ -2746,7 +2850,6 @@ int magma_k_had128(magma_batch *b, uint32_t n, uint32_t n_vec, magma_arg x, magm
 }
 
 _Static_assert(MAGMA_EXL3_ROWS == MAGMA_EXL3_BLOCK, "a threadgroup turns whole blocks");
-_Static_assert(MAGMA_EXL3_RUN == MAGMA_MATVEC_MAX_TOK, "a run holds a step's tokens");
 
 // The checks the EXL3 launchers share: m's shape and buffers, and n_tok tokens' x of x_size bytes a value.
 static int exl3_fits(const char *what, const magma_k_exl3 *m, uint32_t n_tok, char *err, size_t err_len) {
@@ -2805,56 +2908,24 @@ int magma_k_exl3_in(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, int h
     return magma_batch_add(b, &d, err, err_len);
 }
 
-uint64_t magma_k_exl3_runs_bytes(void) { return sizeof(magma_exl3_runs) + MAGMA_EXL3_IDS * sizeof(magma_exl3_run); }
-
-int magma_k_exl3_runs(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg ids, magma_arg runs, char *err,
-                      size_t err_len) {
-    if (exl3_fits("exl3 runs", m, n_tok, err, err_len)) return -1;
-    if (n_tok > MAGMA_MATVEC_MAX_TOK || n_tok * m->n_used > MAGMA_EXL3_IDS) {
-        snprintf(err, err_len, "exl3 runs: %u tokens of %u experts", n_tok, m->n_used);
-        return -1;
-    }
-    if (!fits(ids, (uint64_t)n_tok * m->n_used * sizeof(int32_t), "exl3 ids", err, err_len) ||
-        !fits(runs, magma_k_exl3_runs_bytes(), "exl3 runs", err, err_len))
-        return -1;
-    const magma_kargs_exl3_runs args = {
-        .n_tok = (int32_t)n_tok,
-        .n_used = (int32_t)m->n_used,
-        .n_expert = (int32_t)m->n_expert,
-        .groups = {(int32_t)(m->n_ff / MAGMA_EXL3_ROWS), (int32_t)(m->n_embd / MAGMA_EXL3_ROWS)},
-    };
-    const magma_arg bufs[] = {ids, runs, {runs.buf, runs.offset + sizeof(magma_exl3_runs)}};
-    const magma_dispatch d = {
-        .kernel = "moe_exl3_runs",
-        .consts = &args,
-        .consts_len = sizeof args,
-        .args = bufs,
-        .n_args = 3,
-        .grid = {1, 1, 1},
-        .group = {1, 1, 1},
-        .shmem = MAGMA_EXL3_IDS * 6 + 1024,  // moe_exl3_scratch
-    };
-    return magma_batch_add(b, &d, err, err_len);
-}
-
 // The gate and up, or the down, of a decode step: one launch for one token's ids, one a class of runs
 // otherwise, together in a concurrent group.
 static int exl3_step(magma_batch *b, const magma_k_exl3 *m, int down, uint32_t n_tok, const magma_arg *bufs,
                      uint32_t n_bufs, magma_arg runs, char *err, size_t err_len) {
     static const char *const one[2] = {"moe_exl3_gu_1", "moe_exl3_down_1"};
-    static const char *const names[2][MAGMA_EXL3_CLASSES] = {
+    static const char *const names[2][MAGMA_MOE_CLASSES] = {
         {"moe_exl3_gu_r1", "moe_exl3_gu_r2", "moe_exl3_gu_r3", "moe_exl3_gu_r4", "moe_exl3_gu_r6", "moe_exl3_gu_r8"},
         {"moe_exl3_down_r1", "moe_exl3_down_r2", "moe_exl3_down_r3", "moe_exl3_down_r4", "moe_exl3_down_r6",
          "moe_exl3_down_r8"}};
-    static const uint32_t width[MAGMA_EXL3_CLASSES] = {1, 2, 3, 4, 6, 8};
     magma_kargs_exl3_id args = exl3_args(m, down);
-    const uint32_t classes = n_tok == 1 ? 1 : MAGMA_EXL3_CLASS(n_tok) + 1;
+    const uint32_t classes = n_tok == 1 ? 1 : MAGMA_MOE_CLASS(n_tok) + 1;
     int rc = 0;
     if (classes > 1) magma_batch_concurrent(b, 1);
-    for (uint32_t c = 0; c < classes && !rc; c++) {
+    for (uint32_t left = classes; left > 0 && !rc; left--) {  // the widest first, as magma_k_matvec_id_runs
+        const uint32_t c = left - 1;
         args.cls = (int32_t)c;
-        const magma_arg grid = {runs.buf, runs.offset + offsetof(magma_exl3_runs, grid) +
-                                              (down * MAGMA_EXL3_CLASSES + c) * 3 * sizeof(uint32_t)};
+        const magma_arg grid = {runs.buf, runs.offset + offsetof(magma_moe_runs, grid) +
+                                              (down * MAGMA_MOE_CLASSES + c) * 3 * sizeof(uint32_t)};
         const magma_dispatch d = {
             .kernel = n_tok == 1 ? one[down] : names[down][c],
             .consts = &args,
@@ -2863,7 +2934,7 @@ static int exl3_step(magma_batch *b, const magma_k_exl3 *m, int down, uint32_t n
             .n_args = n_bufs,
             .grid = {(uint32_t)args.nrows / MAGMA_EXL3_ROWS, n_tok * m->n_used, 1},
             .group = {32, 8, 1},
-            .shmem = (down ? 1 : 2) * width[c] * MAGMA_EXL3_ROWS * sizeof(float),
+            .shmem = (down ? 1 : 2) * moe_run_width[c] * MAGMA_EXL3_ROWS * sizeof(float),
             .indirect = n_tok == 1 ? NULL : &grid,
         };
         rc = magma_batch_add(b, &d, err, err_len);
@@ -2875,20 +2946,20 @@ static int exl3_step(magma_batch *b, const magma_k_exl3 *m, int down, uint32_t n
 int magma_k_exl3_step(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg xr, magma_arg ids, magma_arg runs,
                       magma_arg g, magma_arg y, char *err, size_t err_len) {
     if (exl3_fits("exl3 step", m, n_tok, err, err_len)) return -1;
-    if (n_tok > MAGMA_MATVEC_MAX_TOK || n_tok * m->n_used > MAGMA_EXL3_IDS) {
+    if (n_tok > MAGMA_MATVEC_MAX_TOK || n_tok * m->n_used > MAGMA_MOE_IDS) {
         snprintf(err, err_len, "exl3 step: %u tokens of %u experts", n_tok, m->n_used);
         return -1;
     }
     const uint64_t n = (uint64_t)n_tok * m->n_used;
     if (!fits(xr, (uint64_t)n_tok * m->n_embd * sizeof(float), "exl3 turned input", err, err_len) ||
         !fits(ids, n * sizeof(int32_t), "exl3 ids", err, err_len) ||
-        (n_tok > 1 && !fits(runs, magma_k_exl3_runs_bytes(), "exl3 runs", err, err_len)) ||
+        (n_tok > 1 && !fits(runs, magma_k_moe_runs_bytes(), "exl3 runs", err, err_len)) ||
         !fits(g, n * m->n_ff * sizeof(float), "exl3 gate and up", err, err_len) ||
         !fits(y, n * m->n_embd * sizeof(float), "exl3 output", err, err_len))
         return -1;
     // One token's kernels read its ids; the others the list, whose head stands in the ids' place.
     const magma_arg list = n_tok == 1 ? ids : runs,
-                    entries = n_tok == 1 ? ids : (magma_arg){runs.buf, runs.offset + sizeof(magma_exl3_runs)};
+                    entries = n_tok == 1 ? ids : (magma_arg){runs.buf, runs.offset + sizeof(magma_moe_runs)};
     const magma_arg gu[] = {m->gate, m->up, m->sv_gate, m->sv_up, m->su_down, xr, m->slots, g, list, entries};
     const magma_arg down[] = {m->down, m->sv_down, g, m->slots, y, list, entries};
     return exl3_step(b, m, 0, n_tok, gu, 10, runs, err, err_len) || exl3_step(b, m, 1, n_tok, down, 7, runs, err, err_len)

@@ -308,8 +308,8 @@ struct magma_fwd {
     // flash attention's index lists, an attention chunk's MAGMA_FWD_ATTN_ROWS rows, shared by the layers.
     magma_buf *qsa;
     int dense;
-    // The fast mode (magma_fwd_set_fast): the decode's dense products by type (dense_n), so a row is
-    // bit for bit the same at every step size but not the plain decode's.
+    // The fast mode (magma_fwd_set_fast): the decode's dense products by type (dense_n), its experts by
+    // runs (moe).
     int fast;
     // The 8-bit KV cache (magma_fwd_new): qwen4exp's sparse rows read q8_0 blocks, the dense reads,
     // which end before the first sparse position, the halves of the first kv_f16 positions. With
@@ -324,7 +324,7 @@ struct magma_fwd {
     uint64_t qfull, k, v, attn, tmp;
     uint64_t ik, imean;                       // qwen4exp's indexer: the raw key, a pool's mean
     uint64_t logits, eg, eu, ed, sg, su, sd;  // the MoE block
-    uint64_t runs;                            // a step's experts grouped (magma_k_exl3_runs), of EXL3's experts
+    uint64_t runs;                            // a step's experts grouped (magma_k_moe_runs)
     uint64_t glogits;                         // the read-ahead guesses' router logits, one a token
     uint64_t node[MAGMA_FWD_N_NODES];           // magma_fwd_layer's intermediates
     uint64_t pred_norm;                       // the next layer's router input
@@ -1387,7 +1387,7 @@ static int fwd_layout(magma_fwd *f, const magma_model *m, uint32_t n_ctx, int kv
     const uint32_t n = hp->n_embd, nu = hp->n_expert_used;
     f->logits = take(&scratch_len, hp->n_expert);
     f->glogits = take(&scratch_len, (uint64_t)MAGMA_FWD_MAX_STEP * hp->n_expert);
-    f->runs = take_bytes(&scratch_len, magma_k_exl3_runs_bytes());
+    f->runs = take_bytes(&scratch_len, magma_k_moe_runs_bytes());
     f->eg = take(&scratch_len, (uint64_t)nu * hp->n_ff_exp);
     f->eu = take(&scratch_len, (uint64_t)nu * hp->n_ff_exp);
     f->ed = take(&scratch_len, (uint64_t)nu * n);
@@ -2464,7 +2464,7 @@ void magma_fwd_free(magma_fwd *f) {
     free(f);
 }
 
-// The fast mode's rule: the register tile on every
+// The fast mode's rule for the dense products: the register tile on every
 // product of a type it takes, else the matrix-vector kernels, at every step size, so a row's kernel
 // never depends on the step's. At 8 vectors the tile took the dense products of a Qwen4 step in
 // 24.7 ms against 66.8 ms matrix-vector.
@@ -3284,11 +3284,31 @@ static magma_k_exl3 exl3_of(const magma_fwd *f, uint32_t il, const expert_src *s
     };
 }
 
+// Whether a step's products of layer il's gates and ups, or of its downs, decode an expert once for the
+// tokens that share it.
+static int gate_up_by_runs(const magma_fwd *f, uint32_t il) {
+    const magma_layer *L = magma_layer_at(f->m, il);
+    const magma_tensor *g = L->exps[MAGMA_PROJ_GATE], *u = L->exps[MAGMA_PROJ_UP];
+    const uint32_t k = (uint32_t)g->ne[0], rows = (uint32_t)g->ne[1];
+    return g->type == u->type && u->ne[0] == k && u->ne[1] == rows && magma_k_moe_runs_has(g->type, k, rows) &&
+           magma_k_matvec_id_swiglu_has(g->type, u->type, k, rows);
+}
+
+static int down_by_runs(const magma_fwd *f, uint32_t il) {
+    const magma_tensor *d = magma_layer_at(f->m, il)->exps[MAGMA_PROJ_DOWN];
+    return magma_k_moe_runs_has(d->type, (uint32_t)d->ne[0], (uint32_t)d->ne[1]);
+}
+
+// Layer il's products of one projection; with runs (magma_k_moe_runs) by runs where the down has them.
 static int experts(magma_batch *b, const magma_fwd *f, uint32_t il, int proj, uint32_t n_tok, magma_arg x, magma_arg ids,
-                   magma_arg y, char *err, size_t err_len) {
+                   const magma_arg *runs, magma_arg y, char *err, size_t err_len) {
     const magma_layer *L = magma_layer_at(f->m, il);
     const magma_tensor *t = L->exps[proj];
     const expert_src s = experts_of(f, il);
+    if (runs && proj == MAGMA_PROJ_DOWN && down_by_runs(f, il))
+        return magma_k_matvec_id_runs(b, t->type, (uint32_t)t->ne[0], (uint32_t)t->ne[1], s.n_slot, L->expert_bytes[proj],
+                                      f->m->hp.n_expert_used, n_tok, s.pool[proj], NULL, x, ids, *runs, s.table,
+                                      f->m->hp.n_expert, y, err, err_len);
     return magma_k_matvec_id(b, t->type, (uint32_t)t->ne[0], (uint32_t)t->ne[1], s.n_slot, L->expert_bytes[proj],
                            f->m->hp.n_expert_used, n_tok, proj != MAGMA_PROJ_DOWN, s.pool[proj], x, ids, s.table,
                            f->m->hp.n_expert, y, err, err_len);
@@ -3302,8 +3322,8 @@ static int experts_gate_up(magma_batch *b, const magma_fwd *f, uint32_t il, uint
     const magma_tensor *g = L->exps[MAGMA_PROJ_GATE], *u = L->exps[MAGMA_PROJ_UP];
     if (g->type != u->type || g->ne[0] != u->ne[0] || g->ne[1] != u->ne[1] ||
         L->expert_bytes[MAGMA_PROJ_GATE] != L->expert_bytes[MAGMA_PROJ_UP])
-        return experts(b, f, il, MAGMA_PROJ_GATE, n_tok, x, ids, yg, err, err_len) ||
-               experts(b, f, il, MAGMA_PROJ_UP, n_tok, x, ids, yu, err, err_len);
+        return experts(b, f, il, MAGMA_PROJ_GATE, n_tok, x, ids, NULL, yg, err, err_len) ||
+               experts(b, f, il, MAGMA_PROJ_UP, n_tok, x, ids, NULL, yu, err, err_len);
     const expert_src s = experts_of(f, il);
     return magma_k_matvec_id_pair(b, g->type, (uint32_t)g->ne[0], (uint32_t)g->ne[1], s.n_slot,
                                 L->expert_bytes[MAGMA_PROJ_GATE], f->m->hp.n_expert_used, n_tok, s.pool[MAGMA_PROJ_GATE],
@@ -3311,12 +3331,19 @@ static int experts_gate_up(magma_batch *b, const magma_fwd *f, uint32_t il, uint
 }
 
 // silu(gate) * up of the experts into yg: one launch where the two types have the fused kernel, the
-// pair and magma_k_swiglu otherwise, bit for bit the same; yu is then left as it was.
+// pair and magma_k_swiglu otherwise, bit for bit the same; yu is then left as it was. With runs by runs
+// where the layer has them.
 static int experts_swiglu(magma_batch *b, const magma_fwd *f, uint32_t il, uint32_t n_tok, magma_arg x, magma_arg ids,
-                          magma_arg yg, magma_arg yu, char *err, size_t err_len) {
+                          const magma_arg *runs, magma_arg yg, magma_arg yu, char *err, size_t err_len) {
     const magma_layer *L = magma_layer_at(f->m, il);
     const magma_tensor *g = L->exps[MAGMA_PROJ_GATE], *u = L->exps[MAGMA_PROJ_UP];
     const uint32_t nu = f->m->hp.n_expert_used;
+    if (runs && gate_up_by_runs(f, il)) {
+        const expert_src s = experts_of(f, il);
+        return magma_k_matvec_id_runs(b, g->type, (uint32_t)g->ne[0], (uint32_t)g->ne[1], s.n_slot,
+                                      L->expert_bytes[MAGMA_PROJ_GATE], nu, n_tok, s.pool[MAGMA_PROJ_GATE],
+                                      &s.pool[MAGMA_PROJ_UP], x, ids, *runs, s.table, f->m->hp.n_expert, yg, err, err_len);
+    }
     if (g->ne[0] == u->ne[0] && g->ne[1] == u->ne[1] &&
         magma_k_matvec_id_swiglu_has(g->type, u->type, (uint32_t)g->ne[0], (uint32_t)g->ne[1])) {
         const expert_src s = experts_of(f, il);
@@ -3401,6 +3428,9 @@ static int moe(magma_fwd *f, magma_batch *b, uint32_t il, const fwd_rows *r, mag
     const expert_src src = experts_of(f, il);
     const magma_k_exl3 X = exl3 ? exl3_of(f, il, &src) : (magma_k_exl3){0};
     const magma_arg runs = {f->scratch, f->runs};
+    // The experts by runs: EXL3's at any mode, their rows bit for bit one token's; IQ2_XS's in the fast
+    // mode only, whose rows then depend in the rounding on how many of the step's tokens share an expert.
+    const int by_runs = nt > 1 && (exl3 || (f->fast && (gate_up_by_runs(f, il) || down_by_runs(f, il))));
     // The guess's product reads the router's input and writes logits of its own, and so does the turn
     // EXL3's experts read it through: one concurrent group with the router's, then both routes in one
     // launch.
@@ -3420,15 +3450,16 @@ static int moe(magma_fwd *f, magma_batch *b, uint32_t il, const fwd_rows *r, mag
         // A pause runs the shared expert, which reads no expert slot, while the service fills them;
         // without one it keeps its place after the routed experts.
         (pause && magma_batch_publish(b, f->st.fence, pause, err, err_len)) ||
-        (exl3 && nt > 1 && magma_k_exl3_runs(b, &X, nt, ids, runs, err, err_len)))
+        (by_runs && magma_k_moe_runs(b, exl3 ? MAGMA_T_EXL3 : MAGMA_T_IQ2_XS, hp->n_embd, hp->n_ff_exp, hp->n_expert, nu,
+                                     nt, ids, runs, err, err_len)))
         return -1;
     // The grouping reads the ids alone: the shared expert's first launch does not wait for it.
-    if (pause && exl3 && nt > 1) magma_batch_beside(b);
+    if (pause && by_runs) magma_batch_beside(b);
     if ((pause && (shared_expert(f, b, L, F, hp->n_ff_shexp, nt, in, sg, su, sd, err, err_len) ||
                    magma_batch_await(b, f->st.fence, pause, err, err_len))) ||
         (exl3 ? magma_k_exl3_step(b, &X, nt, eu, ids, runs, eg, ed, err, err_len)
-              : experts_swiglu(b, f, il, nt, in, ids, eg, eu, err, err_len) ||
-                    experts(b, f, il, MAGMA_PROJ_DOWN, nt, eg, ids, ed, err, err_len)) ||
+              : experts_swiglu(b, f, il, nt, in, ids, by_runs ? &runs : NULL, eg, eu, err, err_len) ||
+                    experts(b, f, il, MAGMA_PROJ_DOWN, nt, eg, ids, by_runs ? &runs : NULL, ed, err, err_len)) ||
         (!pause && shared_expert(f, b, L, F, hp->n_ff_shexp, nt, in, sg, su, sd, err, err_len)) ||
         magma_k_moe_combine(b, hp->n_embd, nu, nt, ed, weights, sd, F->shexp_gate_inp, in, out, err, err_len))
         return -1;

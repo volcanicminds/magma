@@ -2219,7 +2219,7 @@ static void check_exl3(kc *c, uint32_t il, uint32_t n_tok, int prompt, int contr
         return fail(c, what);
     }
     enum { X, XR, IDS, RUNS, TABLE, G, Y, POOL, N_BUF = POOL + MAGMA_N_PROJ };
-    const uint64_t scratch = magma_k_matmul_id_scratch_bytes(n_tok, nu, ne), runs = magma_k_exl3_runs_bytes();
+    const uint64_t scratch = magma_k_matmul_id_scratch_bytes(n_tok, nu, ne), runs = magma_k_moe_runs_bytes();
     const uint64_t len[N_BUF] = {(uint64_t)n_tok * n * 4, (uint64_t)n_tok * n * vsize, n_ent * 4,
                                  scratch > runs ? scratch : runs, ne * 4ull, n_ent * ff * vsize, n_out * 4,
                                  n_draw * eb, n_draw * eb, n_draw * eb};
@@ -2291,7 +2291,7 @@ static void check_exl3(kc *c, uint32_t il, uint32_t n_tok, int prompt, int contr
             rc = !b || magma_k_exl3_in(b, &m, n_tok, prompt, at(buf[X], 0), xr, c->err, sizeof c->err) ||
                  (prompt ? magma_k_matmul_id_map(b, n_tok, nu, ne, id, r, c->err, sizeof c->err) ||
                                magma_k_exl3_prompt(b, &m, n_tok, xr, r, g, out, c->err, sizeof c->err)
-                         : (n_tok > 1 && magma_k_exl3_runs(b, &m, n_tok, id, r, c->err, sizeof c->err)) ||
+                         : (n_tok > 1 && magma_k_moe_runs(b, MAGMA_T_EXL3, n, ff, ne, nu, n_tok, id, r, c->err, sizeof c->err)) ||
                                magma_k_exl3_step(b, &m, n_tok, xr, id, r, g, out, c->err, sizeof c->err));
             double ms;
             if (!b || finish(c, b, rc, &ms) != 0) {
@@ -2347,6 +2347,104 @@ out:
     free(ref);
     free(t);
     free(drawn);
+}
+
+// Layer il's experts by runs (magma_k_moe_runs) for n_tok tokens against a launch a pair, where its
+// gates and ups, and its downs, have them: slot s's experts are shared by s + 1 tokens, one of token
+// 0's has no slot. The rows of a run of one pair must be bit for bit those launches', the others'
+// within 1e-5 of their RMS. With control, a changed code word of a shared expert must show.
+static void check_runs(kc *c, uint32_t il, uint32_t n_tok, int control) {
+    const magma_hparams *hp = &c->m->hp;
+    const magma_layer *L = magma_layer_at(c->m, il);
+    const uint32_t ne = hp->n_expert, nu = hp->n_expert_used, n_ent = n_tok * nu;
+    const magma_tensor *g = L->exps[MAGMA_PROJ_GATE], *u = L->exps[MAGMA_PROJ_UP], *d = L->exps[MAGMA_PROJ_DOWN];
+    char what[128], name[160];
+    uint32_t n_draw = 0;
+    for (uint32_t s = 0; s < nu; s++) n_draw += (n_tok + s) / (s + 1);
+    for (int down = 0; down < 2; down++) {
+        const magma_tensor *t = down ? d : g;
+        const uint32_t ncols = (uint32_t)t->ne[0], nrows = (uint32_t)t->ne[1];
+        const uint64_t eb = L->expert_bytes[down ? MAGMA_PROJ_DOWN : MAGMA_PROJ_GATE], n_y = (uint64_t)n_ent * nrows,
+                       n_x = (uint64_t)(down ? n_ent : n_tok) * ncols;
+        if (!magma_k_moe_runs_has(t->type, ncols, nrows) ||
+            (!down && (u->type != g->type || u->ne[0] != g->ne[0] || u->ne[1] != g->ne[1])))
+            continue;
+        snprintf(what, sizeof what, "runs %s x%u %s blk.%u", down ? "down" : "swiglu", n_tok, magma_type_name(t->type), il);
+        enum { X, IDS, TABLE, RUNS, Y, ONE, W, WU, N_BUF };
+        const uint64_t len[N_BUF] = {n_x * 4, n_ent * 4ull, ne * 4ull, magma_k_moe_runs_bytes(), n_y * 4, n_y * 4,
+                                     n_draw * eb, n_draw * eb};
+        magma_buf *buf[N_BUF];
+        int rc = n_draw > ne;
+        for (int k = 0; k < N_BUF; k++) rc |= !(buf[k] = magma_buf_new(c->gpu, len[k]));
+        if (rc) {
+            snprintf(c->err, sizeof c->err, "out of memory, or %u experts to draw", n_draw);
+            fail(c, what);
+            goto next;
+        }
+        fill(magma_buf_ptr(buf[X]), (size_t)n_x, 1.0f);
+        int32_t *ids = magma_buf_ptr(buf[IDS]), *slot = magma_buf_ptr(buf[TABLE]);
+        for (uint32_t e = 0; e < ne; e++) slot[e] = -1;
+        for (uint32_t k = 0; k < n_draw; k++) {
+            const uint32_t e = (k * 5 + 3) % ne;
+            slot[e] = (int32_t)(n_draw - 1 - k);
+            memcpy((uint8_t *)magma_buf_ptr(buf[W]) + slot[e] * eb, (const uint8_t *)magma_tensor_data(c->m, t) + e * eb, eb);
+            if (!down) memcpy((uint8_t *)magma_buf_ptr(buf[WU]) + slot[e] * eb, (const uint8_t *)magma_tensor_data(c->m, u) + e * eb, eb);
+        }
+        for (uint32_t k = 0; k < n_tok; k++)
+            for (uint32_t s = 0, first = 0; s < nu; first += (n_tok + s) / (s + 1), s++)
+                ids[k * nu + (s + k) % nu] = (int32_t)(((first + k / (s + 1)) * 5 + 3) % ne);
+        const int32_t shared = ids[(nu - 1) % nu];  // token 0's last, of nu tokens at most
+        slot[ids[nu > 2 ? 2 : 0]] = -1;
+        const float *y = magma_buf_ptr(buf[Y]), *one = magma_buf_ptr(buf[ONE]);
+        for (int run = 0; run < 1 + control; run++) {
+            uint16_t *word = (uint16_t *)((uint8_t *)magma_buf_ptr(buf[W]) + slot[shared] * eb) + 101;
+            for (uint64_t i = 0; i < n_y; i++) ((float *)magma_buf_ptr(buf[Y]))[i] = 7.0f;
+            double ms = -1;
+            for (int by_runs = 0; by_runs < 2; by_runs++) {
+                if (run && by_runs) *word = (uint16_t)~*word;
+                magma_batch *b = begin(c);
+                const magma_arg wu = at(buf[WU], 0), id = at(buf[IDS], 0), list = at(buf[RUNS], 0);
+                rc = !b ||
+                     (by_runs ? magma_k_moe_runs(b, t->type, hp->n_embd, hp->n_ff_exp, ne, nu, n_tok, id, list, c->err,
+                                                 sizeof c->err) ||
+                                    magma_k_matvec_id_runs(b, t->type, ncols, nrows, n_draw, eb, nu, n_tok, at(buf[W], 0),
+                                                           down ? NULL : &wu, at(buf[X], 0), id, list, at(buf[TABLE], 0), ne,
+                                                           at(buf[Y], 0), c->err, sizeof c->err)
+                      : down  ? magma_k_matvec_id(b, t->type, ncols, nrows, n_draw, eb, nu, n_tok, 0, at(buf[W], 0),
+                                                  at(buf[X], 0), id, at(buf[TABLE], 0), ne, at(buf[ONE], 0), c->err,
+                                                  sizeof c->err)
+                              : magma_k_matvec_id_swiglu(b, t->type, t->type, ncols, nrows, n_draw, eb, eb, nu, n_tok,
+                                                         at(buf[W], 0), wu, at(buf[X], 0), id, at(buf[TABLE], 0), ne,
+                                                         at(buf[ONE], 0), c->err, sizeof c->err));
+                rc = !b || finish(c, b, rc, &ms) != 0;
+                if (run && by_runs) *word = (uint16_t)~*word;
+                if (rc) {
+                    fail(c, what);
+                    goto next;
+                }
+            }
+            uint64_t n_one = 0, differ = 0;
+            double worst = 0;
+            for (uint32_t i = 0; i < n_ent; i++) {
+                uint32_t same = 0;
+                for (uint32_t k = 0; k < n_ent; k++) same += ids[k] == ids[i];
+                const float *a = one + (uint64_t)i * nrows, *b = y + (uint64_t)i * nrows;
+                const double rel = slot[ids[i]] < 0 ? (double)count_diff(a, b, nrows) : magma_rel_err(b, a, nrows);
+                if (rel > worst || rel != rel) worst = rel;
+                if (same == 1) n_one += nrows, differ += count_diff(a, b, nrows);
+            }
+            if (run) {
+                snprintf(name, sizeof name, "control: %s, a changed code word", what);
+                report(c, name, worst * 100, -1, -1, 1);
+                continue;
+            }
+            report(c, what, worst * 100, ms, -1, 0);  // the check's tolerance is 1e-3
+            snprintf(name, sizeof name, "%s, the experts of one token", what);
+            if (n_one) report_exact(c, name, differ, n_one, 0);
+        }
+    next:
+        for (int k = 0; k < N_BUF; k++) magma_buf_free(buf[k]);
+    }
 }
 
 static void check_exl3_layer(kc *c, uint32_t il, int control) {
@@ -3286,6 +3384,17 @@ static void run(kc *c) {
         for (int i = 0; i < n; i++) check_matvec(c, mats[i]);
         for (int proj = 0; proj < MAGMA_N_PROJ && !is_exl3(&m->mtp); proj++) check_matvec(c, m->mtp.exps[proj]);
     }
+    // The experts by runs, on the first layer that has them for its gates and ups, and for its downs.
+    for (int down = 0; down < 2; down++)
+        for (uint32_t il = 0; il < hp->n_layer; il++) {
+            const magma_tensor *g = m->layers[il].exps[MAGMA_PROJ_GATE], *u = m->layers[il].exps[MAGMA_PROJ_UP],
+                               *d = m->layers[il].exps[MAGMA_PROJ_DOWN], *t = down ? d : g;
+            if (!magma_k_moe_runs_has(t->type, (uint32_t)t->ne[0], (uint32_t)t->ne[1]) ||
+                (!down && u->type != g->type) || (down && g->type == d->type && u->type == g->type))
+                continue;
+            for (uint32_t n = 2; n <= MAGMA_MVTIME_MAX_TOK; n++) check_runs(c, il, n, n == 2 || n == 8);
+            break;
+        }
     // EXL3's experts: a DeltaNet layer and an attention layer.
     uint32_t il_exl3[2] = {UINT32_MAX, UINT32_MAX};
     for (uint32_t il = hp->n_layer; il-- > 0;)

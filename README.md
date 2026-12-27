@@ -10,7 +10,7 @@ You need a Mac with Apple silicon, macOS 15 or later, the Xcode Command Line Too
 
 - Mixture-of-experts models larger than the Mac's memory, from GGUF files: the experts the text uses stay in a cache, the others are read from the SSD.
 - Read-ahead of the experts: magma guesses which ones the next layer will use and reads them early, with matrices fitted to the model on your Mac.
-- Speculative decoding for Qwen4 models: a DFlash 2 drafter proposes 7 tokens at a time and the model checks them. The text may differ slightly from the one written without the drafter; `--exact` keeps the two equal.
+- Speculative decoding for Qwen4 models: a DFlash 2 drafter proposes 7 tokens at a time and the model checks them. The text may differ slightly from the one written without the drafter, and between two runs of the same prompt; `--exact` keeps them all equal.
 - Memory that adapts: the cache grows and shrinks with what macOS leaves free, `--memory` sets a ceiling, and after 15 minutes without requests the cache goes back to the system.
 - Long contexts, measured up to 256K tokens, with Qwen4's KV cache at 8 bits from 32K up. The server takes the context's memory as the conversation grows, 32,768 tokens at a time, so a long limit does not slow down a short conversation.
 - Conversations that resume: a prompt that continues the last one is read only in its new part, and prompt states on disk do the same after another conversation or a restart.

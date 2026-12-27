@@ -4058,10 +4058,11 @@ static int cmd_dflashcheck(const char *path, const char *draft_path, const char 
 // two runs must agree bit for bit. Each op takes n fresh tokens of the ids file
 // while the position advances by its kept count, so the next op writes other tokens over the
 // rejected positions; a single token after a step keeping one reads the rejected cells only if
-// magma_fwd_step_keep left them visible. With a cache that lacks experts both runs stream, a step
+// magma_fwd_step_keep left them visible. In the fast mode, whose shared experts round by the step's
+// tokens, the picks alone must agree. With a cache that lacks experts both runs stream, a step
 // loading the union of its tokens' experts; the steps run first, so that they find the experts of
 // their tokens uncached rather than left by the other run. Prints per op the differing values and the wall times,
-// exit 1 on any difference.
+// exit 1 on one that must not be.
 #define STEPCHECK_CTX 2112
 // The queue's check: from each prefix, QUEUECHECK_N tokens teacher-forced one at a
 // time through engine_step with the queue off, then through engine_step_queued, logits and picks
@@ -4320,7 +4321,7 @@ static int cmd_stepcheck(const char *path, const char *ids_path) {
     free(ref);
     free(ids);
     engine_close(&e);
-    return ok && n_diff == 0 && n_pick_diff == 0 ? 0 : 1;
+    return ok && (n_diff == 0 || fast_opt) && n_pick_diff == 0 ? 0 : 1;
 }
 
 // The bytes of a state in memory, for magma_fwd_state_write and magma_fwd_state_read.

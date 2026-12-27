@@ -68,6 +68,21 @@ int magma_k_matvec_id_swiglu(magma_batch *b, uint32_t gtype, uint32_t utype, uin
                            uint32_t n_slot, uint64_t g_bytes, uint64_t u_bytes, uint32_t n_ids, uint32_t n_tok,
                            magma_arg wg, magma_arg wu, magma_arg x, magma_arg ids, magma_arg slots, uint32_t n_table,
                            magma_arg y, char *err, size_t err_len);
+// A step's ids, [n_tok][n_used] and below n_expert, grouped by expert into runs, magma_k_moe_runs_bytes of
+// them, for a layer's products from 2 tokens on; type is EXL3 or one of magma_k_moe_runs_has. It reads no
+// slot, so it may run before the experts are there.
+uint64_t magma_k_moe_runs_bytes(void);
+int magma_k_moe_runs(magma_batch *b, uint32_t type, uint32_t n_embd, uint32_t n_ff, uint32_t n_expert, uint32_t n_used,
+                     uint32_t n_tok, magma_arg ids, magma_arg runs, char *err, size_t err_len);
+// magma_k_matvec_id_swiglu of w and *wu, of one type, or with wu NULL magma_k_matvec_id of w on an input an
+// id, with an expert's weights decoded once for the tokens of a run. The rows of an expert that one token
+// chose are bit for bit those launches', the others' equal to the rounding: the same sums in another order.
+// Only where magma_k_moe_runs_has(type, ncols, nrows); an error otherwise.
+int magma_k_moe_runs_has(uint32_t type, uint32_t ncols, uint32_t nrows);
+int magma_k_matvec_id_runs(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_slot,
+                           uint64_t expert_bytes, uint32_t n_ids, uint32_t n_tok, magma_arg w, const magma_arg *wu,
+                           magma_arg x, magma_arg ids, magma_arg runs, magma_arg slots, uint32_t n_table, magma_arg y,
+                           char *err, size_t err_len);
 
 // The batched prompt's products: y[t][0..nrows) = W x[t] for each of n_tok token
 // vectors, W as magma_k_matvec's but rows a multiple of 32 values and any nrows. The matrix and the
@@ -393,13 +408,10 @@ typedef struct {
 // halves. Once for every product over the same x.
 int magma_k_exl3_in(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, int half, magma_arg x, magma_arg y,
                     char *err, size_t err_len);
-// A decode step of up to MAGMA_MATVEC_MAX_TOK tokens. magma_k_exl3_runs groups its ids, [n_tok][n_used],
-// by expert into runs (magma_k_exl3_runs_bytes; needed from 2 tokens on, and reads no slot); then with xr
-// of magma_k_exl3_in, the gate and up into g, silu(gate) * up as the down reads it, [n_tok][n_used][n_ff]
-// floats, and the down of g into y, [n_tok][n_used][n_embd]. Zeros for an expert with no slot.
-uint64_t magma_k_exl3_runs_bytes(void);
-int magma_k_exl3_runs(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg ids, magma_arg runs, char *err,
-                      size_t err_len);
+// A decode step of up to MAGMA_MATVEC_MAX_TOK tokens, from 2 on over magma_k_moe_runs' list of its ids:
+// with xr of magma_k_exl3_in, the gate and up into g, silu(gate) * up as the down reads it,
+// [n_tok][n_used][n_ff] floats, and the down of g into y, [n_tok][n_used][n_embd]. Zeros for an expert
+// with no slot.
 int magma_k_exl3_step(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg xr, magma_arg ids, magma_arg runs,
                       magma_arg g, magma_arg y, char *err, size_t err_len);
 // The same products of a prompt's batch over magma_k_matmul_id_map's grouping in scratch: xr and g

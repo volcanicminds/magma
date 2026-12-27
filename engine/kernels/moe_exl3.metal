@@ -33,61 +33,7 @@ template [[host_name("moe_exl3_in_h")]] kernel void moe_exl3_in<half>(constant m
 
 // ---- a decode step: up to 8 tokens, an expert decoded once for the ones that share it
 
-struct moe_exl3_scratch {
-    int32_t expert[MAGMA_EXL3_IDS];
-    uchar n[MAGMA_EXL3_IDS], pos[MAGMA_EXL3_IDS];
-    uchar of[1024];  // by expert: 1 + the last run opened for it, 0 for none
-};
-
-// One thread: ids grouped into runs of one expert, sorted by class. An id out of range joins none.
-kernel void moe_exl3_runs(constant magma_kargs_exl3_runs & args [[buffer(0)]],
-                          device const int32_t * ids     [[buffer(1)]],
-                          device magma_exl3_runs & head  [[buffer(2)]],
-                          device magma_exl3_run * runs   [[buffer(3)]],
-                          threadgroup moe_exl3_scratch & s [[threadgroup(0)]]) {
-    const int n_ids = args.n_tok*args.n_used;
-    for (int e = 0; e < args.n_expert; e++) s.of[e] = 0;
-    int n_run = 0;
-    for (int i = 0; i < n_ids; i++) {
-        const int e = ids[i];
-        if (e < 0 || e >= args.n_expert) continue;
-        const int r = s.of[e];
-        if (r == 0 || s.n[r - 1] == MAGMA_EXL3_RUN) {
-            s.expert[n_run] = e, s.n[n_run] = 1;
-            s.of[e] = ++n_run;
-        } else {
-            s.n[r - 1]++;
-        }
-    }
-    int at = 0;
-    for (int c = 0; c < MAGMA_EXL3_CLASSES; c++) {
-        head.first[c] = at;
-        for (int r = 0; r < n_run; r++) {
-            const int n = s.n[r];
-            if (MAGMA_EXL3_CLASS(n) != c) continue;
-            runs[at].expert = s.expert[r], runs[at].n = n;
-            s.pos[r] = at++;
-        }
-        for (int p = 0; p < 2; p++) {
-            head.grid[p][c][0] = args.groups[p];
-            head.grid[p][c][1] = at - head.first[c];
-            head.grid[p][c][2] = 1;
-        }
-    }
-    // The pairs again, into their runs' places in the same order.
-    for (int r = 0; r < n_run; r++) s.n[r] = 0;
-    for (int e = 0; e < args.n_expert; e++) s.of[e] = 0;
-    n_run = 0;
-    for (int i = 0; i < n_ids; i++) {
-        const int e = ids[i];
-        if (e < 0 || e >= args.n_expert) continue;
-        int r = s.of[e];
-        if (r == 0 || s.n[r - 1] == MAGMA_EXL3_RUN) s.of[e] = r = ++n_run;
-        runs[s.pos[r - 1]].at[s.n[r - 1]++] = i;
-    }
-}
-
-// The run a threadgroup computes: an entry of moe_exl3_runs' list or, for one token, an id.
+// The run a threadgroup computes: an entry of moe_runs' list or, for one token, an id.
 template <short NQ>
 struct moe_exl3_job {
     int expert, slot, n;
@@ -95,10 +41,10 @@ struct moe_exl3_job {
 };
 template <short NQ, bool LIST>
 static inline moe_exl3_job<NQ> moe_exl3_take(constant magma_kargs_exl3_id & args, device const int32_t * ids,
-                                             device const magma_exl3_run * runs, device const int32_t * slots, uint i) {
+                                             device const magma_moe_run * runs, device const int32_t * slots, uint i) {
     moe_exl3_job<NQ> j;
     if (LIST) {
-        device const magma_exl3_run & r = runs[((device const magma_exl3_runs *) ids)->first[args.cls] + i];
+        device const magma_moe_run & r = runs[((device const magma_moe_runs *) ids)->first[args.cls] + i];
         j.expert = r.expert, j.n = r.n;
         FOR_UNROLL (short q = 0; q < NQ; q++) j.at[q] = r.at[min((int) q, j.n - 1)];
     } else {
@@ -167,7 +113,7 @@ kernel void moe_exl3_gu(constant magma_kargs_exl3_id & args [[buffer(0)]],
                         device const int32_t * slots [[buffer(7)]],
                         device float * y        [[buffer(8)]],
                         device const int32_t * ids   [[buffer(9)]],
-                        device const magma_exl3_run * runs [[buffer(10)]],
+                        device const magma_moe_run * runs [[buffer(10)]],
                         threadgroup float * park [[threadgroup(0)]],
                         uint2 tg [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]],
                         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
@@ -207,7 +153,7 @@ kernel void moe_exl3_down(constant magma_kargs_exl3_id & args [[buffer(0)]],
                           device const int32_t * slots [[buffer(4)]],
                           device float * y        [[buffer(5)]],
                           device const int32_t * ids   [[buffer(6)]],
-                          device const magma_exl3_run * runs [[buffer(7)]],
+                          device const magma_moe_run * runs [[buffer(7)]],
                           threadgroup float * park [[threadgroup(0)]],
                           uint2 tg [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]],
                           ushort sgitg [[simdgroup_index_in_threadgroup]]) {

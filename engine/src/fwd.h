@@ -561,8 +561,9 @@ void magma_fwd_poison_caches(magma_fwd *f, uint32_t n);
 int magma_fwd_set_dense(magma_fwd *f, int dense, char *err, size_t err_len);
 // The fast mode (0 at creation): the decode's dense products of the types
 // the register tile takes (magma_k_matmul_rt_has) through it at every step size, the rest through
-// the matrix-vector kernels. A row is then bit for bit the same in a step of any size, but not the
-// plain decode's row: the tile sums in another order. No batch of the forward may be in flight.
+// the matrix-vector kernels; and in a step of more tokens the experts magma_k_moe_runs_has takes decoded
+// once for the tokens that share them. Both sum in another order, so a row equals the plain decode's only
+// to the rounding, and with such experts another step size's too. No batch of the forward may be in flight.
 void magma_fwd_set_fast(magma_fwd *f, int fast);
 int magma_fwd_fast(const magma_fwd *f);
 
