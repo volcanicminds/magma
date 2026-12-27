@@ -40,6 +40,37 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## ExLlamaV3
+
+The EXL3 weight format is ExLlamaV3's (https://github.com/turboderp-org/exllamav3), used under the MIT License. The files below read and decode it, written for this engine in C and Metal from ExLlamaV3's sources, not copied.
+
+- `engine/src/exl3.c`, `engine/src/exl3.h`: the tensors and tiles of an EXL3 model, as `exllamav3_ext/quant/` writes them.
+- `engine/kernels/exl3.metal`, `engine/kernels/moe_exl3.metal`: the decode of the `mcg` codebook in `exllamav3_ext/quant/codebook.cuh`, and the Hadamard rotations on either side of a matrix.
+
+```
+MIT License
+
+Copyright (c) 2025 Turboderp
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## Splash
 
 Parts of the engine follow Splash (https://github.com/paperniuk/splash), used under the Apache License, Version 2.0, reproduced in full below. They were written for this engine in Metal and C from Splash's design, and changed as each file's header describes.
