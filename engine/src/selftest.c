@@ -3581,7 +3581,7 @@ static int test_convert(void) {
 // data's bytes count up from first.
 static void make_moe_gguf(blob *b, uint32_t type, int n_blocks, const char *arch, uint8_t first) {
     static const char *const proj[] = {"gate", "up", "down"};
-    const uint64_t size = (type == MAGMA_T_F32 ? 128 : 34) * 4 * 2, step = (size + 31) / 32 * 32;
+    const uint64_t size = (type == MAGMA_T_F32 ? 128 : type == MAGMA_T_Q4_0 ? 18 : 34) * 4 * 2, step = (size + 31) / 32 * 32;
     memset(b, 0, sizeof *b);
     put(b, "GGUF", 4);
     put_u32(b, 3);
@@ -3617,8 +3617,8 @@ static int test_mix(void) {
     snprintf(part, sizeof part, "%s.part", out);
     blob a, d, o;
     make_moe_gguf(&a, MAGMA_T_F32, 2, "test", 0);
-    make_moe_gguf(&d, MAGMA_T_Q8_0, 2, "test", 100);
-    make_moe_gguf(&o, MAGMA_T_Q8_0, 2, "tset", 100);
+    make_moe_gguf(&d, MAGMA_T_Q4_0, 2, "test", 100);
+    make_moe_gguf(&o, MAGMA_T_Q4_0, 2, "tset", 100);
     FILE *null = fopen("/dev/null", "w");
     magma_gguf g, ga, gd;
     int ok = null && magma_file_replace(in, a.data, a.len, err, sizeof err) == 0 &&
@@ -3635,7 +3635,7 @@ static int test_mix(void) {
         }
         if (ok) {
             uint8_t got[1024];
-            ok = g.n_tensors == 7;
+            ok = g.n_tensors == 7 && magma_gguf_find(&g, MAGMA_MIX_KEY) && !magma_gguf_find(&ga, MAGMA_MIX_KEY);
             for (uint64_t i = 0; ok && i < 7; i++) {
                 const int mixed = i >= 3 && i < 6;
                 const magma_tensor *w = mixed ? &gd.tensors[i] : &ga.tensors[i], *t = &g.tensors[i];
@@ -3645,6 +3645,25 @@ static int test_mix(void) {
                      memcmp(got, want, t->size) == 0;
             }
             last = g.data_start + g.tensors[3].offset;
+            // Block 0 is the same in both files, and so is all the states' key took before mixes: block 1 tells
+            // them apart. Without the mix's entry the two keys are one.
+            magma_model *ma = calloc(1, sizeof *ma), *mg = calloc(1, sizeof *mg);
+            int keys = ma && mg;
+            for (int i = 0; keys && i < 2; i++) {
+                magma_model *m = i ? mg : ma;
+                m->gguf = i ? g : ga;
+                m->hp.n_layer = 2;
+                m->layers[1].router = &m->gguf.tensors[6];
+                for (int il = 0; il < 2; il++) m->layers[il].exps[MAGMA_PROJ_GATE] = &m->gguf.tensors[il * 3];
+            }
+            if (keys) {
+                const uint64_t ka = magma_model_states_key(ma), kg = magma_model_states_key(mg);
+                mg->gguf.n_kv--;
+                keys = ka != kg && magma_model_states_key(mg) == ka;
+            }
+            free(ma);
+            free(mg);
+            failed |= report(keys, "a mix's prompt states have a key of their own, though block 0 is the model's");
             magma_gguf_close(&ga);
             magma_gguf_close(&gd);
         }
@@ -3678,6 +3697,11 @@ static int test_mix(void) {
             ok = 0;
         }
     ok = ok && magma_mix(in, other, "1", out, null, err, sizeof err) != 0 && strstr(err, "one architecture");
+    // Experts of a type with no routed kernel would make a file that no command runs.
+    make_moe_gguf(&o, MAGMA_T_Q8_0, 2, "test", 100);
+    ok = ok && magma_file_replace(other, o.data, o.len, err, sizeof err) == 0 &&
+         magma_mix(in, other, "1", out, null, err, sizeof err) != 0 && strstr(err, "4 bits or fewer") &&
+         access(out, F_OK) != 0 && access(part, F_OK) != 0;
     // The second file named as the mix's temporary file: refused, and still whole.
     size_t kept_len = 0;
     char *kept = NULL;
@@ -3686,7 +3710,7 @@ static int test_mix(void) {
          (kept = magma_file_read(part, d.len, &kept_len, err, sizeof err)) != NULL && kept_len == d.len &&
          memcmp(kept, d.data, d.len) == 0;
     free(kept);
-    failed |= report(ok, "a mix refused: bad layers, another architecture, the second file as the temporary one");
+    failed |= report(ok, "a mix refused: bad layers, another architecture, experts magma does not run, the second file as the temporary one");
     if (null) fclose(null);
     unlink(part);
     unlink(in);
@@ -3782,13 +3806,15 @@ static int test_mix_exl3(void) {
     static uint8_t f[65536], model[4096 + 7 * 131072];
     int failed = 0;
     const char *tmp = getenv("TMPDIR");
-    char dir[1024], in[1100], folder[1100], file[1200], out[1100], err[1024] = "";
+    char dir[1024], in[1100], folder[1100], file[1200], beside[1200], out[1100], again[1110], err[1024] = "";
     snprintf(dir, sizeof dir, "%s/magma-exl3-XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(dir)) return report(0, "exl3: a temporary directory");
     snprintf(in, sizeof in, "%s/in.gguf", dir);
     snprintf(folder, sizeof folder, "%s/exl3", dir);
     snprintf(file, sizeof file, "%s/model.safetensors", folder);
+    snprintf(beside, sizeof beside, "%s/._model.safetensors", folder);  // as macOS leaves on other disks
     snprintf(out, sizeof out, "%s/out.gguf", dir);
+    snprintf(again, sizeof again, "%s/again.gguf", dir);
     // The model: two blocks' experts in F32 and one tensor more, all of [128, 128, 2].
     blob b;
     memset(&b, 0, sizeof b);
@@ -3814,7 +3840,8 @@ static int test_mix_exl3(void) {
     const size_t len = make_exl3_file(f, 0xCBAC1FEDu, 0);
     FILE *null = fopen("/dev/null", "w");
     int ok = null && mkdir(folder, 0700) == 0 && write_file(in, model, head + 7 * 131072) == 0 &&
-             write_file(file, f, len) == 0 && magma_mix(in, folder, "1", out, null, err, sizeof err) == 0;
+             write_file(file, f, len) == 0 && write_file(beside, f, 100) == 0 &&
+             magma_mix(in, folder, "1", out, null, err, sizeof err) == 0;
     magma_gguf g;
     uint64_t gate_at = 0;
     if (ok && magma_gguf_open(&g, out, NULL, err, sizeof err) == 0) {
@@ -3862,6 +3889,12 @@ static int test_mix_exl3(void) {
     }
     failed |= report(ok, "EXL3's experts into a model: codes and scales give the format's products, a changed bit does not");
 
+    ok = null && magma_mix(out, in, "1", again, null, err, sizeof err) != 0 && strstr(err, "in the first file") &&
+         magma_mix(in, out, "1", again, null, err, sizeof err) != 0 && strstr(err, "in the second file") &&
+         access(again, F_OK) != 0;
+    if (!ok) printf("  %s\n", err);
+    failed |= report(ok, "a mix refused: a GGUF's experts over EXL3's, or EXL3's from a GGUF");
+
     const int fd = open(out, O_RDWR);
     uint8_t byte = 0;
     ok = fd >= 0 && pread(fd, &byte, 1, (off_t)gate_at + 5000) == 1 && (byte ^= 1, 1) &&
@@ -3884,6 +3917,8 @@ static int test_mix_exl3(void) {
     if (null) fclose(null);
     unlink(out);
     unlink(file);
+    unlink(beside);
+    unlink(again);
     rmdir(folder);
     unlink(in);
     rmdir(dir);

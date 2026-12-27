@@ -238,6 +238,9 @@ uint64_t magma_fwd_model_key(const magma_fwd *f);
 // without one). Two quantizations of one model share their routers, so the model's key alone would
 // restore one's states on the other (GSQ-RCO's file and another's), as would another table. Fewer
 // experts a token than the model's own count make other states: the key then takes both counts too.
+// A file magma mix made (MAGMA_MIX_KEY in its metadata) may share layer 0 with the file it came from:
+// its key takes every layer's gate experts, their type and first bytes.
+uint64_t magma_model_states_key(const magma_model *m);
 uint64_t magma_fwd_states_key(const magma_fwd *f);
 // The format a state file must match: kv_f16 the halves' positions with the 8-bit cache (0 at f16),
 // v4 the values at q4_0's 16 levels (MAGMA_KV_V4), mtp the draft's layer.

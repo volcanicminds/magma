@@ -13,6 +13,7 @@
 #include "exl3.h"
 #include "fileio.h"
 #include "gguf.h"
+#include "kernels.h"
 #include "model.h"
 
 #define GRID MAGMA_REALIGN_GRID
@@ -130,8 +131,20 @@ static int mix_block(source *s, unsigned long il, char *err, size_t err_len) {
             magma_errf(err, err_len, "%s is not in the %s file", name, own ? "second" : "first");
             return -1;
         }
-        if (own->n_dims != t->n_dims || memcmp(own->ne, t->ne, sizeof own->ne) || !magma_weight_type_ok(t->type)) {
-            magma_errf(err, err_len, "%s has another shape in the second file, or a type magma does not read", name);
+        // An EXL3 block's scales are tensors of its own, which another type's codes do not take.
+        if (own->type == MAGMA_T_EXL3 || t->type == MAGMA_T_EXL3) {
+            magma_errf(err, err_len, "%s is already EXL3's in the %s file: %s", name,
+                       own->type == MAGMA_T_EXL3 ? "first" : "second",
+                       own->type == MAGMA_T_EXL3 ? "start from the file it was made from" : "name EXL3's own folder");
+            return -1;
+        }
+        if (own->n_dims != t->n_dims || memcmp(own->ne, t->ne, sizeof own->ne)) {
+            magma_errf(err, err_len, "%s has another shape in the second file", name);
+            return -1;
+        }
+        if (!magma_k_matvec_id_has(t->type)) {
+            magma_errf(err, err_len, "%s is %s in the second file: magma runs routed experts of 4 bits or fewer", name,
+                       magma_type_name(t->type));
             return -1;
         }
         const magma_tensor **from = &s->from[own - s->g.tensors];
@@ -265,6 +278,9 @@ fail:
     return -1;
 }
 
+// Whether the copy's metadata gets MAGMA_MIX_KEY.
+static int marks(const source *s) { return s->n_mixed > 0 && !magma_gguf_find(&s->g, MAGMA_MIX_KEY); }
+
 // The copy's header, padded to the grid, and each tensor's offset in it (off, s->n long); *data_len
 // is the data section's length. 0, or -1 with the reason in err.
 static int new_header(const source *s, magma_bytes *h, uint64_t *off, uint64_t *data_len, char *err, size_t err_len) {
@@ -281,7 +297,8 @@ static int new_header(const source *s, magma_bytes *h, uint64_t *off, uint64_t *
         magma_errf(err, err_len, "general.alignment is of a type that holds no alignment");
         return -1;
     }
-    const uint64_t n_kv = g->n_kv + (a ? 0 : 1);
+    const int mark = marks(s);
+    const uint64_t n_kv = g->n_kv + (a ? 0 : 1) + (mark ? 1 : 0);
     int bad = magma_bytes_put(h, g->base, FIXED_HEADER) || magma_bytes_put(h, kv_start, (size_t)(kv_end - kv_start));
     if (!bad) {
         memcpy(h->p + 8, &s->n, 8);
@@ -294,6 +311,12 @@ static int new_header(const source *s, magma_bytes *h, uint64_t *off, uint64_t *
             bad = magma_bytes_put(h, &key_len, 8) || magma_bytes_put(h, key, key_len) ||
                   magma_bytes_put(h, &u32_type, 4) || magma_bytes_put(h, &grid32, 4);
         }
+        static const char mix[] = MAGMA_MIX_KEY;
+        const uint64_t mix_len = sizeof mix - 1;
+        const uint32_t one = 1;
+        if (mark)
+            bad = bad || magma_bytes_put(h, &mix_len, 8) || magma_bytes_put(h, mix, mix_len) ||
+                  magma_bytes_put(h, &u32_type, 4) || magma_bytes_put(h, &one, 4);
     }
     // The tensor infos in the original's order, then the ones it does not have, each tensor on the grid
     // after the one before.
@@ -391,16 +414,21 @@ int magma_mix(const char *in, const char *donor, const char *layers, const char 
     return write_copy(in, donor, layers, out, show, err, err_len);
 }
 
-// b against a and the n tensors it should hold.
-static int same_metadata(const magma_gguf *a, uint64_t n, const magma_gguf *b, char *err, size_t err_len) {
+// b against a, the n tensors it should hold and, with mark, a mix's entry at the end.
+static int same_metadata(const magma_gguf *a, uint64_t n, int mark, const magma_gguf *b, char *err, size_t err_len) {
     if (b->alignment != GRID || a->version != b->version || b->n_tensors != n || n == 0) {
         magma_errf(err, err_len, "the copy's alignment, version or tensor count is not the expected one");
         return -1;
     }
-    // The same entries in the same order, an alignment entry added at the end if a had none.
+    // The same entries in the same order, an alignment entry added after them if a had none.
     uint64_t ai = UINT64_MAX, bi = UINT64_MAX;
     const int a_has = find_alignment(a, &ai) != NULL, b_has = find_alignment(b, &bi) != NULL;
-    if (!b_has || b->n_kv != a->n_kv + (a_has ? 0 : 1) || (a_has ? bi != ai : bi != a->n_kv)) {
+    const uint64_t n_kv = a->n_kv + (a_has ? 0 : 1);
+    if (mark && (b->n_kv == 0 || !magma_str_eq(b->kv[b->n_kv - 1].key, MAGMA_MIX_KEY))) {
+        magma_errf(err, err_len, "the copy's metadata does not end with " MAGMA_MIX_KEY);
+        return -1;
+    }
+    if (!b_has || b->n_kv != n_kv + (mark ? 1 : 0) || (a_has ? bi != ai : bi != a->n_kv)) {
         magma_errf(err, err_len, "the copy's metadata count, or the alignment's place in it, differs");
         return -1;
     }
@@ -443,7 +471,7 @@ int magma_mix_check(const char *in, const char *donor, const char *layers, const
         magma_errf(err, err_len, "uncached reads refused: %s", strerror(errno));
         goto end;
     }
-    if (same_metadata(&s.g, s.n, &b, err, err_len)) goto end;
+    if (same_metadata(&s.g, s.n, marks(&s), &b, err, err_len)) goto end;
     for (uint64_t i = 0; i < s.n; i++) {
         const magma_tensor *ta = s.from[i], *tb = &b.tensors[i];
         const int name_len = (int)ta->name.len;

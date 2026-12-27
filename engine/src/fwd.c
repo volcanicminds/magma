@@ -22,6 +22,7 @@
 #include "kernels.h"
 #include "ple.h"
 #include "quant.h"
+#include "realign.h"
 
 #define ALIGN 16       // offset of every kernel argument (kernels.h)
 // Start of every region take_bytes reserves, a GPU cache line: with regions 16-byte aligned only,
@@ -1221,7 +1222,8 @@ static uint64_t p_layout(const magma_fwd *f, uint64_t ub, uint64_t n_pool_max, f
     p->eids = take_bytes(&at, ub * nu * sizeof(int32_t));
     p->ew = take(&at, ub * nu);
     p->eg = take(&at, ub * nu * hp->n_ff_exp);
-    p->eu = take(&at, ub * nu * hp->n_ff_exp);
+    // It also holds the input turned for EXL3's experts, n_embd values: more than the ups of a few experts.
+    p->eu = take(&at, ub * (nu * hp->n_ff_exp > n ? nu * hp->n_ff_exp : n));
     p->ed = take(&at, ub * nu * n);
     p->sg = take(&at, ub * hp->n_ff_shexp);
     p->su = take(&at, ub * hp->n_ff_shexp);
@@ -2225,16 +2227,22 @@ int magma_fwd_restore(magma_fwd *f, magma_fwd_checkpoint *c, char *err, size_t e
 }
 
 uint64_t magma_fwd_model_key(const magma_fwd *f) { return magma_model_key(f->m); }
+uint64_t magma_fwd_states_key(const magma_fwd *f) { return magma_model_states_key(f->m); }
 
 static uint64_t head_hash(const magma_model *m, const magma_tensor *t) {
     return magma_fnv64(magma_tensor_data(m, t), t->size < MAGMA_AHEAD_FIT_KEY_BYTES ? t->size : MAGMA_AHEAD_FIT_KEY_BYTES);
 }
 
-uint64_t magma_fwd_states_key(const magma_fwd *f) {
-    const magma_model *m = f->m;
+uint64_t magma_model_states_key(const magma_model *m) {
     const uint64_t parts[3] = {magma_model_key(m), head_hash(m, m->layers[0].exps[MAGMA_PROJ_GATE]),
                                m->ple_embd ? head_hash(m, m->ple_embd) : 0};
-    const uint64_t key = magma_fnv64(parts, sizeof parts);
+    uint64_t key = magma_fnv64(parts, sizeof parts);
+    if (magma_gguf_find(&m->gguf, MAGMA_MIX_KEY))
+        for (uint32_t il = 0; il < m->hp.n_layer; il++) {
+            const magma_tensor *gate = m->layers[il].exps[MAGMA_PROJ_GATE];
+            const uint64_t layer[3] = {key, gate->type, head_hash(m, gate)};
+            key = magma_fnv64(layer, sizeof layer);
+        }
     if (m->hp.n_expert_used == m->hp.n_expert_norm) return key;
     const uint64_t fewer[3] = {key, m->hp.n_expert_used, m->hp.n_expert_norm};
     return magma_fnv64(fewer, sizeof fewer);
@@ -4724,7 +4732,8 @@ static int prompt_stage_rounds(magma_fwd *f, magma_batch *b, uint32_t il, const 
 static int moe_in_f16(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t n_tok, magma_arg in, char *err,
                       size_t err_len) {
     if (is_exl3(f, il)) {
-        const expert_src s = experts_of(f, il);
+        expert_src s = experts_of(f, il);
+        s.n_slot = magma_experts_pool_slots(f->x, il);  // all of a layer's slots may be lent to its staging
         const magma_k_exl3 X = exl3_of(f, il, &s);
         return magma_k_exl3_in(b, &X, n_tok, 1, in, p_arg(f, f->p.eu), err, err_len);
     }

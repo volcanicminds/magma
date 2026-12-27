@@ -65,7 +65,8 @@ magma_exl3 *magma_exl3_open(const char *dir, char *err, size_t err_len) {
         static const char ext[] = ".safetensors";
         const size_t len = strlen(e->d_name), n_ext = sizeof ext - 1;
         char path[PATH_MAX];
-        if (len <= n_ext || strcmp(e->d_name + len - n_ext, ext) != 0) continue;
+        // A name with a dot first is no part of the model: macOS leaves "._<name>" beside a file on other disks.
+        if (e->d_name[0] == '.' || len <= n_ext || strcmp(e->d_name + len - n_ext, ext) != 0) continue;
         if (x->n == MAX_FILES || snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path) {
             magma_errf(err, err_len, "%s: more than %u safetensors files, or a path too long", dir, MAX_FILES);
             bad = 1;
