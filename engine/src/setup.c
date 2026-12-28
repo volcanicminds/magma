@@ -38,11 +38,11 @@ typedef struct {
 } remote;
 
 static const remote MODELS[] = {
-    {"qwen4", "Qwen4-35B-A3B-IQ2_S-EXL3.gguf",
+    {"qwen4", "Qwen4-35B-A3B-IQ2_S-EXL3-L39.gguf",
      "https://huggingface.co/volcanicminds/Qwen4-35B-A3B-IQ2_S-EXL3-magma/resolve/"
-     "2708c7be0073e21fd1e8a8c5b1919438c187c6d6/Qwen4-35B-A3B-IQ2_S-EXL3.gguf",
-     "ee9e0b4c395ed47f6d1315d6b51fe50c4e9076156ca77403bb52f9573a527b22",
-     "Qwen4-35B-A3B at IQ2_S with EXL3 experts, 22.6 GB, Apache-2.0, with a drafter", 22628515840},
+     "d1b496bc5243d5fe8d7fb5ade27c658ad81464e2/Qwen4-35B-A3B-IQ2_S-EXL3-L39.gguf",
+     "eea226db9a41ea17f9813d8fc325e9d18bfb857941aa8438d39483cffc09c973",
+     "Qwen4-35B-A3B at IQ2_S with EXL3 experts, 22.8 GB, Apache-2.0, with a drafter", 22825906176},
     {"qwen4-iq2s", "Qwen4-35B-A3B-IQ2_S.gguf",
      "https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/resolve/beca70cfdea28322e3ed11e224848936fb0ccfc6/"
      "Qwen4-35B-A3B-IQ2_S.gguf",
