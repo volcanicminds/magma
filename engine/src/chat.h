@@ -29,3 +29,7 @@ int magma_chat_check(const magma_gguf *g, magma_chat_template *t, char *err, siz
 // llama.cpp's generation_prompt.
 int magma_chat_render(const magma_chat_template *t, const magma_json *body, magma_bytes *out, size_t *gen_at,
                     magma_plain_spans *plain, char *err, size_t err_len);
+
+// Whether the reply to a chat completions body thinks, by the options magma_chat_render reads: 1, 0,
+// or -1 for options it refuses.
+int magma_chat_thinks(const magma_chat_template *t, const magma_json *body);

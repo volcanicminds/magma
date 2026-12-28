@@ -192,9 +192,10 @@ const magma_opt_def magma_opts[MAGMA_OPT_COUNT] = {
                                             "as llama-server's option; unset, none",
                                             NULL},
     [MAGMA_OPT_TEMP] = {"--temp", NULL, MAGMA_T_REAL, 0, SERVED, -1e6, 1e6, DEF, 1.0, NULL, NULL, MAGMA_OPT_CURRENT,
-                        "<t>", "the sampling temperature when a request gives none", NULL},
+                        "<t>", "the sampling temperature when a request gives none; unset, 0.7 for Qwen4 without "
+                               "thinking", NULL},
     [MAGMA_OPT_TOP_P] = {"--top-p", NULL, MAGMA_T_REAL, 0, SERVED, -1e6, 1e6, DEF, 0.95, NULL, NULL,
-                         MAGMA_OPT_CURRENT, "<p>", "top-p when a request gives none", NULL},
+                         MAGMA_OPT_CURRENT, "<p>", "top-p when a request gives none; unset, 0.8 for Qwen4 without thinking", NULL},
     [MAGMA_OPT_TOP_K] = {"--top-k", NULL, MAGMA_T_UINT, 0, SERVED, 0, INT32_MAX, DEF, 20, NULL, NULL,
                          MAGMA_OPT_CURRENT, "<k>", "top-k when a request gives none", NULL},
     [MAGMA_OPT_MIN_P] = {"--min-p", NULL, MAGMA_T_REAL, 0, SERVED, -1e6, 1e6, DEF, 0, NULL, NULL, MAGMA_OPT_CURRENT,
@@ -686,6 +687,16 @@ const char *magma_args_text(const magma_args *a, magma_opt o) {
 }
 
 int magma_args_has(const magma_args *a, magma_opt o) { return a->v[o].set; }
+
+void magma_args_sampling(const magma_args *a, magma_sampling *on, magma_sampling *off) {
+    *on = (magma_sampling){.temp = (float)magma_args_num(a, MAGMA_OPT_TEMP),
+                           .top_p = (float)magma_args_num(a, MAGMA_OPT_TOP_P),
+                           .min_p = (float)magma_args_num(a, MAGMA_OPT_MIN_P),
+                           .top_k = (int32_t)magma_args_num(a, MAGMA_OPT_TOP_K)};
+    *off = *on;
+    if (!magma_args_has(a, MAGMA_OPT_TEMP)) off->temp = 0.7f;
+    if (!magma_args_has(a, MAGMA_OPT_TOP_P)) off->top_p = 0.8f;
+}
 
 static void print_opt_help(FILE *out, magma_opt o) {
     const magma_opt_def *d = &magma_opts[o];

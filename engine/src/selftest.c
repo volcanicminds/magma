@@ -53,6 +53,7 @@
 #include "fileio.h"
 #include "fwd.h"
 #include "sampler.h"
+#include "server.h"
 #include "states.h"
 #include "syscheck.h"
 #include "paths.h"
@@ -477,6 +478,66 @@ static int test_effort(void) {
         magma_json_free(d);
     }
     return report(ok, "chat: a request without an effort gets its template's, high or xhigh, one with it its own");
+}
+
+// The sampling a request gets: Qwen4's second set without thinking, whichever way it is turned off,
+// on both endpoints; the first with it, and always for Qwen3.5's template; a value of the command
+// line, then one of the request, over either.
+static int test_request_sampling(void) {
+#define ASK "{\"messages\":[{\"role\":\"user\",\"content\":\"U\"}]"
+    static const struct {
+        magma_chat_kind kind;
+        int anthropic;
+        const char *arg, *value, *body;
+        float temp, top_p;
+        int32_t top_k;
+    } cases[] = {
+        {MAGMA_CHAT_QWEN4, 0, NULL, NULL, ASK "}", 1.0f, 0.95f, 20},
+        {MAGMA_CHAT_QWEN4, 0, NULL, NULL, ASK ",\"reasoning_effort\":\"low\"}", 1.0f, 0.95f, 20},
+        {MAGMA_CHAT_QWEN4, 0, NULL, NULL, ASK ",\"chat_template_kwargs\":{\"enable_thinking\":true}}", 1.0f, 0.95f, 20},
+        {MAGMA_CHAT_QWEN4, 0, NULL, NULL, ASK ",\"chat_template_kwargs\":{\"enable_thinking\":false}}", 0.7f, 0.8f, 20},
+        {MAGMA_CHAT_QWEN4, 0, NULL, NULL, ASK ",\"chat_template_kwargs\":{\"enable_thinking\":null,\"reasoning_effort\":\"off\"}}",
+         0.7f, 0.8f, 20},
+        {MAGMA_CHAT_QWEN4, 0, NULL, NULL, ASK ",\"reasoning_effort\":\"off\"}", 0.7f, 0.8f, 20},
+        {MAGMA_CHAT_QWEN4, 0, NULL, NULL, ASK ",\"reasoning_effort\":\"none\"}", 0.7f, 0.8f, 20},
+        {MAGMA_CHAT_QWEN4, 1, NULL, NULL, ASK "}", 1.0f, 0.95f, 20},
+        {MAGMA_CHAT_QWEN4, 1, NULL, NULL, ASK ",\"chat_template_kwargs\":{\"enable_thinking\":false}}", 0.7f, 0.8f, 20},
+        {MAGMA_CHAT_QWEN4, 1, NULL, NULL, ASK ",\"output_config\":{\"effort\":\"off\"}}", 0.7f, 0.8f, 20},
+        {MAGMA_CHAT_QWEN35, 0, NULL, NULL, ASK ",\"chat_template_kwargs\":{\"enable_thinking\":false}}", 1.0f, 0.95f, 20},
+        {MAGMA_CHAT_QWEN4, 0, NULL, NULL, ASK ",\"reasoning_effort\":\"off\",\"temperature\":0.3}", 0.3f, 0.8f, 20},
+        {MAGMA_CHAT_QWEN4, 0, NULL, NULL, ASK ",\"reasoning_effort\":\"off\",\"top_p\":0.5,\"top_k\":7}", 0.7f, 0.5f, 7},
+        {MAGMA_CHAT_QWEN4, 0, "--temp", "1.0", ASK ",\"reasoning_effort\":\"off\"}", 1.0f, 0.8f, 20},
+        {MAGMA_CHAT_QWEN4, 0, "--top-p", "0.9", ASK ",\"reasoning_effort\":\"off\"}", 0.7f, 0.9f, 20},
+        {MAGMA_CHAT_QWEN4, 0, "--temp", "0.5", ASK ",\"reasoning_effort\":\"off\",\"temperature\":0}", 0.0f, 0.8f, 20},
+        {MAGMA_CHAT_QWEN4, 0, "--temp", "0.5", ASK "}", 0.5f, 0.95f, 20},
+    };
+#undef ASK
+    int ok = 1;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char err[256] = "";
+        const char *line[] = {"magma", "serve", "./x", cases[i].arg, cases[i].value};
+        magma_args a;
+        magma_serve_opt o = {0};
+        const int parsed = magma_args_parse(cases[i].arg ? 5 : 3, (char **)line, &a) == 0;
+        if (parsed) magma_args_sampling(&a, &o.sampling, &o.sampling_off);
+        magma_args_free(&a);
+        magma_json_doc *d = magma_json_parse(cases[i].body, strlen(cases[i].body), err, sizeof err);
+        magma_bytes chat = {0};
+        if (d && cases[i].anthropic) {
+            const int bad = magma_anthropic_request(magma_json_root(d), &chat, err, sizeof err);
+            magma_json_free(d);
+            d = bad ? NULL : magma_json_parse(chat.p, chat.n, err, sizeof err);
+        }
+        const magma_chat_template tmpl = {cases[i].kind, cases[i].kind == MAGMA_CHAT_QWEN4 ? "high" : NULL};
+        magma_sampling s = {0};
+        const int one = parsed && d && !magma_serve_sampling(&o, &tmpl, magma_json_root(d), &s, err, sizeof err) &&
+                        s.temp == cases[i].temp && s.top_p == cases[i].top_p && s.top_k == cases[i].top_k && s.min_p == 0;
+        if (!one) printf("  case %zu: temperature %.2f, top-p %.2f, top-k %d %s\n", i, s.temp, s.top_p, s.top_k, err);
+        ok &= one;
+        magma_bytes_free(&chat);
+        magma_json_free(d);
+    }
+    return report(ok, "serve: Qwen4 without thinking samples with its own set, by each way and endpoint; values given win");
 }
 
 // The pre-tokenizer choice: qwen4 takes a word that is a token in full as that
@@ -6023,6 +6084,7 @@ int magma_selftest(void) {
     failed |= test_tokenizer();
     failed |= test_plain_text();
     failed |= test_effort();
+    failed |= test_request_sampling();
     failed |= test_ranges();
     failed |= test_cache();
     failed |= test_cache_admit();

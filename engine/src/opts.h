@@ -10,6 +10,7 @@
 #include "budget.h"
 #include "bytes.h"
 #include "json.h"
+#include "sampler.h"
 
 typedef enum {
     // The commands that open the engine.
@@ -273,6 +274,9 @@ int magma_opt_valid(magma_opt o, const char *s);
 // "at most 8" and "keep 8 free" agree on 16 GiB; --cache in GB of 1e9 as magma
 // cachesim's budgets), auto with none.
 magma_budget_opt magma_args_budget(const magma_args *a);
+// The server's sampling for a request that names none: on when its reply thinks, off when Qwen4's
+// does not (the second set of Qwen4's card). An option given holds in both.
+void magma_args_sampling(const magma_args *a, magma_sampling *on, magma_sampling *off);
 // The KV cache the options ask for, a magma_fwd_new format: 1 at 8 bits, 2 at 8 bits with the
 // values at q4_0's 16 levels (--kv-v4), 0 at f16, -1 none (magma_fwd_kv_q8_default).
 int magma_args_kv(const magma_args *a);

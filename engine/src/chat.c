@@ -653,3 +653,9 @@ done:
     magma_bytes_free(&c.text);
     return rc;
 }
+
+int magma_chat_thinks(const magma_chat_template *t, const magma_json *body) {
+    char err[256];
+    chat c = {.kind = t->kind, .default_effort = t->effort};
+    return read_options(&c, body, err, sizeof err) ? -1 : c.enable_thinking;
+}

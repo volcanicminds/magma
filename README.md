@@ -121,7 +121,7 @@ The server listens only on a loopback address and checks no API key. Control tag
 | `GET /v1/models`, `GET /health` | the model being served, readiness |
 | `POST /tokenize`, `POST /detokenize` | text to token ids and back |
 
-Qwen4 thinks before it answers; `"chat_template_kwargs": {"enable_thinking": false}` turns that off. OpenAI clients take `http://127.0.0.1:8080/v1` as base URL. For Open WebUI in Docker Desktop, start the server with `--docker` and use `http://host.docker.internal:8080/v1`.
+Qwen4 thinks before it answers; `"chat_template_kwargs": {"enable_thinking": false}` turns that off. A request that names no sampling values gets the ones Qwen recommends: temperature 1.0 and top-p 0.95 with thinking, 0.7 and 0.8 without, top-k 20 in both. Values in the request win, then those given to `magma serve`. OpenAI clients take `http://127.0.0.1:8080/v1` as base URL. For Open WebUI in Docker Desktop, start the server with `--docker` and use `http://host.docker.internal:8080/v1`.
 
 ## Main server options
 

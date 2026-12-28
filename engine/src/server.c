@@ -405,9 +405,26 @@ static int read_flag(const magma_json *body, const char *key, int *out, char *er
     return 0;
 }
 
+int magma_serve_sampling(const magma_serve_opt *o, const magma_chat_template *t, const magma_json *body,
+                         magma_sampling *s, char *err, size_t err_len) {
+    // thinking options the template refuses are magma_chat_render's to report
+    *s = t->kind == MAGMA_CHAT_QWEN4 && magma_chat_thinks(t, body) == 0 ? o->sampling_off : o->sampling;
+    if (read_float(body, "temperature", &s->temp, err, err_len) || read_float(body, "top_p", &s->top_p, err, err_len) ||
+        read_float(body, "min_p", &s->min_p, err, err_len))
+        return -1;
+    const magma_json *v = field(body, "top_k");
+    if (v) {
+        if (v->type != MAGMA_J_INT || v->i < INT32_MIN || v->i > INT32_MAX)
+            return magma_errf(err, err_len, "'top_k' must be an integer"), -1;
+        s->top_k = (int32_t)v->i;
+    }
+    return 0;
+}
+
 // The request's generation fields, the server's defaults where absent. What llama-server would
 // do and this engine does not is refused, so no result silently differs.
-static int read_req(const magma_serve_opt *o, const magma_json *body, req *q, char *err, size_t err_len) {
+static int read_req(const server *s, const magma_json *body, req *q, char *err, size_t err_len) {
+    const magma_serve_opt *o = s->o;
     *q = (req){o->sampling, -1, o->reasoning_budget, SEED_RANDOM, 0, 0, 1, 1, o->reasoning_budget_message,
                o->reasoning_budget_message ? strlen(o->reasoning_budget_message) : 0};
     static const struct {
@@ -449,15 +466,7 @@ static int read_req(const magma_serve_opt *o, const magma_json *body, req *q, ch
         return refuse(err, err_len, "reasoning_format");
     if ((v = field(body, "add_generation_prompt")) && !(v->type == MAGMA_J_BOOL && v->b))
         return magma_errf(err, err_len, "add_generation_prompt false is not supported by this engine"), -1;
-    if (read_float(body, "temperature", &q->smp.temp, err, err_len) ||
-        read_float(body, "top_p", &q->smp.top_p, err, err_len) ||
-        read_float(body, "min_p", &q->smp.min_p, err, err_len))
-        return -1;
-    if ((v = field(body, "top_k"))) {
-        if (v->type != MAGMA_J_INT || v->i < INT32_MIN || v->i > INT32_MAX)
-            return magma_errf(err, err_len, "'top_k' must be an integer"), -1;
-        q->smp.top_k = (int32_t)v->i;
-    }
+    if (magma_serve_sampling(o, &s->chat, body, &q->smp, err, err_len)) return -1;
     // llama-server's n_predict with its aliases; 0 (evaluate the prompt only) is not served
     static const char *const predict[] = {"n_predict", "max_completion_tokens", "max_tokens"};
     for (size_t i = 0; i < sizeof predict / sizeof *predict; i++)
@@ -1042,7 +1051,7 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
         goto done;
     }
     const magma_json *body = magma_json_root(d);
-    if (read_req(s->o, body, &q, err, sizeof err) || magma_chat_render(&s->chat, body, &prompt, &gen_at, &plain, err, sizeof err) ||
+    if (read_req(s, body, &q, err, sizeof err) || magma_chat_render(&s->chat, body, &prompt, &gen_at, &plain, err, sizeof err) ||
         magma_tools_read(s->chat.kind, magma_json_get(body, "tools"), &tools, err, sizeof err)) {
         api_error(r, fmt, 400, err);
         goto done;
@@ -1309,9 +1318,9 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
         const char *state = magma_thermal_name(thermal);
         const double prompt_s = a.t_prompt_last - a.t_start, gen_s = a.t_gen_last - a.t_prompt_last;
         fprintf(stderr, "chat: prompt %zu tokens, %zu computed %s in %.1f s (%.1f tok/s); %zu generated (%.1f tok/s), "
-                "%u tool calls, finish %s; thermal state %s\n", n_ids, n_ids - start, how_name[how], prompt_s,
+                "%u tool calls, finish %s; thermal state %s; temperature %.2f, top-p %.2f\n", n_ids, n_ids - start, how_name[how], prompt_s,
                 prompt_s > 0 ? (n_ids - start) / prompt_s : 0.0, a.n_gen, gen_s > 0 ? (a.n_gen - 1) / gen_s : 0.0,
-                rep.n_call, finish_name(&a, &rep), state ? state : "unknown");
+                rep.n_call, finish_name(&a, &rep), state ? state : "unknown", q.smp.temp, q.smp.top_p);
         fprintf(stderr, "chat: before the first token, %.2f s finding the start, %.2f s computing, %.2f s to the "
                 "sample; disk %.1f MB, %.1f MB of them expert reads in %.2f s, %ld faults on the disk\n",
                 t_begun - a.t_start, t_computed - t_begun, a.t_prompt_last - t_computed,
@@ -1521,17 +1530,27 @@ done:
     magma_json_free(d);
 }
 
+// The value of a "temperature" key just written, then the other samplers.
+static void w_sampling(jw *w, const magma_sampling *s) {
+    w_num(w, s->temp);
+    w_f(w, ",\"top_k\":%d,\"top_p\":", s->top_k);
+    w_num(w, s->top_p);
+    w_s(w, ",\"min_p\":");
+    w_num(w, s->min_p);
+}
+
 static void props(const server *s, magma_http_req *r) {
     const magma_serve_opt *o = s->o;
     jw w = {0};
     w_s(&w, "{\"default_generation_settings\":{\"params\":{\"n_predict\":-1,\"seed\":4294967295,\"temperature\":");
-    w_num(&w, o->sampling.temp);
-    w_f(&w, ",\"top_k\":%d,\"top_p\":", o->sampling.top_k);
-    w_num(&w, o->sampling.top_p);
-    w_s(&w, ",\"min_p\":");
-    w_num(&w, o->sampling.min_p);
-    w_f(&w, ",\"reasoning_budget_tokens\":%d},\"n_ctx\":%u},\"total_slots\":1,\"model_alias\":", o->reasoning_budget,
-        o->n_ctx);
+    w_sampling(&w, &o->sampling);
+    w_f(&w, ",\"reasoning_budget_tokens\":%d}", o->reasoning_budget);
+    if (is_qwen4(s)) {  // ours: what a reply without thinking takes in place of params' values
+        w_s(&w, ",\"params_without_thinking\":{\"temperature\":");
+        w_sampling(&w, &o->sampling_off);
+        w_s(&w, "}");
+    }
+    w_f(&w, ",\"n_ctx\":%u},\"total_slots\":1,\"model_alias\":", o->n_ctx);
     w_cstr(&w, o->model_path);
     w_s(&w, ",\"model_path\":");
     w_cstr(&w, o->model_path);
@@ -1580,7 +1599,7 @@ static void count_tokens(server *s, magma_http_req *r, const char *body_text, si
     size_t n_ids = 0, cap_ids = 0, gen_at = 0;
     req q;
     jw w = {0};
-    if (!d || read_req(s->o, magma_json_root(d), &q, err, sizeof err) ||
+    if (!d || read_req(s, magma_json_root(d), &q, err, sizeof err) ||
         magma_chat_render(&s->chat, magma_json_root(d), &prompt, &gen_at, &plain, err, sizeof err)) {
         api_error(r, API_ANTHROPIC, 400, err);
     } else if (magma_tok_encode_plain(s->tok, (const uint8_t *)prompt.p, prompt.n, &plain, 1, &ids, &n_ids, &cap_ids)) {

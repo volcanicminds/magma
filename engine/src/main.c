@@ -6175,15 +6175,12 @@ static int cmd_serve(const char *path, const magma_args *a) {
         .n_ctx = (uint32_t)magma_args_num(a, MAGMA_OPT_CTX),
         .reasoning_budget = (int32_t)magma_args_num(a, MAGMA_OPT_REASONING_BUDGET),
         .reasoning_budget_message = magma_args_text(a, MAGMA_OPT_REASONING_BUDGET_MESSAGE),
-        .sampling = {.temp = (float)magma_args_num(a, MAGMA_OPT_TEMP),
-                     .top_p = (float)magma_args_num(a, MAGMA_OPT_TOP_P),
-                     .min_p = (float)magma_args_num(a, MAGMA_OPT_MIN_P),
-                     .top_k = (int32_t)magma_args_num(a, MAGMA_OPT_TOP_K)},
         .state_dir = magma_args_text(a, MAGMA_OPT_STATE_DIR),
         .state_convs = (uint32_t)magma_args_num(a, MAGMA_OPT_STATE_CONVS),
         .state_gb = (float)magma_args_num(a, MAGMA_OPT_STATE_GB),
         .state_idle_s = (uint32_t)magma_args_num(a, MAGMA_OPT_STATE_IDLE),
         .keep_warm_s = (uint32_t)magma_args_num(a, MAGMA_OPT_KEEP_WARM)};
+    magma_args_sampling(a, &o.sampling, &o.sampling_off);
     const uint32_t mtp_head = (uint32_t)magma_args_num(a, MAGMA_OPT_MTP_HEAD);
     const int mtp = magma_args_has(a, MAGMA_OPT_MTP);
     const float mtp_floor = (float)magma_args_num(a, MAGMA_OPT_MTP_FLOOR);

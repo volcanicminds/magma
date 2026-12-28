@@ -17,6 +17,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include "chat.h"
 #include "fwd.h"
 #include "gguf.h"
 #include "sampler.h"
@@ -32,6 +33,7 @@ typedef struct {
     const char *reasoning_budget_message;  // forced before the end tag at the budget, NULL for none
                                            // (--reasoning-budget-message)
     magma_sampling sampling;     // the defaults a request may override
+    magma_sampling sampling_off; // the same for Qwen4 without thinking (magma_args_sampling)
     const char *state_dir;     // prompt states on disk (--state-dir), NULL for none
     uint32_t state_convs;      // the conversations' states it holds (--state-convs)
     double state_gb;           // the space its states take, GB of 1e9 bytes (--state-gb)
@@ -40,6 +42,11 @@ typedef struct {
     uint32_t keep_warm_s;      // seconds with no chat request before the driver's rest (--keep-warm),
                                // 0 for no keep nor rest
 } magma_serve_opt;
+
+// The sampling of a chat completions body on t's model: its own values over the defaults of a reply
+// that thinks or does not. 0, or -1 with the reason in err.
+int magma_serve_sampling(const magma_serve_opt *o, const magma_chat_template *t, const magma_json *body,
+                         magma_sampling *s, char *err, size_t err_len);
 
 // --keep-warm's default: 15 minutes after the last prompt.
 #define MAGMA_KEEP_WARM_DEFAULT 900u
