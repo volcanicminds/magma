@@ -41,6 +41,17 @@ typedef int (*magma_allow_fn)(void *ctx, uint32_t id);
 uint32_t magma_sample(const magma_sampling *s, magma_mt *rng, const float *logits, uint32_t n_vocab, magma_allow_fn allow,
                     void *allow_ctx, magma_cand *cand);
 
+// The noise of token id at position pos under key: a standard Gumbel value, the same for whoever
+// asks with the same three, independent between two positions, tokens or keys.
+double magma_noise(uint64_t key, uint64_t pos, uint32_t id);
+
+// magma_sample with the draw made by noise a drafter can share: of the same candidates, the one whose
+// logit over the temperature plus magma_noise is the largest. Each token comes out with the
+// probability magma_sample draws it with, whatever the drafter does with the noise; a drafter that
+// adds the same noise to its own scores proposes that token more often (magma_dflash_draw).
+uint32_t magma_sample_noise(const magma_sampling *s, uint64_t key, uint64_t pos, const float *logits, uint32_t n_vocab,
+                            magma_allow_fn allow, void *allow_ctx, magma_cand *cand);
+
 // c[0..n) by larger logit: a stable radix sort a byte of the logit a pass, so equal logits keep
 // the order they came in; the sampler's candidates come in ascending ids, which makes it the
 // order of its top-k. tmp holds n entries of scratch.

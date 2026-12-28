@@ -80,6 +80,10 @@ typedef struct {
     // gave last, for a pick among fewer tokens than all.
     void (*top)(void *ctx, uint32_t top);
     void (*whole)(void *ctx);
+    // draw, before a reply's first pick: with noise, the picks at a temperature over 0 can be made by
+    // magma_sample_noise under key. 1 when a drafter then proposes with the same noise; 0 when none
+    // does (or without noise), and the picks are magma_sample's.
+    int (*draw)(void *ctx, int noise, uint64_t key, float temp);
     // With --keep-warm: keep locks the weights and the expert cache in memory, the
     // weights read back at once if the system dropped them, the cache refilled by the prompts after
     // a rest; rest unlocks them and gives the expert cache back to the system. The server keeps them

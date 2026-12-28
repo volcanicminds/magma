@@ -95,10 +95,26 @@ int magma_dflash_draft(magma_dflash *d, magma_batch *b, uint32_t anchor, uint32_
 // what followed the same tokens earlier in it (magma_dflash_chain); its part shared with the text given
 // last is kept, so a token more costs its own work and a comparison of the rest. 0, or -1.
 int magma_dflash_text(magma_dflash *d, const uint32_t *before, uint32_t n, uint32_t anchor, char *err, size_t err_len);
-// The draft's proposals, the selector's greedy chain from the anchor: MAGMA_DF_BLOCK - 1 tokens,
+// The draft's proposals, the selector's chain from the anchor (magma_dflash_draw): MAGMA_DF_BLOCK - 1 tokens,
 // out[i] for position pos + 1 + i, and when est is not NULL est[i] the chance the target takes
 // out[0..i] by the acceptance model (magma_dflash_model). Returns how many it wrote.
 uint32_t magma_dflash_propose(magma_dflash *d, uint32_t *out, float *est);
+// How the target draws the tokens at a temperature: the noise of magma_sample_noise under key.
+typedef struct {
+    uint64_t key;
+    float temp;
+} magma_df_draw;
+// From the next proposal on, the tokens are drawn by w's noise and the chain proposes with it
+// (magma_dflash_pick); NULL: they are the likeliest, or drawn by noise the drafter does not know,
+// and the chain is greedy. The acceptance model starts afresh when the two ways change, a pick's
+// chance having another meaning in each.
+void magma_dflash_draw(magma_dflash *d, const magma_df_draw *w);
+// The candidate proposed for position pos among n (at least 1) of these scores, as its index: the
+// best score (ties to the first), or with w the largest of the score over the temperature, sharpened,
+// plus the noise the target's own draw adds to the same token there. share, when not NULL, gets
+// how sure the pick is, a softmax share of the scores compared.
+uint32_t magma_dflash_pick(const float *score, const uint32_t *id, uint32_t n, const magma_df_draw *w, uint64_t pos,
+                           double *share);
 // The acceptance model, Splash 9673ab7's (runtime/model/VerifyBudget): a proposal's own chance at
 // draft row p is sigmoid(t[0] logit(q) + t[1 + p]), q its softmax share of the row's rescored
 // candidates, and the chain's through a row the product of its own along the chain. It starts at
@@ -119,10 +135,11 @@ const uint32_t *magma_dflash_top(const magma_dflash *d, uint32_t i);
 // the best kept (ties to the higher logit's), from anchor. text: the candidates are rescored also by
 // what followed the chain's last tokens at their earlier places in magma_dflash_text's text, whose
 // last token is the anchor. top, when not NULL, gets each row's top
-// MAGMA_DF_TOP ids in that order. share, when not NULL, gets each pick's softmax share of its row's
-// rescored candidates.
+// MAGMA_DF_TOP ids in that order. w, when not NULL: the picks are magma_dflash_pick's with it, the
+// anchor at pos. share, when not NULL, gets each pick's magma_dflash_pick share.
 void magma_dflash_chain(const magma_dflash *d, uint32_t anchor, magma_df_vocab v, const float *logits,
-                        const float *sel, int text, uint32_t *out, uint32_t (*top)[MAGMA_DF_TOP], double *share);
+                        const float *sel, int text, const magma_df_draw *w, uint32_t pos, uint32_t *out,
+                        uint32_t (*top)[MAGMA_DF_TOP], double *share);
 // The last proposal's candidates, what a tree of drafts would branch on: at position pos + 1 + p,
 // n[p] candidates, id[p][k] and val[p][k] as magma_dflash_top's with their logits, and edge[p][j][k]
 // the codebooks' edge to candidate k from the token before it: the anchor for p = 0 (j = 0 only),

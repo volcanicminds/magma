@@ -1188,6 +1188,9 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
     int triggered = 0;
     magma_mt rng;
     magma_mt_seed(&rng, q.seed == SEED_RANDOM ? arc4random() : q.seed);
+    // A request that names its seed gets llama.cpp's draw; the others may share theirs with a drafter.
+    const uint64_t noise = (uint64_t)arc4random() << 32 | arc4random();
+    const int shared = s->drv->draw(s->drv->ctx, q.seed == SEED_RANDOM && q.smp.temp > 0, noise, q.smp.temp);
     if (q.stream) {
         if (magma_http_sse_begin(r)) goto gone;
         streaming = 1;
@@ -1205,7 +1208,8 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
             uint32_t only = (uint32_t)forced;
             id = magma_sample(&q.smp, &rng, logits, s->n_vocab, allow_one, &only, s->cand);
         } else {
-            id = magma_sample(&q.smp, &rng, logits, s->n_vocab, NULL, NULL, s->cand);
+            id = shared ? magma_sample_noise(&q.smp, noise, pos, logits, s->n_vocab, NULL, NULL, s->cand)
+                        : magma_sample(&q.smp, &rng, logits, s->n_vocab, NULL, NULL, s->cand);
             if (grammar_on && (triggered || is_qwen4(s)) && !grammar_allows(s, &tc, triggered, id)) {
                 size_t n_ok = 0;
                 for (uint32_t t = 0; t < s->n_vocab; t++) {

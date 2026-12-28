@@ -4721,6 +4721,50 @@ static int test_sample_scan(void) {
     return report(differ == 0, what);
 }
 
+// The draw by noise (magma_sample_noise) and the drafter's pick with the same one: the tokens must
+// come out as often as the target's probabilities say, and two positions apart from each other.
+static int test_shared_draw(void) {
+    enum { N = 40000, V = 5 };
+    static const float logits[V] = {1.0f, 3.0f, 2.0f, 0.5f, 2.5f}, sharper[V] = {1.1f, 3.3f, 2.2f, 0.55f, 2.75f};
+    static const uint32_t ids[V] = {0, 1, 2, 3, 4};
+    // top-k 4 at temperature 0.8: softmax of 3, 2.5, 2 and 1 over it
+    const magma_sampling s = {.temp = 0.8f, .top_p = 1.0f, .min_p = 0.0f, .top_k = 4};
+    double p[V] = {0}, sum = 0, off = 0, off_planted = 0, off_pairs = 0;
+    for (int i = 0; i < V; i++) sum += p[i] = i == 3 ? 0 : exp(logits[i] / 0.8);
+    for (int i = 0; i < V; i++) p[i] /= sum;
+    int count[V] = {0}, planted[V] = {0}, pair[V][V] = {{0}}, same = 0, greedy = 0, apart = 0;
+    magma_cand cand[2 * V];
+    const magma_df_draw w = {77, 0.8f}, other = {78, 0.8f};
+    uint32_t last = 0;
+    for (uint32_t t = 0; t < N; t++) {
+        const uint32_t id = magma_sample_noise(&s, 77, t, logits, V, NULL, NULL, cand);
+        count[id]++;
+        planted[magma_sample_noise(&s, 77, t, sharper, V, NULL, NULL, cand)]++;
+        if (t) pair[last][id]++;
+        last = id;
+        same += magma_dflash_pick(logits, ids, V, &w, t, NULL) == id;
+        apart += magma_dflash_pick(logits, ids, V, &other, t, NULL) == id;
+        greedy += magma_dflash_pick(logits, ids, V, NULL, t, NULL) == id;
+    }
+    for (int i = 0; i < V; i++) {
+        off = fmax(off, fabs(count[i] / (double)N - p[i]));
+        off_planted = fmax(off_planted, fabs(planted[i] / (double)N - p[i]));
+        for (int j = 0; j < V; j++) off_pairs = fmax(off_pairs, fabs(pair[i][j] / (double)(N - 1) - p[i] * p[j]));
+    }
+    // three standard errors of a frequency near a half are 0.0075
+    char what[200];
+    int failed = 0;
+    snprintf(what, sizeof what, "shared draw: each token as often as its probability (off by %.4f), and each pair (%.4f)", off,
+             off_pairs);
+    failed |= report(off < 0.0075 && off_pairs < 0.0075, what);
+    snprintf(what, sizeof what, "shared draw: planted logits a tenth sharper are caught (off by %.4f)", off_planted);
+    failed |= report(off_planted > 0.0075, what);
+    snprintf(what, sizeof what, "shared draw: the drafter's pick is the token drawn %.3f of the time, the likeliest %.3f, with "
+             "another key %.3f", same / (double)N, greedy / (double)N, apart / (double)N);
+    failed |= report(same > greedy + 0.05 * N && apart < greedy, what);
+    return failed;
+}
+
 static int test_sampler(void) {
     int failed = 0;
     magma_mt m;
@@ -6059,6 +6103,7 @@ static int test_anthropic(void) {
 
 int magma_selftest(void) {
     int failed = test_sampler();
+    failed |= test_shared_draw();
     failed |= test_anthropic();
     failed |= test_schema();
     failed |= test_grammar();

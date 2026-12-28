@@ -146,8 +146,10 @@ uint32_t magma_top_scan(const float *x, uint32_t len, uint32_t base, uint32_t k,
     return n;
 }
 
-uint32_t magma_sample(const magma_sampling *s, magma_mt *rng, const float *logits, uint32_t n_vocab, magma_allow_fn allow,
-                    void *allow_ctx, magma_cand *c) {
+// The candidates a draw chooses among, into c by falling logit, their logits over the temperature
+// (as they are at temperature 0 or below, which leaves the first alone). How many.
+static uint32_t survivors(const magma_sampling *s, const float *logits, uint32_t n_vocab, magma_allow_fn allow,
+                          void *allow_ctx, magma_cand *c) {
     // top-k; without it the softmax samplers below still need the order. Temperature 0 returns the
     // first whatever the others keep, so it asks for the first alone.
     uint32_t k = s->top_k > 0 ? (uint32_t)s->top_k : UINT32_MAX;
@@ -186,11 +188,42 @@ uint32_t magma_sample(const magma_sampling *s, magma_mt *rng, const float *logit
         while (i < n && c[i].logit >= min_l) i++;
         n = i;
     }
-    if (s->temp <= 0.0f) {
-        n = 1;  // the others at -inf: the draw below keeps the first
-    } else {
-        for (uint32_t i = 0; i < n; i++) c[i].logit /= s->temp;
+    if (s->temp <= 0.0f) return 1;
+    for (uint32_t i = 0; i < n; i++) c[i].logit /= s->temp;
+    return n;
+}
+
+// Stafford's 13th mix of 64 bits (splitmix64's).
+static uint64_t mix64(uint64_t x) {
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9u;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebu;
+    return x ^ (x >> 31);
+}
+
+double magma_noise(uint64_t key, uint64_t pos, uint32_t id) {
+    const uint64_t h = mix64(mix64(key + 0x9e3779b97f4a7c15u * (pos + 1)) + 0x9e3779b97f4a7c15u * ((uint64_t)id + 1));
+    return -log(-log(((double)(h >> 11) + 0.5) * 0x1p-53));  // never 0 nor 1
+}
+
+uint32_t magma_sample_noise(const magma_sampling *s, uint64_t key, uint64_t pos, const float *logits, uint32_t n_vocab,
+                            magma_allow_fn allow, void *allow_ctx, magma_cand *c) {
+    const uint32_t n = survivors(s, logits, n_vocab, allow, allow_ctx, c);
+    if (n == 1) return c[0].id;
+    uint32_t pick = c[0].id;
+    double best = -INFINITY;
+    for (uint32_t i = 0; i < n; i++) {
+        const double v = (double)c[i].logit + magma_noise(key, pos, c[i].id);
+        if (v > best) {
+            best = v;
+            pick = c[i].id;
+        }
     }
+    return pick;
+}
+
+uint32_t magma_sample(const magma_sampling *s, magma_mt *rng, const float *logits, uint32_t n_vocab, magma_allow_fn allow,
+                    void *allow_ctx, magma_cand *c) {
+    const uint32_t n = survivors(s, logits, n_vocab, allow, allow_ctx, c);
     const double rnd = magma_mt_uniform(rng);  // drawn even for one candidate, as llama.cpp keeps its RNG aligned
     if (n == 1) return c[0].id;
     const float max_l = c[0].logit;

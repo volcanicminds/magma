@@ -3845,7 +3845,7 @@ static int dflash_subset_check(engine *e, magma_dflash *d, uint32_t anchor, uint
         uint64_t differ = 0, off = 0;
         for (uint64_t i = 0; i < n; i++) differ += memcmp(gl + i, pack + i, sizeof(float)) != 0;
         for (uint64_t i = 0; i + 1 < (uint64_t)v.lead; i++) off += memcmp(gl + i, whole_l + i + 1, sizeof(float)) != 0;
-        magma_dflash_chain(d, anchor, v, pack, gs, 0, cp, NULL, NULL);
+        magma_dflash_chain(d, anchor, v, pack, gs, 0, NULL, 0, cp, NULL, NULL);
         uint32_t chain = 0, moved = 0;
         for (uint32_t p = 0; p + 1 < B; p++) {
             chain += gp[p] != cp[p];
@@ -3974,7 +3974,7 @@ static int cmd_dflashcheck(const char *path, const char *draft_path, const char 
             ok = 0;
             break;
         }
-        magma_dflash_chain(d, anchor, whole, ref_l, ref_s, 0, rp, NULL, NULL);
+        magma_dflash_chain(d, anchor, whole, ref_l, ref_s, 0, NULL, 0, rp, NULL, NULL);
         printf("draft %d at position %u, anchor %u, context [%u, %u): GPU %.1f ms, references %.1f s\n", round, pos,
                anchor, first, n_c, t_gpu * 1e3, now() - t1);
         double bad = 0;
@@ -6093,6 +6093,13 @@ static int serve_step(void *ctx, const uint32_t *before, uint32_t token, uint32_
 static int serve_room(void *ctx, uint32_t positions) { return engine_room(ctx, positions, 1); }
 static const float *serve_logits(void *ctx) { return engine_logits(ctx); }
 static void serve_top(void *ctx, uint32_t top) { magma_fwd_set_top(((engine *)ctx)->f, top); }
+static int serve_draw(void *ctx, int noise, uint64_t key, float temp) {
+    const engine *e = ctx;
+    if (!e->df) return 0;
+    const magma_df_draw w = {key, temp};
+    magma_dflash_draw(e->df, noise ? &w : NULL);
+    return noise;
+}
 static void serve_whole(void *ctx) {
     const engine *e = ctx;
     magma_fwd_head_whole(e->f, e->row);
@@ -6226,7 +6233,7 @@ static int cmd_serve(const char *path, const magma_args *a) {
     if (e.queue) printf("serve: each step's next forward encoded while the GPU runs it (--no-queue: after)\n");
     const magma_serve_driver drv = {.room = serve_room, .prompt = serve_prompt, .step = serve_step, .logits = serve_logits,
                                     .finish = serve_finish, .settle = serve_settle, .keep = serve_keep,
-                                    .rest = serve_rest, .top = serve_top, .whole = serve_whole, .ctx = &e};
+                                    .rest = serve_rest, .top = serve_top, .whole = serve_whole, .draw = serve_draw, .ctx = &e};
     // The server holds the Mac awake a request at a time: between two the Mac may sleep.
     magma_awake_end();
     const int rc = magma_serve(&o, &e.m.gguf, e.f, &drv);
