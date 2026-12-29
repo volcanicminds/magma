@@ -90,11 +90,16 @@ typedef struct {
 // Streaming: every MoE block publishes its routing after its router and pauses the
 // GPU after its shared expert (magma_batch_publish, magma_batch_await),
 // and a service thread releases each pause once the layer's experts are in the cache. Token k's
-// layer il pauses at fence value base_k + 2 il + 1 and the service releases base_k + 2 il + 2, so
-// a token takes 2 n_layer values and the next token's base is where the last one ended.
+// layer il pauses at fence value base_k + FENCE_STRIDE il + 1 and the service's last release for it
+// is base_k + FENCE_STRIDE (il + 1), so a token takes FENCE_STRIDE n_layer values and the next
+// token's base is where the last one ended.
 #define STREAM_RING 4
+// The fence's values a layer of a forward takes: its pause's own; the release that ends the pause or,
+// in a split layer, lets the GPU start on the experts the cache held; the release after the reads.
+#define FENCE_STRIDE 3
 typedef struct {
     uint32_t base, n_tok, ahead;
+    int split;  // the pauses of its EXL3 layers are split (moe)
 } stream_fwd;
 typedef struct {
     int on;
@@ -110,6 +115,13 @@ typedef struct {
     uint32_t ahead;   // the most experts one read-ahead reads (magma_fwd_set_ahead), 0 for none; under lock
     uint32_t ahead_wide;  // the same for a step of more tokens (magma_fwd_set_ahead_wide); under lock
     uint32_t token_ahead;      // the forward being encoded's: ahead or ahead_wide by its tokens
+    // A split pause: a step's EXL3 layer launches the experts the cache held as soon as the service has
+    // named the misses, through a copy of the slot table with those masked, and the misses' pairs after
+    // the reads, from a list the service writes. Zeros first and the values after: the rows are the same.
+    uint32_t split;   // steps of this many tokens or more split their pauses (magma_fwd_set_pause_split), 0 for none; under lock
+    int token_split;  // the forward being encoded's
+    magma_buf *split_buf;  // the masked table, [n_expert] slots, then at split_list the list (magma_k_moe_runs_bytes)
+    uint64_t split_list;
     _Atomic uint64_t overran;  // read-aheads that ended with the GPU already at the next pause
     double spin;      // magma_fwd_set_pause_spin's seconds, negative to spin for the whole wait; under lock
     double *expect;   // [MAGMA_FWD_MAX_STEP + 1][n_layer], the service's own (pause_wait)
@@ -124,6 +136,7 @@ typedef struct {
     // counters, since atomics at every expert of every pause would sit on the GPU's critical path.
     uint64_t share[MAGMA_FWD_MAX_STEP + 1];  // experts of a step's layer by the tokens using them
     uint64_t share_layers, share_tokens;      // such layer steps, and their tokens summed
+    uint64_t split_waits, split_pairs;  // split pauses that read with the GPU at work, and the pairs left for after them
     atomic_int stop;  // magma_fwd_free
     atomic_int failed;
     char err[512];    // the service's failure, written before failed is set
@@ -786,12 +799,15 @@ static uint32_t guess_union(const int32_t *g, uint32_t n_tok, uint32_t nu, int32
     return n;
 }
 
+static int is_exl3(const magma_fwd *f, uint32_t il);
+
 // Waits for each pause of each armed token, loads the layer's experts and lets the GPU go on; with
 // ahead on, then reads the next layer's guessed experts (a step's: the union of its tokens') while
 // the GPU runs this layer's MoE block and the next layer's mixer, the only layer's experts in use
-// being this one's, which the guess leaves alone. It releases every pause it reaches even after a
-// failure, or the GPU would spin for ever; the failure stops the forward instead
-// (magma_fwd_stream_status).
+// being this one's, which the guess leaves alone. In a split layer it names the misses first and
+// lets the GPU start on the experts the cache held while it reads them. It releases every pause it
+// reaches even after a failure, or the GPU would spin for ever; the failure stops the forward
+// instead (magma_fwd_stream_status).
 static void *stream_service(void *arg) {
     magma_fwd *f = arg;
     stream *st = &f->st;
@@ -816,7 +832,7 @@ static void *stream_service(void *arg) {
         double *const expect = st->expect + (size_t)n_tok * n_layer;
         double from = spin >= 0 ? now() : 0.0;
         for (uint32_t il = 0; il < n_layer; il++) {
-            const uint32_t v = base + 2 * il + 1;
+            const uint32_t v = base + FENCE_STRIDE * il + 1;
             if (pause_wait(st, v, from, &expect[il], spin) != 0) return NULL;
             char err[512];
             // One read of the route into seen: magma_fwd_stream_status compares it with what the
@@ -847,7 +863,40 @@ static void *stream_service(void *arg) {
                 st->share_tokens += n_tok;
                 ids = uni;
             }
-            if (!atomic_load(&st->failed) && magma_experts_load(f->x, il, ids, n_uni, err, sizeof err) < 0)
+            magma_cache_miss miss[MAGMA_CACHE_MAX_STEP];
+            int n_miss = 0;
+            if (!atomic_load(&st->failed) && (n_miss = magma_experts_step(f->x, il, ids, n_uni, miss, err, sizeof err)) < 0)
+                stream_fail(st, err);
+            if (fw.split && is_exl3(f, il)) {
+                // The table as the first launches read it, the misses' slots out: those are not read
+                // yet. Then the misses' pairs, one an entry, for the launches after the reads.
+                int32_t *const masked = magma_buf_ptr(st->split_buf);
+                magma_moe_runs *const head = (magma_moe_runs *)((uint8_t *)masked + st->split_list);
+                magma_moe_run *const entry = (magma_moe_run *)(head + 1);
+                const magma_arg table = magma_experts_table(f->x, il);
+                memcpy(masked, (const uint8_t *)magma_buf_ptr(table.buf) + table.offset,
+                       (size_t)f->m->hp.n_expert * sizeof *masked);
+                uint32_t n_late = 0;
+                if (n_miss > 0) {
+                    for (int i = 0; i < n_miss; i++) masked[miss[i].expert] = -1;
+                    for (uint32_t i = 0; i < n_tok * nu; i++)
+                        if (masked[seen[i]] < 0)
+                            entry[n_late++] = (magma_moe_run){.expert = seen[i], .n = 1, .at = {(int32_t)i}};
+                }
+                head->first[0] = 0;
+                for (int d = 0; d < 2; d++) {
+                    head->grid[d][0][0] = (d ? f->m->hp.n_embd : f->m->hp.n_ff_exp) / MAGMA_EXL3_ROWS;
+                    head->grid[d][0][1] = n_late;
+                    head->grid[d][0][2] = 1;
+                }
+                if (n_miss > 0) {
+                    // A release store, as the last one below: the table and the list reach memory first.
+                    magma_fence_release(st->fence, v + 1);
+                    st->split_waits++;
+                    st->split_pairs += n_late;
+                }
+            }
+            if (n_miss > 0 && magma_experts_read(f->x, il, miss, (uint32_t)n_miss, err, sizeof err) != 0)
                 stream_fail(st, err);
             // Copied before the release: the next token's batch may overwrite them once this one ends.
             int32_t keep[MAGMA_CACHE_MAX_STEP], guess[MAGMA_CACHE_MAX_STEP];
@@ -860,12 +909,12 @@ static void *stream_service(void *arg) {
                 else memcpy(guess, g, nu * sizeof *guess);  // most likely first
             }
             // A release store: the slices and the slot table reach memory before the GPU reads them.
-            magma_fence_release(st->fence, v + 1);
+            magma_fence_release(st->fence, v + FENCE_STRIDE - 1);
             if (spin >= 0) from = now();
             if (guessing && !atomic_load(&st->failed)) {
                 if (magma_experts_prefetch(f->x, il + 1, guess, n_guess, ahead, il, keep, n_uni, err, sizeof err) < 0)
                     stream_fail(st, err);
-                else if (magma_fence_reached(st->fence) >= v + 2)
+                else if (magma_fence_reached(st->fence) >= v + FENCE_STRIDE)
                     atomic_fetch_add_explicit(&st->overran, 1, memory_order_relaxed);
             }
         }
@@ -896,9 +945,15 @@ int magma_fwd_stream(magma_fwd *f, char *err, size_t err_len) {
     st->checked = 0;
     st->expect = calloc((size_t)(MAGMA_FWD_MAX_STEP + 1) * f->m->hp.n_layer, sizeof *st->expect);
     st->seen = calloc((size_t)MAGMA_FWD_MAX_STEP * f->m->hp.n_expert_used * f->m->hp.n_layer, sizeof *st->seen);
-    if (!st->expect || !st->seen) {
+    st->split_list = align_up((uint64_t)f->m->hp.n_expert * sizeof(int32_t));
+    st->split_buf = magma_buf_new(f->gpu, st->split_list + magma_k_moe_runs_bytes());
+    st->split = 0;  // magma_fwd_set_pause_split
+    st->token_split = 0;
+    st->split_waits = st->split_pairs = 0;
+    if (!st->expect || !st->seen || !st->split_buf) {
         free(st->expect);
         free(st->seen);
+        if (st->split_buf) magma_buf_free(st->split_buf);
         magma_fence_free(st->fence);
         magma_errf(err, err_len, "streaming: out of memory");
         return -1;
@@ -906,6 +961,7 @@ int magma_fwd_stream(magma_fwd *f, char *err, size_t err_len) {
     if (pthread_mutex_init(&st->lock, NULL) != 0) {
         free(st->expect);
         free(st->seen);
+        magma_buf_free(st->split_buf);
         magma_fence_free(st->fence);
         magma_errf(err, err_len, "streaming: no mutex");
         return -1;
@@ -914,6 +970,7 @@ int magma_fwd_stream(magma_fwd *f, char *err, size_t err_len) {
         pthread_mutex_destroy(&st->lock);
         free(st->expect);
         free(st->seen);
+        magma_buf_free(st->split_buf);
         magma_fence_free(st->fence);
         magma_errf(err, err_len, "streaming: no condition variable");
         return -1;
@@ -923,6 +980,7 @@ int magma_fwd_stream(magma_fwd *f, char *err, size_t err_len) {
         pthread_mutex_destroy(&st->lock);
         free(st->expect);
         free(st->seen);
+        magma_buf_free(st->split_buf);
         magma_fence_free(st->fence);
         magma_errf(err, err_len, "streaming: no service thread");
         return -1;
@@ -1658,6 +1716,7 @@ int magma_fwd_set_experts(magma_fwd *f, magma_experts *x, char *err, size_t err_
     if (magma_fwd_stream(f, err, err_len) != 0) return -1;
     magma_fwd_set_ahead(f, MAGMA_FWD_AHEAD_DEFAULT);
     magma_fwd_set_ahead_wide(f, MAGMA_FWD_AHEAD_WIDE_DEFAULT);
+    magma_fwd_set_pause_split(f, MAGMA_FWD_PAUSE_SPLIT_DEFAULT);
     return 0;
 }
 
@@ -1682,6 +1741,26 @@ void magma_fwd_set_ahead_wide(magma_fwd *f, uint32_t n) {
 
 uint32_t magma_fwd_ahead(const magma_fwd *f) { return f->st.ahead; }  // the caller's thread is the only writer
 uint32_t magma_fwd_ahead_wide(const magma_fwd *f) { return f->st.ahead_wide; }  // as magma_fwd_ahead
+
+void magma_fwd_set_pause_split(magma_fwd *f, uint32_t n) {
+    stream *st = &f->st;
+    if (!st->on) return;
+    // Only EXL3's kernels take the list of pairs, and a cache that holds every expert has no read
+    // to work beside: a split would then only add its wait and launches to each layer.
+    int any = 0;
+    for (uint32_t il = 0; il < f->m->hp.n_layer; il++) any |= is_exl3(f, il);
+    pthread_mutex_lock(&st->lock);
+    st->split = !any || magma_cache_holds_all(magma_experts_cache(f->x)) ? 0 : n == 1 ? 2 : n;
+    pthread_mutex_unlock(&st->lock);
+}
+
+uint32_t magma_fwd_pause_split(const magma_fwd *f) { return f->st.split; }  // as magma_fwd_ahead
+
+void magma_fwd_pause_split_stats(const magma_fwd *f, uint64_t *waits, uint64_t *pairs) {
+    (void)atomic_load_explicit(&f->st.done, memory_order_acquire);  // pairs with the service's release
+    *waits = f->st.split_waits;
+    *pairs = f->st.split_pairs;
+}
 
 uint64_t magma_fwd_ahead_overran(const magma_fwd *f) {
     return atomic_load_explicit(&f->st.overran, memory_order_relaxed);
@@ -2430,6 +2509,7 @@ void magma_fwd_free(magma_fwd *f) {
         pthread_mutex_destroy(&f->st.lock);
         free(f->st.expect);
         free(f->st.seen);
+        magma_buf_free(f->st.split_buf);
         magma_fence_free(f->st.fence);
     }
     magma_fence_free(f->q.fence);
@@ -3431,11 +3511,17 @@ static int moe(magma_fwd *f, magma_batch *b, uint32_t il, const fwd_rows *r, mag
     // more tokens guesses for each of them, and the service reads their union.
     const int guess = f->st.token_ahead > 0 && il + 1 < hp->n_layer;  // stream_arm's choice
     const magma_arg fit = {f->ahead_fit, il * f->ahead_fit_stride}, glogits = {f->scratch, f->glogits};
-    const uint32_t pause = !mtp && f->st.on ? f->st.next + 2 * il + 1 : 0;  // the fence's value, 0 for none
+    const uint32_t pause = !mtp && f->st.on ? f->st.next + FENCE_STRIDE * il + 1 : 0;  // the fence's value, 0 for none
     const int exl3 = is_exl3(f, il);
     const expert_src src = experts_of(f, il);
     const magma_k_exl3 X = exl3 ? exl3_of(f, il, &src) : (magma_k_exl3){0};
     const magma_arg runs = {f->scratch, f->runs};
+    // A split pause (stream): the first launches read the service's masked table, so they start at
+    // its first release, while the misses are read; those wait for the second and run from its list.
+    const int split = pause && exl3 && nt > 1 && f->st.token_split;
+    magma_k_exl3 held = X;
+    if (split) held.slots = (magma_arg){f->st.split_buf, 0};
+    const magma_arg late = {f->st.split_buf, f->st.split_list};
     // The experts by runs: EXL3's at any mode, their rows bit for bit one token's; IQ2_XS's in the fast
     // mode only, whose rows then depend in the rounding on how many of the step's tokens share an expert.
     const int by_runs = nt > 1 && (exl3 || (f->fast && (gate_up_by_runs(f, il) || down_by_runs(f, il))));
@@ -3465,7 +3551,9 @@ static int moe(magma_fwd *f, magma_batch *b, uint32_t il, const fwd_rows *r, mag
     if (pause && by_runs) magma_batch_beside(b);
     if ((pause && (shared_expert(f, b, L, F, hp->n_ff_shexp, nt, in, sg, su, sd, err, err_len) ||
                    magma_batch_await(b, f->st.fence, pause, err, err_len))) ||
-        (exl3 ? magma_k_exl3_step(b, &X, nt, eu, ids, runs, eg, ed, err, err_len)
+        (exl3 ? magma_k_exl3_step(b, &held, nt, eu, ids, runs, eg, ed, err, err_len) ||
+                    (split && (magma_batch_await(b, f->st.fence, pause + 1, err, err_len) ||
+                               magma_k_exl3_late(b, &X, nt, eu, late, eg, ed, err, err_len)))
               : experts_swiglu(b, f, il, nt, in, ids, by_runs ? &runs : NULL, eg, eu, err, err_len) ||
                     experts(b, f, il, MAGMA_PROJ_DOWN, nt, eg, ids, by_runs ? &runs : NULL, ed, err, err_len)) ||
         (!pause && shared_expert(f, b, L, F, hp->n_ff_shexp, nt, in, sg, su, sd, err, err_len)) ||
@@ -3694,14 +3782,15 @@ static int encode(magma_fwd *f, magma_batch *b, const uint32_t *tokens, uint32_t
 static void stream_arm(magma_fwd *f, uint32_t n_tok, int held) {
     if (!f->st.on) return;
     // The last forward's batch has ended, so no pause is in flight: a counter near its top starts
-    // over, after about 53 million tokens of 40 layers.
-    if (f->st.next > MAGMA_FENCE_MAX - 2 * f->m->hp.n_layer) {
+    // over, after about 35 million tokens of 40 layers.
+    if (f->st.next > MAGMA_FENCE_MAX - FENCE_STRIDE * f->m->hp.n_layer) {
         magma_fence_reset(f->st.fence);
         f->st.next = 0;
     }
     pthread_mutex_lock(&f->st.lock);
     f->st.token_ahead = n_tok > 1 ? f->st.ahead_wide : f->st.ahead;
-    f->st.ring[f->st.armed % STREAM_RING] = (stream_fwd){f->st.next, n_tok, f->st.token_ahead};
+    f->st.token_split = f->st.split > 0 && n_tok >= f->st.split;
+    f->st.ring[f->st.armed % STREAM_RING] = (stream_fwd){f->st.next, n_tok, f->st.token_ahead, f->st.token_split};
     f->st.armed++;
     if (!held) {
         f->st.opened = f->st.armed;
@@ -3726,7 +3815,8 @@ static void stream_end(magma_fwd *f, int rc) {
     if (!f->st.on) return;
     f->st.in_token = 0;
     f->st.token_ahead = 0;  // the service reads this forward's from ring
-    f->st.next += 2 * f->m->hp.n_layer;
+    f->st.token_split = 0;
+    f->st.next += FENCE_STRIDE * f->m->hp.n_layer;
     f->st.broken |= rc != 0;
 }
 
@@ -3810,7 +3900,7 @@ int magma_fwd_can_queue(const magma_fwd *f) {
     // the queued forward beside the ones it still serves.
     return q->on && !q->pending && !f->df && !f->mtp_w && !f->router_inputs && !f->profile &&
            q->next <= MAGMA_FENCE_MAX - 2 * QUEUE_VALUES &&
-           (!st->on || (st->next <= MAGMA_FENCE_MAX - 4 * f->m->hp.n_layer &&
+           (!st->on || (st->next <= MAGMA_FENCE_MAX - 2 * FENCE_STRIDE * f->m->hp.n_layer &&
                         st->armed - atomic_load(&st->done) < STREAM_RING - 1));
 }
 

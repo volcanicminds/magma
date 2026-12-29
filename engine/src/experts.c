@@ -881,9 +881,9 @@ int magma_experts_return(magma_experts *x, char *err, size_t err_len) {
     return rc == 1 ? 0 : -1;
 }
 
-int magma_experts_load(magma_experts *x, uint32_t il, const int32_t *ids, uint32_t n, char *err, size_t err_len) {
+int magma_experts_step(magma_experts *x, uint32_t il, const int32_t *ids, uint32_t n, magma_cache_miss *miss, char *err,
+                       size_t err_len) {
     if (refused_lent(x, err, err_len)) return -1;
-    magma_cache_miss miss[MAGMA_CACHE_MAX_STEP];
     const uint32_t n_miss = n <= MAGMA_CACHE_MAX_STEP ? magma_cache_step(&x->cache, il, ids, n, miss) : MAGMA_CACHE_BAD;
     if (n_miss == MAGMA_CACHE_BAD) {
         magma_errf(err, err_len, "expert cache: layer %u's step of %u experts is out of range or repeats one", il, n);
@@ -895,9 +895,20 @@ int magma_experts_load(magma_experts *x, uint32_t il, const int32_t *ids, uint32
             for (uint32_t j = 0; j < x->n_ahead; j++) x->load.used += ids[i] == x->ahead[j];
     }
     x->n_ahead = 0;
-    if (n_miss == 0) return 0;
-    x->load.waits++;
-    return read_misses(x, il, miss, n_miss, err, err_len) ? -1 : (int)n_miss;
+    if (n_miss > 0) x->load.waits++;
+    return (int)n_miss;
+}
+
+int magma_experts_read(magma_experts *x, uint32_t il, const magma_cache_miss *miss, uint32_t n_miss, char *err,
+                       size_t err_len) {
+    return read_misses(x, il, miss, n_miss, err, err_len);
+}
+
+int magma_experts_load(magma_experts *x, uint32_t il, const int32_t *ids, uint32_t n, char *err, size_t err_len) {
+    magma_cache_miss miss[MAGMA_CACHE_MAX_STEP];
+    const int n_miss = magma_experts_step(x, il, ids, n, miss, err, err_len);
+    if (n_miss <= 0) return n_miss;
+    return magma_experts_read(x, il, miss, (uint32_t)n_miss, err, err_len) ? -1 : n_miss;
 }
 
 int magma_experts_prefetch(magma_experts *x, uint32_t il, const int32_t *ids, uint32_t n, uint32_t max_new,

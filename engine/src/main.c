@@ -727,6 +727,10 @@ static const char *ple_opt;
 // the whole wait.
 static int pause_spin_set;
 static double pause_spin_s;
+// --pause-split <n>: the fewest tokens of a step whose EXL3 layers go on with the experts the cache
+// holds while a pause reads the others (magma_fwd_set_pause_split), 0 for never; -1 keeps the forward's
+// default.
+static int pause_split_opt = -1;
 // The KV cache's format (magma_fwd_new, magma_args_kv): --kv-q8 asks for 8 bits (qwen4exp only),
 // --kv-v4 for 8 bits with the values at 16 levels (4 bits), --kv-f16 for f16; with none (-1), kv_q8_pick
 // decides.
@@ -799,6 +803,12 @@ static void engine_close(engine *e) {
                     "step (%.1f%%), %llu read-aheads ended with the GPU waiting\n",
                     (unsigned long long)s.prefetched, s.prefetch_seconds, (unsigned long long)s.used,
                     100.0 * s.used / s.prefetched, (unsigned long long)magma_fwd_ahead_overran(e->f));
+        if (magma_fwd_pause_split(e->f) > 0) {
+            uint64_t waits, pairs;
+            magma_fwd_pause_split_stats(e->f, &waits, &pairs);
+            fprintf(stderr, "split pauses from %u tokens: %llu read with the GPU at work, %llu pairs after them\n",
+                    magma_fwd_pause_split(e->f), (unsigned long long)waits, (unsigned long long)pairs);
+        }
         uint64_t share[MAGMA_FWD_MAX_STEP + 1], layers, tokens, uses = 0, distinct = 0;
         magma_fwd_step_share(e->f, share, &layers, &tokens);
         for (uint32_t k = 1; k <= MAGMA_FWD_MAX_STEP; k++) {
@@ -1352,6 +1362,11 @@ static int engine_open(engine *e, const char *path, uint32_t n_ctx) {
                 else if (pause_spin_s < 0) fprintf(stderr, "the service thread spins for every pause's whole wait\n");
                 else fprintf(stderr, "the service thread spins from %.0f us before a pause\n", 1e6 * pause_spin_s);
             }
+            if (pause_split_opt >= 0) magma_fwd_set_pause_split(e->f, (uint32_t)pause_split_opt);
+            if (magma_fwd_pause_split(e->f) > 0)
+                fprintf(stderr, "split pauses: a step of %u tokens or more starts each layer of EXL3 experts on those "
+                                "the cache holds while its pause reads the others\n", magma_fwd_pause_split(e->f));
+            else if (pause_split_opt == 0) fprintf(stderr, "split pauses off\n");
             if (magma_fwd_streaming(e->f) && !magma_cache_holds_all(magma_experts_cache(e->x))) {
                 const uint32_t n = magma_fwd_ahead(e->f);
                 if (n == 0) fprintf(stderr, "read-ahead off\n");
@@ -6254,6 +6269,7 @@ static void use_engine_options(const magma_args *a) {
     no_ahead_fit_opt = magma_args_has(a, MAGMA_OPT_NO_AHEAD_FIT);
     if ((pause_spin_set = magma_args_has(a, MAGMA_OPT_PAUSE_SPIN)))
         pause_spin_s = a->v[MAGMA_OPT_PAUSE_SPIN].word ? -1.0 : 1e-6 * magma_args_num(a, MAGMA_OPT_PAUSE_SPIN);
+    if (magma_args_has(a, MAGMA_OPT_PAUSE_SPLIT)) pause_split_opt = (int)magma_args_num(a, MAGMA_OPT_PAUSE_SPLIT);
     kv_opt = magma_args_kv(a);
     fast_opt = magma_args_has(a, MAGMA_OPT_FAST);
     no_follow_opt = magma_args_has(a, MAGMA_OPT_NO_FOLLOW);

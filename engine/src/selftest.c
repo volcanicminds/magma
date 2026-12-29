@@ -1891,6 +1891,13 @@ static double now(void) {
 // 0.5, so c + 2 b differs by 1, a whole number of ulps at every magnitude c takes here.
 static float pause_b(uint32_t k, uint32_t i) { return 0.5f * (float)(k + 1) + (float)(i % 97); }
 
+// selftest_axpy's threads a threadgroup, and the threadgroups the CPU sets at pause k of test_pause's
+// last run for the dispatch after it, of the 16 that 4096 values take: none at every sixteenth
+// pause, where the dispatch must write nothing; never all of them, the grid as it stands when the
+// batch is encoded, and never as many as at the pause before.
+enum { AXPY_GROUP = 256 };
+static uint32_t pause_groups(uint32_t k) { return (7 * k) % 16; }
+
 // The CPU side of test_pause: at pause k it checks that c_k, written by the dispatch before the
 // pause, is complete, writes b's pattern k + 1 for the dispatch after it, and releases the GPU.
 typedef struct {
@@ -1899,6 +1906,7 @@ typedef struct {
     uint32_t n_pause;
     const float *a, *c;  // c_k at c + k n
     float *b;
+    uint32_t *grid;    // unless NULL, the threadgroups of the dispatch after each pause, written at it
     uint32_t n;
     size_t early;      // values of the c_k not yet written when their pause came
     int timed_out;
@@ -1920,6 +1928,7 @@ static void *pause_answer(void *arg) {
         const float *ck = P->c + (size_t)k * P->n;
         for (uint32_t i = 0; i < P->n; i++) P->early += ck[i] != P->a[i] + 2.0f * pause_b(k, i);
         for (uint32_t i = 0; i < P->n; i++) P->b[i] = pause_b(k + 1, i);
+        if (P->grid) P->grid[0] = pause_groups(k);
         magma_fence_release(P->fence, v + 1);
         P->t_last = now();
     }
@@ -1928,22 +1937,29 @@ static void *pause_answer(void *arg) {
 
 static magma_dispatch axpy(const uint32_t *n, const magma_arg *args) {
     return (magma_dispatch){.kernel = "selftest_axpy", .consts = n, .consts_len = sizeof *n, .args = args, .n_args = 3,
-                          .grid = {*n, 1, 1}, .group = {256, 1, 1}, .per_thread = 1};
+                          .grid = {*n, 1, 1}, .group = {AXPY_GROUP, 1, 1}, .per_thread = 1};
 }
 
 // One run of test_pause on n floats from a reset fence: for k below n_pause, c_k = a + 2 b, a
-// pause, d_k = c_k + 2 b, with a segment boundary before the pause when flush is set. Fills P and
-// the time from commit to end; 0, or -1 with the reason in err.
-static int pause_run(magma_gpu *gpu, magma_fence *fence, magma_buf *const buf[4], uint32_t n, uint32_t n_pause, int flush,
-                     pause_job *P, double *seconds, char *err, size_t err_len) {
+// pause, d_k = c_k + 2 b, with a segment boundary before the pause when flush is set. With grid,
+// three uint32_t, d_k's dispatch runs on the threadgroups the GPU finds there, which the CPU writes
+// at the pause (pause_groups), and the rest of d_k keeps its fill. Fills P and the time from commit
+// to end; 0, or -1 with the reason in err.
+static int pause_run(magma_gpu *gpu, magma_fence *fence, magma_buf *const buf[4], magma_buf *grid, uint32_t n,
+                     uint32_t n_pause, int flush, pause_job *P, double *seconds, char *err, size_t err_len) {
     float *a = magma_buf_ptr(buf[0]), *b = magma_buf_ptr(buf[1]), *c = magma_buf_ptr(buf[2]), *d = magma_buf_ptr(buf[3]);
     for (uint32_t i = 0; i < n; i++) {
         a[i] = (float)i * 0.37f - 1000.0f;
         b[i] = pause_b(0, i);
     }
     for (size_t i = 0; i < (size_t)n_pause * n; i++) c[i] = d[i] = -1.0f;  // never a + 2 b for these a and b
+    uint32_t *const groups = grid ? magma_buf_ptr(grid) : NULL;
+    if (groups) {
+        groups[0] = n / AXPY_GROUP;  // every value, which a grid read when the batch is encoded would run
+        groups[1] = groups[2] = 1;
+    }
     magma_fence_reset(fence);
-    *P = (pause_job){.fence = fence, .first = 1, .n_pause = n_pause, .a = a, .c = c, .b = b, .n = n};
+    *P = (pause_job){.fence = fence, .first = 1, .n_pause = n_pause, .a = a, .c = c, .b = b, .grid = groups, .n = n};
     pthread_t th;
     if (pthread_create(&th, NULL, pause_answer, P) != 0) {
         snprintf(err, err_len, "no thread");
@@ -1956,7 +1972,14 @@ static int pause_run(magma_gpu *gpu, magma_fence *fence, magma_buf *const buf[4]
         const uint64_t off = (uint64_t)k * n * sizeof(float);
         const magma_arg first[3] = {{buf[0], 0}, {buf[1], 0}, {buf[2], off}},
                       second[3] = {{buf[2], off}, {buf[1], 0}, {buf[3], off}};
-        const magma_dispatch d1 = axpy(&n, first), d2 = axpy(&n, second);
+        const magma_arg at_pause = {grid, 0};
+        const magma_dispatch d1 = axpy(&n, first);
+        magma_dispatch d2 = axpy(&n, second);
+        if (grid) {
+            d2.per_thread = 0;
+            d2.grid[0] = n / AXPY_GROUP;
+            d2.indirect = &at_pause;
+        }
         rc = magma_batch_add(bt, &d1, err, err_len) || (flush && magma_batch_flush(bt, err, err_len)) ||
              magma_batch_pause(bt, fence, P->first + 2 * k, err, err_len) || magma_batch_add(bt, &d2, err, err_len);
     }
@@ -1973,9 +1996,12 @@ static int pause_run(magma_gpu *gpu, magma_fence *fence, magma_buf *const buf[4]
 // after the pause reads: c_k and d_k against the CPU's values bit for bit, and d_k against the
 // planted c_k + 2 b of pattern k, which must differ everywhere. Once on 4M floats with the pause in
 // c's command buffer, once in the next one (magma_batch_flush in between); then 64 pauses on 4096
-// floats, small enough to stay in the GPU's caches from one dispatch to the next, timed. Last,
-// pauses at 0, below the released value and past MAGMA_FENCE_MAX are refused, and one just above is
-// taken.
+// floats, small enough to stay in the GPU's caches from one dispatch to the next, timed; then the
+// same 64 with the dispatch after each pause on a grid read from a buffer (magma_dispatch's
+// indirect) that the CPU writes at the pause, other threadgroups at every one: d_k must hold
+// c_k + 2 b on those and its fill beyond, which the grid as encoded and the grid of the pause before
+// both get wrong. Last, pauses at 0, below the released value and past MAGMA_FENCE_MAX are refused,
+// and one just above is taken.
 static int test_pause(void) {
     char err[512];
     magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
@@ -1987,28 +2013,42 @@ static int test_pause(void) {
     magma_fence *fence = magma_fence_new(gpu);
     magma_buf *buf[4];
     for (int i = 0; i < 4; i++) buf[i] = magma_buf_new(gpu, (size_t)big * sizeof(float));  // 64 x 4096 fit as well
-    int failed = !fence || !buf[0] || !buf[1] || !buf[2] || !buf[3];
+    magma_buf *grid = magma_buf_new(gpu, 3 * sizeof(uint32_t));
+    int failed = !fence || !buf[0] || !buf[1] || !buf[2] || !buf[3] || !grid;
     if (failed) printf("FAIL pause: out of memory\n");
-    static const char *const what[3] = {"in the same command buffer", "in the next command buffer",
-                                        "64 times on 4096 values"};
-    for (int run = 0; !failed && run < 3; run++) {
+    static const char *const what[4] = {"in the same command buffer", "in the next command buffer",
+                                        "64 times on 4096 values",
+                                        "64 times, each writing the grid of the dispatch after it"};
+    for (int run = 0; !failed && run < 4; run++) {
         const uint32_t n = run < 2 ? big : small, n_pause = run < 2 ? 1 : n_small;
+        const int gridded = run == 3;
         pause_job P;
         double seconds = 0;
-        const int rc = pause_run(gpu, fence, buf, n, n_pause, run == 1, &P, &seconds, err, sizeof err);
+        const int rc = pause_run(gpu, fence, buf, gridded ? grid : NULL, n, n_pause, run == 1, &P, &seconds, err,
+                                 sizeof err);
         const float *a = magma_buf_ptr(buf[0]), *c = magma_buf_ptr(buf[2]), *d = magma_buf_ptr(buf[3]);
-        size_t bad = 0, planted = 0;
-        for (uint32_t k = 0; k < n_pause; k++)
+        // planted: the values that tell the dispatch after a pause from one fed what stood before
+        // the pause, the old b or, when gridded, the old grid; told: the pauses with such a value.
+        size_t bad = 0, planted = 0, told = 0;
+        for (uint32_t k = 0; k < n_pause; k++) {
+            const uint32_t live = gridded ? AXPY_GROUP * pause_groups(k) : n,
+                           stale = !gridded ? n : k ? AXPY_GROUP * pause_groups(k - 1) : n;
+            size_t differ = 0;
             for (uint32_t i = 0; i < n; i++) {
                 const size_t j = (size_t)k * n + i;
-                bad += c[j] != a[i] + 2.0f * pause_b(k, i) || d[j] != c[j] + 2.0f * pause_b(k + 1, i);
-                planted += d[j] != c[j] + 2.0f * pause_b(k, i);
+                const float after = c[j] + 2.0f * pause_b(k + 1, i);
+                bad += c[j] != a[i] + 2.0f * pause_b(k, i) || d[j] != (i < live ? after : -1.0f);
+                differ += gridded ? d[j] != (i < stale ? after : -1.0f) : d[j] != c[j] + 2.0f * pause_b(k, i);
             }
+            planted += differ;
+            told += differ > 0;
+        }
         const size_t total = (size_t)n_pause * n;
-        const int fail = rc || P.timed_out || P.early || bad || planted != total;
+        const int fail = rc || P.timed_out || P.early || bad || (gridded ? told != n_pause : planted != total);
         printf("%s pause %s: %zu of %zu values written before a pause missing at it, %zu wrong after the batch; "
-               "the dispatch after a pause differs from the planted old input in %zu",
-               fail ? "FAIL" : "ok", what[run], P.early, total, bad, planted);
+               "the dispatch after a pause differs from the planted old %s in %zu",
+               fail ? "FAIL" : "ok", what[run], P.early, total, bad, gridded ? "grid" : "input", planted);
+        if (gridded) printf(", at %zu of %u pauses", told, n_pause);
         if (run == 2 && !fail)
             printf("; %.3f ms from commit to end, %.1f us per pause between the CPU seeing the first and releasing "
                    "the last", 1e3 * seconds, 1e6 * (P.t_last - P.t_first) / (n_pause - 1));
@@ -2017,7 +2057,7 @@ static int test_pause(void) {
         failed |= fail;
     }
     if (!failed) {
-        // The fence stands released at 2 n_small: the timed run's last pause, 2 n_small - 1, plus one.
+        // The fence stands released at 2 n_small: the last run's last pause, 2 n_small - 1, plus one.
         const uint32_t refused_at[3] = {0, 5, MAGMA_FENCE_MAX + 1u}, taken_at = 2 * n_small + 1;
         int refused = 0, taken = 0;
         for (int i = 0; i < 4; i++) {
@@ -2034,6 +2074,7 @@ static int test_pause(void) {
                "it, released ahead: %s\n", failed ? "FAIL" : "ok", refused, taken ? "yes" : "no");
     }
     for (int i = 0; i < 4; i++) magma_buf_free(buf[i]);
+    magma_buf_free(grid);
     magma_fence_free(fence);
     magma_gpu_close(gpu);
     return failed;

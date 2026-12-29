@@ -67,6 +67,14 @@ void magma_experts_fill_stats(const magma_experts *x, uint64_t *bytes, double *s
 // -1 with the reason in err; after a failed read the slot table may point at a slot not read, so
 // every later call is refused.
 int magma_experts_load(magma_experts *x, uint32_t il, const int32_t *ids, uint32_t n, char *err, size_t err_len);
+// magma_experts_load's two halves, for a caller with work to start between them: the step names the
+// misses (room for n) and points the slot table at their slots, not read yet, and returns their count
+// or -1; the read fills them, 0 or -1. Between the two nothing may read a miss's slot, on the GPU
+// either; the slots of the step's other experts stay as they were.
+int magma_experts_step(magma_experts *x, uint32_t il, const int32_t *ids, uint32_t n, magma_cache_miss *miss, char *err,
+                       size_t err_len);
+int magma_experts_read(magma_experts *x, uint32_t il, const magma_cache_miss *miss, uint32_t n_miss, char *err,
+                       size_t err_len);
 // Reads ahead the experts of a guess of layer il's next step (magma_cache_prefetch), at most max_new
 // of them, while the GPU may read layer keep_il's step keep, whose slots are left alone, as are the
 // slots of every other expert the GPU could read: the caller makes sure no other layer runs

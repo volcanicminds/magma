@@ -2967,6 +2967,43 @@ int magma_k_exl3_step(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, mag
                : 0;
 }
 
+int magma_k_exl3_late(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg xr, magma_arg late, magma_arg g,
+                      magma_arg y, char *err, size_t err_len) {
+    if (exl3_fits("exl3 late", m, n_tok, err, err_len)) return -1;
+    if (n_tok < 2 || n_tok > MAGMA_MATVEC_MAX_TOK || n_tok * m->n_used > MAGMA_MOE_IDS) {
+        snprintf(err, err_len, "exl3 late: %u tokens of %u experts", n_tok, m->n_used);
+        return -1;
+    }
+    const uint64_t n = (uint64_t)n_tok * m->n_used;
+    if (!fits(xr, (uint64_t)n_tok * m->n_embd * sizeof(float), "exl3 turned input", err, err_len) ||
+        !fits(late, magma_k_moe_runs_bytes(), "exl3 late runs", err, err_len) ||
+        !fits(g, n * m->n_ff * sizeof(float), "exl3 gate and up", err, err_len) ||
+        !fits(y, n * m->n_embd * sizeof(float), "exl3 output", err, err_len))
+        return -1;
+    const magma_arg entries = {late.buf, late.offset + sizeof(magma_moe_runs)};
+    const magma_arg gu[] = {m->gate, m->up, m->sv_gate, m->sv_up, m->su_down, xr, m->slots, g, late, entries};
+    const magma_arg down[] = {m->down, m->sv_down, g, m->slots, y, late, entries};
+    for (int d = 0; d < 2; d++) {
+        magma_kargs_exl3_id args = exl3_args(m, d);
+        args.cls = 0;
+        const magma_arg grid = {late.buf, late.offset + offsetof(magma_moe_runs, grid) +
+                                              (uint64_t)d * MAGMA_MOE_CLASSES * 3 * sizeof(uint32_t)};
+        const magma_dispatch k = {
+            .kernel = d ? "moe_exl3_down_r1" : "moe_exl3_gu_r1",
+            .consts = &args,
+            .consts_len = sizeof args,
+            .args = d ? down : gu,
+            .n_args = d ? 7 : 10,
+            .grid = {(uint32_t)args.nrows / MAGMA_EXL3_ROWS, n_tok * m->n_used, 1},
+            .group = {32, 8, 1},
+            .shmem = (d ? 1 : 2) * moe_run_width[0] * MAGMA_EXL3_ROWS * sizeof(float),
+            .indirect = &grid,
+        };
+        if (magma_batch_add(b, &k, err, err_len)) return -1;
+    }
+    return 0;
+}
+
 int magma_k_exl3_prompt(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg xr, magma_arg scratch,
                         magma_arg g, magma_arg y, char *err, size_t err_len) {
     if (exl3_fits("exl3 prompt", m, n_tok, err, err_len)) return -1;

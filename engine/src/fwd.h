@@ -91,7 +91,7 @@ void magma_fwd_free(magma_fwd *f);
 // Streaming: each MoE block pauses the GPU after its router and its shared expert
 // (magma_batch_publish after the router, magma_batch_await after the shared expert), and
 // a thread of the forward's own reads the layer's experts not cached into the cache
-// (magma_experts_load), then lets the GPU go on. The thread waits for each pause by polling the
+// (magma_experts_step, magma_experts_read), then lets the GPU go on. The thread waits for each pause by polling the
 // forward's fence, so it keeps a CPU core busy while a token runs, and sleeps between tokens. On
 // with a cache that does not hold every expert; turned on with one that does, it pauses without
 // reading, which prices the pauses alone. MoE blocks are then encoded only by magma_fwd_token, and
@@ -146,6 +146,19 @@ int magma_fwd_ahead_fit_check(const uint8_t header[MAGMA_AHEAD_FIT_HEADER], uint
 uint32_t magma_fwd_ahead(const magma_fwd *f);
 uint32_t magma_fwd_ahead_wide(const magma_fwd *f);
 uint64_t magma_fwd_ahead_overran(const magma_fwd *f);
+// A split pause, on by default while streaming: in a step of n tokens or more, a layer of EXL3
+// experts starts on those the cache held as soon as the service has named the missing ones, and
+// computes the missing ones after their reads; without it the GPU spins at the pause for the whole
+// read. The rows are the same bit for bit: a missed expert's are zeros until its own launches write
+// them. A split layer takes a second wait and two launches more, read or no read. 0 for none; 1 as
+// 2, since one token's kernels read no list. Call it after magma_fwd_stream, with no token in
+// flight.
+#define MAGMA_FWD_PAUSE_SPLIT_DEFAULT 2
+void magma_fwd_set_pause_split(magma_fwd *f, uint32_t n);
+uint32_t magma_fwd_pause_split(const magma_fwd *f);
+// The split pauses that read with the GPU at work and the pairs of a token and an expert they left
+// for after the reads, since magma_fwd_stream; read with no token in flight.
+void magma_fwd_pause_split_stats(const magma_fwd *f, uint64_t *waits, uint64_t *pairs);
 // How the service thread waits for a pause while streaming. With
 // a negative value, the default, it spins on the fence for the whole wait, a core's worth of CPU a
 // token. With 0 or more it sleeps until seconds before the time it expects the GPU to reach the

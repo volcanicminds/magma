@@ -115,6 +115,11 @@ const magma_opt_def magma_opts[MAGMA_OPT_COUNT] = {
                               "streaming's service thread sleeps until so long before each pause and spins from "
                               "there, less CPU for a slower step; unset or all, it spins for the whole wait",
                               NULL},
+    [MAGMA_OPT_PAUSE_SPLIT] = {"--pause-split", NULL, MAGMA_T_UINT, 1, ENGINE, 0, MAGMA_CACHE_MAX_STEP, 0, 0, NULL, NULL,
+                               DIAG, "<n>",
+                               "a step of n tokens or more starts each layer of EXL3 experts on those the cache "
+                               "holds while its pause reads the others, 0 never; unset, the forward's default of 2",
+                               NULL},
     [MAGMA_OPT_PAUSES] = {"--pauses", NULL, MAGMA_T_FLAG, 1, ENGINE, 0, 0, 0, 0, NULL, NULL, DIAG, NULL,
                           "the GPU pauses after every router even with every expert cached", NULL},
     [MAGMA_OPT_TOKEN_PREFILL] = {"--token-prefill", NULL, MAGMA_T_FLAG, 1, ENGINE, 0, 0, 0, 0, NULL, NULL, DIAG, NULL,

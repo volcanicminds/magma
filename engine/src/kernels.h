@@ -414,6 +414,12 @@ int magma_k_exl3_in(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, int h
 // with no slot.
 int magma_k_exl3_step(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg xr, magma_arg ids, magma_arg runs,
                       magma_arg g, magma_arg y, char *err, size_t err_len);
+// The pairs a step's first launches left as zeros, their experts' slots masked in the table those read
+// (m->slots here the whole table): late is a list the host wrote, magma_k_moe_runs' layout with class 0
+// alone filled, first 0 and both grids, an entry a pair. The one-pair kernels write the same g and y
+// as a run's, bit for bit; a count of 0 launches nothing.
+int magma_k_exl3_late(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg xr, magma_arg late, magma_arg g,
+                      magma_arg y, char *err, size_t err_len);
 // The same products of a prompt's batch over magma_k_matmul_id_map's grouping in scratch: xr and g
 // halves, the rows of an expert with no slot unwritten.
 int magma_k_exl3_prompt(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg xr, magma_arg scratch,

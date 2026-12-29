@@ -98,9 +98,9 @@ typedef struct {
     uint32_t group[3];  // threads per threadgroup
     int per_thread;
     uint32_t shmem;     // bytes
-    // When set, the threadgroups are the three uint32_t there as the GPU finds them, written by an
-    // earlier dispatch (one of them zero: nothing runs); grid is then the most they can be, which a
-    // timed dispatch is listed under.
+    // When set, the threadgroups are the three uint32_t there as the GPU finds them when the launch
+    // starts, written by an earlier dispatch or by the host at a pause before it (one of them zero:
+    // nothing runs); grid is then the most they can be, which a timed dispatch is listed under.
     const magma_arg *indirect;
 } magma_dispatch;
 
