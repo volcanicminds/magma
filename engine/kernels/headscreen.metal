@@ -25,7 +25,9 @@ kernel void headscreen_turn(
         ushort tid [[thread_position_in_threadgroup]],
         ushort lane [[thread_index_in_simdgroup]],
         ushort sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float part[3][8];
+    // A row a sum: thread 0 may still read one when a faster simdgroup writes the next, with no
+    // barrier between the two.
+    threadgroup float part[4][8];
     q += t*MAGMA_HS_DIM;
     float base = 0, nn = 0;
     for (int i = tid; i < MAGMA_HS_DIM; i += HS_THREADS) {
@@ -97,11 +99,11 @@ kernel void headscreen_turn(
         const uint word = w | simd_shuffle_xor(w, 2);
         if ((tid & 3) == 0) out[t].planes[b][tid >> 2] = word;
     }
-    if (lane == 0) part[0][sg] = float(sum);
+    if (lane == 0) part[3][sg] = float(sum);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid != 0) return;
     float all = 0;
-    for (int s = 0; s < 8; ++s) all += part[0][s];
+    for (int s = 0; s < 8; ++s) all += part[3][s];
     out[t].step2 = 2*step;
     out[t].sum = all*step;
     out[t].base = base;
