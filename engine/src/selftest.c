@@ -4721,6 +4721,147 @@ static int test_sample_scan(void) {
     return report(differ == 0, what);
 }
 
+// The penalties (magma_penalties) against llama.cpp's rule written out: its window counted afresh and
+// its arithmetic on a copy of every logit, then the same chain without penalties. The sampler reads
+// logits whose places past the best MAGMA_PEN_TOP hold less than their value, as the screened head
+// leaves them when magma_pen_top asks for those alone, and asks for the whole ones. Texts of few
+// tokens, so many of the best are penalised; sets with every logit below 0 and with the best on both
+// sides of it, where the repeat penalty multiplies. Each step draws three ways: the plain draw, the
+// one by shared noise, and the one under a mask on whole logits (the grammar's resample).
+typedef struct {
+    float *held;
+    const float *exact;
+    uint32_t n, calls;
+} pen_head;
+
+static void pen_whole(void *ctx) {
+    pen_head *h = ctx;
+    memcpy(h->held, h->exact, h->n * sizeof *h->held);
+    h->calls++;
+}
+
+static int pen_mask(void *ctx, uint32_t id) {
+    (void)ctx;
+    return id % 3 != 1;
+}
+
+// exact as the head hands it over: screened, the best MAGMA_PEN_TOP as they are and the others lower.
+static void pen_held(float *held, const float *exact, uint32_t n, int screened) {
+    memcpy(held, exact, n * sizeof *held);
+    if (!screened) return;
+    float val[MAGMA_PEN_TOP];
+    uint32_t id[MAGMA_PEN_TOP];
+    magma_top_scan(exact, n, 0, MAGMA_PEN_TOP, 0, val, id);
+    for (uint32_t i = 0; i < n; i++)
+        if (exact[i] < val[MAGMA_PEN_TOP - 1]) held[i] -= 1.0f;
+}
+
+static int test_penalties(void) {
+    enum { VOCAB = 3000, TOKENS = 400, STEPS = 120, MILD = 4 };
+    static const struct {
+        magma_sampling smp;
+        float repeat, freq, present;
+        uint32_t last_n;
+        float lower;  // every logit lowered by this much
+    } set[] = {
+        // the first MILD: penalties as they are used, which must seldom ask for every logit
+        {{.temp = 0.7f, .top_p = 0.8f, .top_k = 20}, 1.0f, 0.0f, 1.5f, 64, 0.0f},
+        {{.temp = 1.0f, .top_p = 1.0f, .top_k = 20}, 1.0f, 0.5f, 0.0f, 64, 0.0f},
+        {{.temp = 1.0f, .top_p = 0.95f, .top_k = 20}, 1.3f, 0.0f, 0.0f, 64, 16.0f},  // every logit below 0
+        {{.temp = 0.8f, .top_p = 0.95f, .top_k = 20}, 1.2f, 0.1f, 0.0f, 64, 6.0f},   // the best on both sides of 0
+        {{.temp = 1.0f, .top_p = 0.95f, .min_p = 0.05f, .top_k = 40}, 1.3f, 0.1f, 0.4f, 200, 0.0f},
+        {{.temp = 0.0f, .top_p = 0.95f, .top_k = 20}, 1.0f, 0.0f, 2.0f, 16, 0.0f},
+        {{.temp = 1.0f, .top_p = 0.95f, .top_k = 20}, 1.0f, 0.0f, 9.0f, 300, 0.0f},
+        {{.temp = 1.0f, .top_p = 0.95f, .top_k = 20}, 0.8f, 0.0f, -1.0f, 64, 0.0f},
+        {{.temp = 1.0f, .top_p = 0.95f, .top_k = 50}, 1.0f, 0.0f, 1.5f, 64, 0.0f},  // past MAGMA_PEN_K_MAX
+        {{.temp = 1.0f, .top_p = 0.95f, .top_k = 0}, 1.0f, 0.0f, 1.5f, 64, 0.0f},
+    };
+    static float exact[VOCAB], held[VOCAB], by_rule[VOCAB];
+    static uint32_t count[VOCAB], met[VOCAB], text[TOKENS + STEPS];
+    static magma_cand cand[2 * VOCAB];
+    magma_mt g;
+    magma_mt_seed(&g, 29u);
+    uint32_t picks = 0, differ = 0, steps = 0, off_by_one = 0, unlike = 0, calls = 0, shortlists = 0, mild_calls = 0, mild = 0;
+    for (uint32_t k = 0; k < sizeof set / sizeof set[0]; k++) {
+        pen_head head = {held, exact, VOCAB, 0};
+        magma_penalties p = {set[k].repeat, set[k].freq, set[k].present, set[k].last_n, count, pen_whole, &head};
+        magma_sampling with = set[k].smp;
+        with.pen = &p;
+        // as the server asks the head: the best alone at temperature 0, else top-k's
+        const uint32_t top = set[k].smp.temp <= 0 ? 1 : set[k].smp.top_k > 0 ? (uint32_t)set[k].smp.top_k : 0;
+        const int screened = magma_pen_top(&p, top) != 0;
+        memset(count, 0, sizeof count);
+        for (uint32_t i = 0; i < TOKENS; i++) {
+            text[i] = magma_mt_next(&g) % 150;
+            magma_pen_add(&p, text, i + 1);
+        }
+        for (uint32_t n = TOKENS; n < TOKENS + STEPS; n++) {
+            for (uint32_t i = 0; i < VOCAB; i++) {
+                const uint32_t r = magma_mt_next(&g);
+                exact[i] = (float)((r & 255) + (r >> 8 & 255) + (r >> 16 & 255) + (r >> 24)) / 64.0f - (i < 150 ? 5.0f : 8.0f) -
+                           set[k].lower;
+            }
+            uint32_t want[2], want_noise = 0, want_mask = 0;  // the rule's pick, and with a window one token short
+            for (uint32_t w = 0; w < 2; w++) {
+                memset(met, 0, sizeof met);
+                for (uint32_t t = n - set[k].last_n + w; t < n; t++) met[text[t]]++;
+                for (uint32_t i = 0; i < VOCAB; i++) {
+                    float l = exact[i];
+                    if (met[i]) {
+                        if (l <= 0) l *= set[k].repeat;
+                        else l /= set[k].repeat;
+                        l -= (float)met[i] * set[k].freq + (float)(met[i] > 0) * set[k].present;
+                    }
+                    by_rule[i] = l;
+                }
+                magma_mt a;
+                magma_mt_seed(&a, 1000u + n);
+                want[w] = magma_sample(&set[k].smp, &a, by_rule, VOCAB, allow_all, NULL, cand);
+                if (w) continue;
+                want_noise = magma_sample_noise(&set[k].smp, 31, n, by_rule, VOCAB, allow_all, NULL, cand);
+                magma_mt_seed(&a, 1000u + n);
+                want_mask = magma_sample(&set[k].smp, &a, by_rule, VOCAB, pen_mask, NULL, cand);
+            }
+            magma_mt b;
+            magma_mt_seed(&b, 1000u + n);
+            pen_held(held, exact, VOCAB, screened);
+            const uint32_t got = magma_sample(&with, &b, held, VOCAB, NULL, NULL, cand);
+            pen_held(held, exact, VOCAB, screened);
+            const uint32_t got_noise = magma_sample_noise(&with, 31, n, held, VOCAB, NULL, NULL, cand);
+            magma_mt_seed(&b, 1000u + n);
+            const uint32_t got_mask = magma_sample(&with, &b, exact, VOCAB, pen_mask, NULL, cand);
+            magma_mt_seed(&b, 1000u + n);
+            unlike += magma_sample(&set[k].smp, &b, exact, VOCAB, NULL, NULL, cand) != want[0];
+            steps++;
+            picks += 3;
+            differ += (got != want[0]) + (got_noise != want_noise) + (got_mask != want_mask);
+            off_by_one += want[1] != want[0];
+            text[n] = n % 3 ? magma_mt_next(&g) % 150 : got;
+            magma_pen_add(&p, text, n + 1);
+        }
+        calls += head.calls;
+        if (screened) shortlists += 2 * STEPS;
+        if (k < MILD) mild_calls += head.calls, mild += 2 * STEPS;
+        if (k < MILD && !screened) differ++;  // the mild sets are there for the screened head
+    }
+    char what[260];
+    snprintf(what, sizeof what,
+             "sampler: penalties, %u of %u picks llama.cpp's; %u of %u steps differ without them, %u with a window one short; "
+             "every logit asked for at %u of %u screened draws, %u of %u under mild penalties",
+             picks - differ, picks, unlike, steps, off_by_one, calls, shortlists, mild_calls, mild);
+    int failed = report(differ == 0 && unlike > steps / 4 && off_by_one > 0 && calls > 0 && calls < shortlists / 2 &&
+                            mild_calls * 20 <= mild,
+                        what);
+    const magma_penalties none = {1.0f, 0.0f, 0.0f, 64, count, NULL, NULL}, no_window = {1.0f, 0.0f, 1.5f, 0, count, NULL, NULL},
+                          lowers = {1.1f, 0.2f, 1.5f, 64, count, NULL, NULL}, raises = {1.0f, 0.0f, -0.5f, 64, count, NULL, NULL};
+    failed |= report(!magma_pen_on(&none) && !magma_pen_on(&no_window) && magma_pen_on(&lowers),
+                     "sampler: penalties of 1, 0 and 0, or over no token, are off");
+    return failed | report(magma_pen_top(&lowers, 1) == MAGMA_PEN_TOP && magma_pen_top(&lowers, MAGMA_PEN_K_MAX) == MAGMA_PEN_TOP &&
+                               magma_pen_top(&lowers, MAGMA_PEN_K_MAX + 1) == 0 && magma_pen_top(&lowers, 0) == 0 &&
+                               magma_pen_top(&lowers, UINT32_MAX) == 0 && magma_pen_top(&raises, 20) == 0,
+                           "sampler: penalties look among the best 64 up to a top-k of 40, and among all when they can raise a logit");
+}
+
 // The draw by noise (magma_sample_noise) and the drafter's pick with the same one: the tokens must
 // come out as often as the target's probabilities say, and two positions apart from each other.
 static int test_shared_draw(void) {
@@ -6125,6 +6266,7 @@ int magma_selftest(void) {
     failed |= test_draft();
     failed |= test_top_scan();
     failed |= test_sample_scan();
+    failed |= test_penalties();
     failed |= test_gguf();
     failed |= test_tokenizer();
     failed |= test_plain_text();

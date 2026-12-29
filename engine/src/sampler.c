@@ -146,6 +146,28 @@ uint32_t magma_top_scan(const float *x, uint32_t len, uint32_t base, uint32_t k,
     return n;
 }
 
+int magma_pen_on(const magma_penalties *p) {
+    return p->last_n > 0 && (p->repeat != 1.0f || p->freq != 0.0f || p->present != 0.0f);
+}
+
+int magma_pen_raises(const magma_penalties *p) { return p->repeat < 1.0f || p->freq < 0.0f || p->present < 0.0f; }
+
+uint32_t magma_pen_top(const magma_penalties *p, uint32_t k) {
+    return k > 0 && k <= MAGMA_PEN_K_MAX && !magma_pen_raises(p) ? MAGMA_PEN_TOP : 0;
+}
+
+void magma_pen_add(const magma_penalties *p, const uint32_t *tokens, size_t n) {
+    p->count[tokens[n - 1]]++;
+    if (n > p->last_n) p->count[tokens[n - 1 - p->last_n]]--;
+}
+
+static float penalised(const magma_penalties *p, uint32_t id, float logit) {
+    const uint32_t k = p->count[id];
+    if (!k) return logit;
+    logit = logit <= 0.0f ? logit * p->repeat : logit / p->repeat;
+    return logit - ((float)k * p->freq + p->present);
+}
+
 // The candidates a draw chooses among, into c by falling logit, their logits over the temperature
 // (as they are at temperature 0 or below, which leaves the first alone). How many.
 static uint32_t survivors(const magma_sampling *s, const float *logits, uint32_t n_vocab, magma_allow_fn allow,
@@ -155,14 +177,32 @@ static uint32_t survivors(const magma_sampling *s, const float *logits, uint32_t
     uint32_t k = s->top_k > 0 ? (uint32_t)s->top_k : UINT32_MAX;
     if (s->temp <= 0.0f) k = 1;
     uint32_t n = 0;
-    if (!allow && k <= SCAN_TOP_MAX && k <= n_vocab) {
+    const magma_penalties *const pen = s->pen && magma_pen_on(s->pen) ? s->pen : NULL;
+    int found = 0;
+    if (pen && !allow && magma_pen_top(pen, k) && n_vocab > MAGMA_PEN_TOP) {
+        // The k best after the penalties are among the best MAGMA_PEN_TOP before them as long as the
+        // k-th stays above the last of those: every other token was below it, and none rises. A
+        // screened head's list can miss a token near its last place (magma_headscreen_eps): the miss
+        // counts only when the k-th falls that low.
+        float val[MAGMA_PEN_TOP];
+        uint32_t id[MAGMA_PEN_TOP];
+        n = magma_top_scan(logits, n_vocab, 0, MAGMA_PEN_TOP, 0, val, id);
+        for (uint32_t i = 0; i < n; i++) c[i] = (magma_cand){id[i], penalised(pen, id[i], val[i])};
+        qsort(c, n, sizeof *c, cmp_cand);
+        found = c[k - 1].logit > val[n - 1];
+        n = found ? k : 0;
+        if (!found && pen->whole) pen->whole(pen->whole_ctx);
+    }
+    if (found) {
+        // c holds them
+    } else if (!pen && !allow && k <= SCAN_TOP_MAX && k <= n_vocab) {
         float val[SCAN_TOP_MAX];
         uint32_t id[SCAN_TOP_MAX];
         n = magma_top_scan(logits, n_vocab, 0, k, 0, val, id);
         for (uint32_t i = 0; i < n; i++) c[i] = (magma_cand){id[i], val[i]};
     } else {
         for (uint32_t id = 0; id < n_vocab; id++)
-            if (!allow || allow(allow_ctx, id)) c[n++] = (magma_cand){id, logits[id]};
+            if (!allow || allow(allow_ctx, id)) c[n++] = (magma_cand){id, pen ? penalised(pen, id, logits[id]) : logits[id]};
         if (k > n) k = n;
         if (k > 1 && k >= n / SORT_ALL_SHARE) magma_cand_sort(c, n, c + n_vocab);
         else top_k(c, n, k);

@@ -161,6 +161,7 @@ typedef struct {
     uint32_t *cache;  // the tokens the forward holds, at positions 0 to n_cache - 1
     size_t n_cache, cap_cache;
     magma_cand *cand;          // magma_sample's scratch
+    uint32_t *seen;            // the penalties' counts of the request at hand
     uint8_t *mask;           // the tokens the grammar allows, when resampling
     int64_t preserved[4];    // <tool_call>, </tool_call>, <think>, </think>: their text stays in the reply
     uint32_t think;          // the reasoning budget's start tag
@@ -361,6 +362,7 @@ static int allow_one(void *ctx, uint32_t id) { return id == *(const uint32_t *)c
 
 typedef struct {
     magma_sampling smp;
+    magma_penalties pen;  // smp's, its counts the server's
     int64_t n_predict;  // -1: until the context ends
     int32_t budget;
     uint32_t seed;
@@ -425,14 +427,13 @@ int magma_serve_sampling(const magma_serve_opt *o, const magma_chat_template *t,
 // do and this engine does not is refused, so no result silently differs.
 static int read_req(const server *s, const magma_json *body, req *q, char *err, size_t err_len) {
     const magma_serve_opt *o = s->o;
-    *q = (req){o->sampling, -1, o->reasoning_budget, SEED_RANDOM, 0, 0, 1, 1, o->reasoning_budget_message,
+    *q = (req){o->sampling, {1.0f, 0.0f, 0.0f, 64, NULL, NULL, NULL}, -1, o->reasoning_budget, SEED_RANDOM, 0, 0, 1, 1, o->reasoning_budget_message,
                o->reasoning_budget_message ? strlen(o->reasoning_budget_message) : 0};
     static const struct {
         const char *key;
         double neutral;
-    } neutral[] = {{"presence_penalty", 0}, {"frequency_penalty", 0}, {"repeat_penalty", 1}, {"typical_p", 1},
-                   {"top_n_sigma", -1},     {"mirostat", 0},          {"dry_multiplier", 0}, {"xtc_probability", 0},
-                   {"n_probs", 0},          {"n_indent", 0},          {"t_max_predict_ms", 0}, {"n", 1}};
+    } neutral[] = {{"typical_p", 1}, {"top_n_sigma", -1}, {"mirostat", 0},         {"dry_multiplier", 0}, {"xtc_probability", 0},
+                   {"n_probs", 0},   {"n_indent", 0},     {"t_max_predict_ms", 0}, {"n", 1}};
     for (size_t i = 0; i < sizeof neutral / sizeof *neutral; i++) {
         const magma_json *v = field(body, neutral[i].key);
         if (v && (!is_num(v) || num(v) != neutral[i].neutral)) return refuse(err, err_len, neutral[i].key);
@@ -467,6 +468,23 @@ static int read_req(const server *s, const magma_json *body, req *q, char *err, 
     if ((v = field(body, "add_generation_prompt")) && !(v->type == MAGMA_J_BOOL && v->b))
         return magma_errf(err, err_len, "add_generation_prompt false is not supported by this engine"), -1;
     if (magma_serve_sampling(o, &s->chat, body, &q->smp, err, err_len)) return -1;
+    // llama-server's penalties; repetition_penalty, the name other servers give repeat_penalty, is
+    // read as it (over the last repeat_last_n tokens too), and gives way to it when both are sent
+    if (read_float(body, "repetition_penalty", &q->pen.repeat, err, err_len) ||
+        read_float(body, "repeat_penalty", &q->pen.repeat, err, err_len) ||
+        read_float(body, "frequency_penalty", &q->pen.freq, err, err_len) ||
+        read_float(body, "presence_penalty", &q->pen.present, err, err_len))
+        return -1;
+    if (!isfinite(q->pen.repeat) || q->pen.repeat <= 0.0f || !isfinite(1.0f / q->pen.repeat))
+        return magma_errf(err, err_len, "'%s' must be finite and above 0",
+                          field(body, "repeat_penalty") ? "repeat_penalty" : "repetition_penalty"), -1;
+    if (!isfinite(q->pen.freq) || !isfinite(q->pen.present))
+        return magma_errf(err, err_len, "'frequency_penalty' and 'presence_penalty' must be finite"), -1;
+    if ((v = field(body, "repeat_last_n"))) {
+        if (v->type != MAGMA_J_INT || v->i < 0 || v->i > INT32_MAX)
+            return magma_errf(err, err_len, "'repeat_last_n' must be an integer from 0"), -1;
+        q->pen.last_n = (uint32_t)v->i;
+    }
     // llama-server's n_predict with its aliases; 0 (evaluate the prompt only) is not served
     static const char *const predict[] = {"n_predict", "max_completion_tokens", "max_tokens"};
     for (size_t i = 0; i < sizeof predict / sizeof *predict; i++)
@@ -1134,8 +1152,18 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
     }
     s->sys_pos = 0;
     s->ck_new = 0;
-    // The sampler's first cut (magma_sample): the best token at temperature 0, else top-k's.
-    s->drv->top(s->drv->ctx, q.smp.temp <= 0 ? 1 : q.smp.top_k > 0 ? (uint32_t)q.smp.top_k : 0);
+    // The sampler's first cut (magma_sample): the best token at temperature 0, else top-k's. Penalties
+    // look among more, and past them when they push too many down; every logit when they raise some.
+    uint32_t top = q.smp.temp <= 0 ? 1 : q.smp.top_k > 0 ? (uint32_t)q.smp.top_k : 0;
+    if (magma_pen_on(&q.pen)) {
+        top = magma_pen_top(&q.pen, top);
+        memset(s->seen, 0, s->n_vocab * sizeof *s->seen);
+        q.pen.count = s->seen;
+        q.pen.whole = s->drv->whole;
+        q.pen.whole_ctx = s->drv->ctx;
+        q.smp.pen = &q.pen;
+    }
+    s->drv->top(s->drv->ctx, top);
     const size_t cut[3] = {sys_at, save_at, n_ids};
     for (int run = 0; run < 3; run++) {
         const size_t from = run ? cut[run - 1] : start, to = cut[run];
@@ -1195,6 +1223,7 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
         if (magma_http_sse_begin(r)) goto gone;
         streaming = 1;
     }
+    for (size_t i = 0; q.smp.pen && i < n_ids; i++) magma_pen_add(&q.pen, ids, i + 1);
     size_t pos = n_ids;  // where the next token goes
     int64_t last = -1;   // the pick not yet fed, for a forward queued ahead (magma_serve_driver's settle)
     for (;;) {
@@ -1296,6 +1325,7 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
             fail = "out of memory";
             goto failed;
         }
+        if (q.smp.pen) magma_pen_add(&q.pen, s->cache, s->n_cache);
         pos++;
         last = -1;
         thermal_follow(&thermal, a.n_gen);
@@ -1785,7 +1815,8 @@ int magma_serve(const magma_serve_opt *o, const magma_gguf *g, magma_fwd *f, con
     s.ck = magma_fwd_checkpoint_new(f);
     s.cand = malloc((size_t)s.n_vocab * 2 * sizeof *s.cand);  // magma_sample's two halves
     s.mask = malloc(s.n_vocab);
-    if (!s.ck || !s.cand || !s.mask) {
+    s.seen = malloc((size_t)s.n_vocab * sizeof *s.seen);
+    if (!s.ck || !s.cand || !s.mask || !s.seen) {
         fprintf(stderr, "out of memory\n");
         goto out;
     }
@@ -1869,6 +1900,7 @@ out:
     if (s.has_held) magma_http_done(&s.held);
     magma_http_close(&srv);
     free(s.mask);
+    free(s.seen);
     free(s.cand);
     free(s.cache);
     magma_fwd_checkpoint_free(s.ck);

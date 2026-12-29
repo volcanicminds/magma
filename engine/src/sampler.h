@@ -1,6 +1,6 @@
 // Token sampling as llama-server does it for Ornith (common/sampling.cpp and
-// src/llama-sampler.cpp of the reference build): the chain top-k, top-p, min-p, temperature and
-// a draw, with std::mt19937 and libc++'s uniform_real_distribution<double>, and the reasoning
+// src/llama-sampler.cpp of the reference build): the chain penalties, top-k, top-p, min-p,
+// temperature and a draw, with std::mt19937 and libc++'s uniform_real_distribution<double>, and the reasoning
 // budget (common/reasoning-budget.cpp), which forces the end of a reasoning that reaches it.
 #pragma once
 
@@ -18,9 +18,37 @@ uint32_t magma_mt_next(magma_mt *m);
 // uniform_real_distribution<double>(0, 1) of libc++: two draws, (a + b * 2^32) / 2^64.
 double magma_mt_uniform(magma_mt *m);
 
+// llama.cpp's penalties on the tokens met last, the prompt's included: the logit of each is divided
+// by repeat (multiplied when 0 or below), then lowered by freq for every time it was met and by
+// present once. They come before every other sampler.
+typedef struct {
+    float repeat, freq, present;  // 1, 0 and 0 change nothing
+    uint32_t last_n;              // how many tokens back they look; 0: none
+    uint32_t *count;              // [n_vocab], how often each token stands among those
+    // Where only the MAGMA_PEN_TOP best logits are exact and the others exact or lower: makes them
+    // all exact, called when the penalties leave too few of the best. NULL when they always are.
+    void (*whole)(void *ctx);
+    void *whole_ctx;
+} magma_penalties;
+
+#define MAGMA_PEN_TOP 64
+// The largest top-k that looks among the best MAGMA_PEN_TOP alone: above it too few of them may be
+// pushed down before every logit is asked for, a product of the whole head on the CPU.
+#define MAGMA_PEN_K_MAX 40
+
+// Whether p changes any logit, and whether it can raise one.
+int magma_pen_on(const magma_penalties *p);
+int magma_pen_raises(const magma_penalties *p);
+// How many of the best logits a head has to give exact, the others exact or lower, for the sampler to
+// find the k best under p (k 0 or UINT32_MAX: every token): MAGMA_PEN_TOP, or 0 for every logit.
+uint32_t magma_pen_top(const magma_penalties *p, uint32_t k);
+// Brings p's counts up to tokens[0..n), its last one new since the call before.
+void magma_pen_add(const magma_penalties *p, const uint32_t *tokens, size_t n);
+
 typedef struct {
     float temp, top_p, min_p;
-    int32_t top_k;  // 0 or less: every token
+    int32_t top_k;               // 0 or less: every token
+    const magma_penalties *pen;  // NULL: none
 } magma_sampling;
 
 // One candidate: a token and its logit.
@@ -36,7 +64,8 @@ typedef struct {
 // at least one token must be allowed. cand holds 2 * n_vocab entries of scratch: the second half
 // is the whole sort's, taken when top-k keeps a large share of the tokens or all of them. Without
 // allow and with a small top-k (temperature 0 included) the logits are scanned in place
-// (magma_top_scan), the same candidates in the same order, NaN logits aside.
+// (magma_top_scan), the same candidates in the same order, NaN logits aside. The penalties come first, on
+// every logit.
 typedef int (*magma_allow_fn)(void *ctx, uint32_t id);
 uint32_t magma_sample(const magma_sampling *s, magma_mt *rng, const float *logits, uint32_t n_vocab, magma_allow_fn allow,
                     void *allow_ctx, magma_cand *cand);
