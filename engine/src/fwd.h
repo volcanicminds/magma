@@ -150,8 +150,9 @@ uint64_t magma_fwd_ahead_overran(const magma_fwd *f);
 // experts starts on those the cache held as soon as the service has named the missing ones, and
 // computes the missing ones after their reads; without it the GPU spins at the pause for the whole
 // read. The rows are the same bit for bit: a missed expert's are zeros until its own launches write
-// them. A split layer takes a second wait and two launches more, read or no read. 0 for none; 1 as
-// 2, since one token's kernels read no list. Call it after magma_fwd_stream, with no token in
+// them. A split layer takes a second wait and two launches more, read or no read. Timed on an M1 Pro
+// at a budget of 10.4 to 10.5 GB: 2% less time a token at 8K, 4% to 7% at 128K and 256K. 0 for none;
+// 1 as 2, since one token's kernels read no list. Call it after magma_fwd_stream, with no token in
 // flight.
 #define MAGMA_FWD_PAUSE_SPLIT_DEFAULT 2
 void magma_fwd_set_pause_split(magma_fwd *f, uint32_t n);
