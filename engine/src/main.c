@@ -6445,16 +6445,13 @@ static int run_command(const magma_args *a, const char *argv0) {
     case MAGMA_CMD_WIZARD:
         return magma_wizard(n ? P[0] : MAGMA_WIZARD_FILE, argv0, profile_path, stdin, stdout);
     case MAGMA_CMD_HELP:
-        if (n == 0) {
-            magma_help(stdout, -1);
+        if (n == 0 || strcmp(P[0], "all") == 0) {
+            magma_help(stdout, n ? MAGMA_HELP_ALL : MAGMA_HELP_OVERVIEW);
             return 0;
         }
-        for (int c = 0; c < MAGMA_CMD_COUNT; c++)
-            if (strcmp(P[0], magma_cmds[c].name) == 0) {
-                magma_help(stdout, c);
-                return 0;
-            }
-        break;
+        if (magma_cmd_find(P[0]) == MAGMA_CMD_COUNT) break;
+        magma_help(stdout, magma_cmd_find(P[0]));
+        return 0;
     case MAGMA_CMD_PROFILE:
         if (n == 1 && access(magma_profile_default(), F_OK) != 0) {
             char err[512];
@@ -6613,7 +6610,7 @@ static int dispatch(int argc, char **argv) {
     int rc = 2;
     if (parsed == 1) {
         fprintf(stderr, MAGMA_ABOUT "\n");
-        magma_help(stderr, -1);
+        magma_help(stderr, MAGMA_HELP_OVERVIEW);
     } else if (parsed == 0) {
         rc = run_command(&a, argv[0]);
     }

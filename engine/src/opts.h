@@ -283,8 +283,13 @@ void magma_args_sampling(const magma_args *a, magma_sampling *on, magma_sampling
 // values at q4_0's 16 levels (--kv-v4), 0 at f16, -1 none (magma_fwd_kv_q8_default).
 int magma_args_kv(const magma_args *a);
 
-// The help: the overview with every command (cmd < 0), or one command's arguments and options.
+// The help: one command's arguments and options, or with one of the two below the everyday commands
+// by section, a line each, or every command with its arguments.
+#define MAGMA_HELP_OVERVIEW (-1)
+#define MAGMA_HELP_ALL (-2)
 void magma_help(FILE *out, int cmd);
+// The command of a name ("list" is ls), MAGMA_CMD_COUNT for none.
+magma_cmd magma_cmd_find(const char *name);
 // Every option the command takes with its value in effect, one "name value" line each (flags on
 // or off, unset values "unset"), after the command and its arguments: what --print-settings shows.
 void magma_args_print(FILE *out, const magma_args *a);
