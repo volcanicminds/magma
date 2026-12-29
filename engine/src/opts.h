@@ -131,6 +131,7 @@ typedef enum {
     MAGMA_OPT_WHOLE_KV,
     MAGMA_OPT_DFLASH_SWEEP,
     MAGMA_OPT_DFLASH_ROWS,
+    MAGMA_OPT_DRAFT_RANGES,
     MAGMA_OPT_FORCE,
     // kl's, speed's and replay's.
     MAGMA_OPT_REFERENCE,

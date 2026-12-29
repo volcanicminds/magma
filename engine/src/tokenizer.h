@@ -51,6 +51,12 @@ typedef struct {
 // text. A text with no special token's text in its spans gives the same ids. plain may be NULL.
 int magma_tok_encode_plain(const magma_tokenizer *t, const uint8_t *text, size_t len, const magma_plain_spans *plain,
                          int add_special, uint32_t **ids, size_t *n, size_t *cap);
+// Which tokens of g's vocabulary (n_vocab of them) hold no letter of a script other than Latin:
+// latin[id] is 1 for Latin letters with their accents, digits, punctuation, symbols, emoji, spaces
+// and the special tokens, 0 for a token with a Greek, Cyrillic, Arabic, Indic, CJK or other such
+// letter. A character the tokenizer cut is judged by its first byte where that names the script
+// alone, and kept otherwise. Needs no loaded tokenizer. 0, or -1 with the reason.
+int magma_tok_latin(const magma_gguf *g, uint32_t n_vocab, uint8_t *latin, char *err, size_t err_len);
 // The bytes of a token, as llama.cpp's token_to_piece with special true: special and
 // user-defined tokens give their text, the others their byte-decoded text. NULL for an id out of
 // range.

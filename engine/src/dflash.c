@@ -17,16 +17,20 @@
 #include "kernels.h"
 #include "quant.h"
 #include "sampler.h"
+#include "tokenizer.h"
 
 #define DF_MAX_LAYERS 8
 #define DF_SLICE 256  // prompt rows a product at a time: the scratch's rows
-#define DF_SUBSETS 2
-// Splash 9673ab7's draft vocabularies for Qwen's tokenizer (runtime/model/QwenHybridLayout.hpp,
-// kQwenNarrowDraftVocabulary and kQwenDraftVocabulary), narrowest first: below 95,744 every Latin
-// script and code token, below 148,288 CJK too, and from 248,000 the special tokens (turn ends,
-// tool calls). Splash's scan of greedy rewrites found 99.98% of their tokens in the wider one.
+#define DF_SUBSETS 3
+// The draft vocabularies for Qwen's tokenizer, narrowest first. Splash 9673ab7's two ranges
+// (runtime/model/QwenHybridLayout.hpp, kQwenNarrowDraftVocabulary and kQwenDraftVocabulary): below
+// 95,744 English and code, below 148,288 CJK too, and from 248,000 the special tokens (turn ends,
+// tool calls); Splash's scan of greedy rewrites found 99.98% of their tokens in the wider one.
+// Between them the listed tokens (magma_dflash_listed), 143,262 here: the tokens from 148,288 on
+// are half Latin script, Italian prose has 18.7% of its tokens there, and without the list 99.9%
+// of its drafts read the whole head.
 #define DF_QWEN_VOCAB 248320
-static const magma_df_vocab df_qwen_sub[DF_SUBSETS] = {{95744, 248000}, {148288, 248000}};
+static const magma_df_vocab df_qwen_sub[DF_SUBSETS] = {{95744, 248000, 0}, {0, DF_QWEN_VOCAB, 1}, {148288, 248000, 0}};
 
 typedef struct {
     const magma_tensor *attn_norm, *attn_conv_base, *attn_conv_proj, *qkv, *q_norm, *k_norm, *attn_out, *ffn_norm,
@@ -108,6 +112,10 @@ struct magma_dflash {
     magma_draft_text text;  // magma_dflash_text's
     magma_df_vocab sub[DF_SUBSETS];
     uint32_t n_sub;
+    magma_buf *list;   // the listed tokens' ids, ascending (magma_dflash_listed)
+    uint32_t n_list;
+    uint8_t *in_list;  // per token
+    int use_list;
     uint32_t top[MAGMA_DF_BLOCK - 1][MAGMA_DF_TOP];  // magma_dflash_top
     magma_buf *dbg;
     uint32_t dbg_n;
@@ -315,6 +323,34 @@ static magma_buf *new_buf(magma_dflash *d, uint64_t bytes, int *ok) {
 
 static const char *const df_archs[] = {"dflash2", NULL};
 
+// The listed subset's tokens, from the target's vocabulary. 0, or -1.
+static int list_tokens(magma_dflash *d, char *err, size_t err_len) {
+    const uint32_t V = d->hp.n_vocab;
+    if (!(d->in_list = malloc(V))) {
+        magma_errf(err, err_len, "out of memory");
+        return -1;
+    }
+    if (magma_tok_latin(&d->m->gguf, V, d->in_list, err, err_len) != 0) return -1;
+    uint32_t n = 0, k = 0;
+    for (uint32_t t = 0; t < V; t++) n += d->in_list[t];
+    // the rows' product takes at least one row, and a list of every token is the whole head
+    if (n == 0 || n == V) {
+        magma_errf(err, err_len, "drafter: %u of the vocabulary's %u tokens have no letter of a script other than Latin",
+                   n, V);
+        return -1;
+    }
+    if (!(d->list = magma_buf_new(d->gpu, (uint64_t)n * sizeof(uint32_t)))) {
+        magma_errf(err, err_len, "out of memory");
+        return -1;
+    }
+    uint32_t *l = magma_buf_ptr(d->list);
+    for (uint32_t t = 0; t < V; t++)
+        if (d->in_list[t]) l[k++] = t;
+    d->n_list = n;
+    d->use_list = 1;
+    return 0;
+}
+
 int magma_dflash_fits(const char *path, const magma_model *m, char *err, size_t err_len) {
     magma_dflash *d = calloc(1, sizeof *d);
     if (!d) {
@@ -352,11 +388,12 @@ magma_dflash *magma_dflash_open(magma_gpu *gpu, const char *path, const magma_mo
         goto fail;
     }
     const magma_dflash_hp *h = &d->hp;
-    d->vocab = (magma_df_vocab){h->n_vocab, h->n_vocab};
+    d->vocab = (magma_df_vocab){h->n_vocab, h->n_vocab, 0};
     // read_hp holds the target to qwen4exp, whose tokenizer is Qwen's at this size.
     if (h->n_vocab == DF_QWEN_VOCAB) {
         memcpy(d->sub, df_qwen_sub, sizeof d->sub);
         d->n_sub = DF_SUBSETS;
+        if (list_tokens(d, err, err_len) != 0) goto fail;
     }
     const uint64_t n = h->n_embd, F = sizeof(float), D = h->head_dim, B = MAGMA_DF_BLOCK, U = MAGMA_FWD_UBATCH,
                    nq = h->n_head * D, nkv = h->n_head_kv * D, cells = (uint64_t)h->window * nkv * 2;
@@ -400,10 +437,11 @@ fail:
 
 void magma_dflash_close(magma_dflash *d) {
     if (!d) return;
-    magma_buf *bufs[] = {d->w,  d->p,  d->tmp, d->kv, d->x,  d->nrm, d->dd,     d->c,   d->qkv,
+    magma_buf *bufs[] = {d->w,  d->p,  d->tmp, d->kv, d->x,  d->nrm, d->dd,     d->c,   d->qkv, d->list,
                          d->q,  d->ao, d->o,   d->ff, d->kb, d->vb,  d->logits, d->sel, d->dbg};
     for (size_t i = 0; i < sizeof bufs / sizeof *bufs; i++)
         if (bufs[i]) magma_buf_free(bufs[i]);
+    free(d->in_list);
     for (uint32_t il = 0; il < DF_MAX_LAYERS; il++) {
         if (d->L[il].kc) magma_buf_free(d->L[il].kc);
         if (d->L[il].vc) magma_buf_free(d->L[il].vc);
@@ -436,7 +474,7 @@ int64_t magma_dflash_hold(magma_dflash *d, int on, char *err, size_t err_len) {
 uint64_t magma_dflash_bytes(const magma_dflash *d) {
     const magma_buf *bufs[] = {d->w,  d->p,  d->tmp, d->kv, d->x,  d->nrm, d->dd,     d->c,  d->qkv,
                                d->q,  d->ao, d->o,   d->ff, d->kb, d->vb,  d->logits, d->sel};
-    uint64_t total = 0;
+    uint64_t total = d->list ? magma_buf_len(d->list) : 0;
     for (size_t i = 0; i < sizeof bufs / sizeof *bufs; i++) total += magma_buf_len(bufs[i]);
     for (uint32_t il = 0; il < d->hp.n_layer; il++) total += magma_buf_len(d->L[il].kc) + magma_buf_len(d->L[il].vc);
     return total;
@@ -590,17 +628,18 @@ int magma_dflash_capture(magma_dflash *d, magma_batch *b, uint32_t il, magma_arg
     return 0;
 }
 
-static int vocab_holds(magma_df_vocab v, uint32_t t) {
-    return t < v.lead || t >= v.trail;
+// Whether v holds token t, a token of the vocabulary.
+static int vocab_holds(const magma_dflash *d, magma_df_vocab v, uint32_t t) {
+    return v.listed ? d->in_list[t] : t < v.lead || t >= v.trail;
 }
 
 uint32_t magma_dflash_vocab(const magma_dflash *d, const uint32_t *before, uint32_t n, uint32_t anchor) {
-    const uint32_t from = n > MAGMA_DF_VOCAB_WINDOW - 1 ? n - (MAGMA_DF_VOCAB_WINDOW - 1) : 0;
+    const uint32_t from = n > MAGMA_DF_VOCAB_WINDOW - 1 ? n - (MAGMA_DF_VOCAB_WINDOW - 1) : 0, V = d->hp.n_vocab;
     uint32_t s = 0;
     for (; s < d->n_sub; s++) {
         uint32_t i = from;
-        if (!vocab_holds(d->sub[s], anchor)) continue;
-        while (i < n && vocab_holds(d->sub[s], before[i])) i++;
+        if ((d->sub[s].listed && !d->use_list) || anchor >= V || !vocab_holds(d, d->sub[s], anchor)) continue;
+        while (i < n && before[i] < V && vocab_holds(d, d->sub[s], before[i])) i++;
         if (i == n) break;
     }
     return s;
@@ -611,7 +650,16 @@ uint32_t magma_dflash_subsets(const magma_dflash *d) {
 }
 
 magma_df_vocab magma_dflash_subset(const magma_dflash *d, uint32_t i) {
-    return i < d->n_sub ? d->sub[i] : (magma_df_vocab){d->hp.n_vocab, d->hp.n_vocab};
+    return i < d->n_sub ? d->sub[i] : (magma_df_vocab){d->hp.n_vocab, d->hp.n_vocab, 0};
+}
+
+const uint32_t *magma_dflash_listed(const magma_dflash *d, uint32_t *n) {
+    *n = d->n_list;
+    return d->list ? magma_buf_ptr(d->list) : NULL;
+}
+
+void magma_dflash_use_listed(magma_dflash *d, int on) {
+    d->use_list = on;
 }
 
 int magma_dflash_draft(magma_dflash *d, magma_batch *b, uint32_t anchor, uint32_t pos, magma_df_vocab v, char *err,
@@ -624,9 +672,11 @@ int magma_dflash_draft(magma_dflash *d, magma_batch *b, uint32_t anchor, uint32_
         magma_errf(err, err_len, "drafter: anchor %u of a vocabulary of %u", anchor, h->n_vocab);
         return -1;
     }
-    if (v.lead > v.trail || v.trail > h->n_vocab) {
-        magma_errf(err, err_len, "drafter: a vocabulary of the tokens below %u and from %u, of %u", v.lead, v.trail,
-                   h->n_vocab);
+    if (v.listed ? !d->list : v.lead > v.trail || v.trail > h->n_vocab) {
+        if (v.listed) magma_errf(err, err_len, "drafter: a vocabulary of listed tokens, and no list");
+        else
+            magma_errf(err, err_len, "drafter: a vocabulary of the tokens below %u and from %u, of %u", v.lead,
+                       v.trail, h->n_vocab);
         return -1;
     }
     if (commit_held(d, b, err, err_len)) return -1;
@@ -663,16 +713,18 @@ int magma_dflash_draft(magma_dflash *d, magma_batch *b, uint32_t anchor, uint32_
             return -1;
     }
     // Rows 1 to 7 only: row 0's head and selector outputs are never read. The head's rows of v's
-    // two ranges, each launched as a slice of the whole matrix, so each row's sum is the whole
-    // head's bit for bit (magma_k_matmul_rt).
+    // two ranges, each launched as a slice of the whole matrix, or of its listed tokens, so each
+    // row's sum is the whole head's bit for bit (magma_k_matmul_rt, magma_k_matmul_rt_rows).
     const magma_arg F1 = at(d->nrm, (uint64_t)ne * sizeof(float));
-    const uint32_t tail = h->n_vocab - v.trail;
-    const magma_arg W1 = {d->out_arg.buf, d->out_arg.offset + (uint64_t)v.trail * magma_tensor_row_bytes(O)};
+    const uint32_t lead = v.listed ? 0 : v.lead, tail = v.listed ? 0 : h->n_vocab - v.trail;
+    const magma_arg W1 = {d->out_arg.buf, d->out_arg.offset + (uint64_t)(h->n_vocab - tail) * magma_tensor_row_bytes(O)};
     if (magma_k_rms_norm(b, ne, B, h->eps, X, warg(d, d->out_norm), N, err, err_len) ||
-        (v.lead && magma_k_matmul_rt(b, O->type, ne, v.lead, h->n_vocab, B - 1, 1, d->out_arg, F1,
-                                     at(d->logits, 0), err, err_len)) ||
+        (v.listed && magma_k_matmul_rt_rows(b, O->type, ne, d->n_list, h->n_vocab, B - 1, d->out_arg, at(d->list, 0),
+                                            F1, at(d->logits, 0), err, err_len)) ||
+        (lead && magma_k_matmul_rt(b, O->type, ne, lead, h->n_vocab, B - 1, 1, d->out_arg, F1, at(d->logits, 0), err,
+                                   err_len)) ||
         (tail && magma_k_matmul_rt(b, O->type, ne, tail, h->n_vocab, B - 1, 1, W1, F1,
-                                   at(d->logits, (uint64_t)(B - 1) * v.lead * sizeof(float)), err, err_len)) ||
+                                   at(d->logits, (uint64_t)(B - 1) * lead * sizeof(float)), err, err_len)) ||
         prod(d, b, d->sel_proj, warg(d, d->sel_proj), 0, h->sel_rank, B - 1, F1, at(d->sel, 0), err, err_len))
         return -1;
     d->anchor = anchor;
@@ -815,6 +867,13 @@ const uint32_t *magma_dflash_top(const magma_dflash *d, uint32_t i) {
 // then lower id, into val and id. How many.
 static uint32_t row_top(const magma_dflash *d, magma_df_vocab vocab, const float *logits, uint32_t p, float *val,
                         uint32_t *id) {
+    if (vocab.listed) {
+        // compact places ascend with the ids, so the scan's order is theirs
+        const uint32_t *list = magma_buf_ptr(d->list);
+        const uint32_t n = magma_top_scan(logits + (uint64_t)p * d->n_list, d->n_list, 0, MAGMA_DF_TOP, 0, val, id);
+        for (uint32_t k = 0; k < n; k++) id[k] = list[id[k]];
+        return n;
+    }
     const uint32_t tail = d->hp.n_vocab - vocab.trail;
     // The two ranges' rows, ids ascending across them.
     const uint32_t n = magma_top_scan(logits + (uint64_t)p * vocab.lead, vocab.lead, 0, MAGMA_DF_TOP, 0, val, id);

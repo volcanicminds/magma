@@ -526,7 +526,7 @@ static int cmd_ref(const char *path, int trace, int like_cpu, int mtp, const mag
 // magma_dflash_vocab), the last over the whole vocabulary.
 typedef struct {
     uint32_t drafts, checked, accepted, floor, plain;
-    uint32_t rank[MAGMA_DF_TOP + 1], turned, vocab[3];
+    uint32_t rank[MAGMA_DF_TOP + 1], turned, vocab[4];
     uint32_t rows[MAGMA_DF_BLOCK + 1];  // DFlash: cycles by their step's rows, 1 a draft left unchecked
     double t;
     double t_host;  // DFlash: the part of t after the draft's batch returned, the chain on the host
@@ -1185,6 +1185,8 @@ static int engine_plan_check(engine *e, uint32_t n_ctx, uint64_t max_buffer, cha
 
 // The file named as the model with .dflash added (engine_drafter), "" when that name is too long.
 static char dflash_beside[1024];
+// --draft-ranges: the drafter's vocabulary without its listed tokens (magma_dflash_use_listed).
+static int draft_ranges_opt;
 
 // Opens open_dflash's drafter on the forward, which then feeds it its captures. 0, or -1 with the
 // reason in err. A drafter found beside the model that does not fit stops the open as a given one
@@ -1195,6 +1197,10 @@ static int engine_dflash_open(engine *e, char *err, size_t err_len) {
         if (strcmp(open_dflash, dflash_beside) == 0 && used < err_len)
             snprintf(err + used, err_len - used, "; it sits beside the model: --no-draft leaves it out");
         return -1;
+    }
+    if (draft_ranges_opt) {
+        magma_dflash_use_listed(e->df, 0);
+        fprintf(stderr, "drafter: its vocabulary by the two ranges alone\n");
     }
     return magma_fwd_set_dflash(e->f, e->df, err, err_len);
 }
@@ -1280,7 +1286,7 @@ static int engine_dflash(engine *e, const uint32_t *before, uint32_t anchor, uin
     memcpy(out, p, (size_t)k * sizeof *out);
     if (est) memcpy(est, c, (size_t)k * sizeof *est);
     e->st.drafts++;
-    e->st.vocab[s < magma_dflash_subsets(e->df) ? s : 2]++;
+    e->st.vocab[s < magma_dflash_subsets(e->df) ? s : 3]++;
     const double t2 = now(), t = t2 - t0;
     e->st.t += t;
     e->st.t_host += t2 - t1;
@@ -2966,9 +2972,9 @@ static int cmd_generate(const char *path, uint32_t ctx, uint32_t n_gen, uint32_t
         if (mtp) printf("%u MTP drafts in %.2f s of the generation's, %u under the floor\n", st.drafts, st.t, st.floor);
         if (e.df) {
             printf("%u DFlash drafts in %.2f s of the generation's, %.2f ms each, %.3f of them the chain on the host; "
-                   "vocabulary: %u narrow, %u wide, %u whole\n",
+                   "vocabulary: %u narrow, %u listed, %u wide, %u whole\n",
                    st.drafts, st.t, st.drafts ? 1e3 * st.t / st.drafts : 0,
-                   st.drafts ? 1e3 * st.t_host / st.drafts : 0, st.vocab[0], st.vocab[1], st.vocab[2]);
+                   st.drafts ? 1e3 * st.t_host / st.drafts : 0, st.vocab[0], st.vocab[1], st.vocab[2], st.vocab[3]);
             uint32_t misses = 0, deep = 0;
             for (uint32_t k = 0; k <= MAGMA_DF_TOP; k++) misses += st.rank[k];
             for (uint32_t k = 4; k < MAGMA_DF_TOP; k++) deep += st.rank[k];
@@ -3752,6 +3758,14 @@ static int cmd_mtpcheck(const char *path, const char *ids_path, uint32_t n_gen) 
 #define DFCHECK_MAX_ERR 1e-2  // the drafter's f32 sums against double, order 1e-3; a wiring defect, order 1
 #define DFCHECK_TIMED 16      // drafts priced by wall time, then as many timed per dispatch
 
+// A draft vocabulary in words, for a report line.
+static void vocab_name(const magma_dflash *d, magma_df_vocab v, char *out, size_t len) {
+    uint32_t n_list = 0;
+    magma_dflash_listed(d, &n_list);
+    if (v.listed) snprintf(out, len, "the %u listed tokens", n_list);
+    else snprintf(out, len, "the tokens below %u and from %u", v.lead, v.trail);
+}
+
 // The draft's cost at (anchor, pos) over v after the check: DFCHECK_TIMED drafts, each a batch of
 // its own, priced by wall time and their proposals' chain on the host apart, then as many with each
 // dispatch timed on the GPU, by kernel and grid. A draft again at the same position writes the same
@@ -3812,9 +3826,11 @@ static int dflash_kernel_times(engine *e, magma_dflash *d, uint32_t anchor, uint
         return -1;
     }
     qsort(t, n_t, sizeof t[0], cmp_kernel_time);
-    printf("%u drafts at position %u over the tokens below %u and from %u: wall time %.3f ms a draft, then %.3f ms "
+    char over[96];
+    vocab_name(d, v, over, sizeof over);
+    printf("%u drafts at position %u over %s: wall time %.3f ms a draft, then %.3f ms "
            "of chain on the host; %.1f dispatches a draft, their timed GPU time %.3f ms; %llu invalid stamps\n",
-           DFCHECK_TIMED, pos, v.lead, v.trail, wall / DFCHECK_TIMED * 1e3, chain / DFCHECK_TIMED * 1e3,
+           DFCHECK_TIMED, pos, over, wall / DFCHECK_TIMED * 1e3, chain / DFCHECK_TIMED * 1e3,
            (double)timed / DFCHECK_TIMED, total / DFCHECK_TIMED * 1e3, (unsigned long long)bad);
     printf("by kernel and grid, per draft: GPU time, share of the timed total, calls, time a call\n");
     print_kernel_times(t, n_t, total, DFCHECK_TIMED, 1);
@@ -3830,9 +3846,11 @@ static int dflash_subset_check(engine *e, magma_dflash *d, uint32_t anchor, uint
     char err[512], end_err[512];
     const uint32_t V = magma_dflash_hparams(d)->n_vocab, B = MAGMA_DF_BLOCK;
     int fails = 0;
+    uint32_t n_list = 0;
+    const uint32_t *list = magma_dflash_listed(d, &n_list);
     for (uint32_t s = 0; s < magma_dflash_subsets(d); s++) {
         const magma_df_vocab v = magma_dflash_subset(d, s);
-        const uint32_t tail = V - v.trail;
+        const uint32_t lead = v.listed ? 0 : v.lead, tail = v.listed ? 0 : V - v.trail;
         magma_batch *b = magma_batch_begin(e->gpu);
         if (!b) {
             fprintf(stderr, "out of memory\n");
@@ -3853,52 +3871,93 @@ static int dflash_subset_check(engine *e, magma_dflash *d, uint32_t anchor, uint
         // The whole draft's rows of v's tokens, laid out as a draft over v's.
         for (uint32_t p = 0; p + 1 < B; p++) {
             const float *w = whole_l + (uint64_t)p * V;
-            memcpy(pack + (uint64_t)p * v.lead, w, (size_t)v.lead * sizeof(float));
-            memcpy(pack + (uint64_t)(B - 1) * v.lead + (uint64_t)p * tail, w + v.trail, (size_t)tail * sizeof(float));
+            if (v.listed) {
+                float *to = pack + (uint64_t)p * n_list;
+                for (uint32_t i = 0; i < n_list; i++) to[i] = w[list[i]];
+                continue;
+            }
+            memcpy(pack + (uint64_t)p * lead, w, (size_t)lead * sizeof(float));
+            memcpy(pack + (uint64_t)(B - 1) * lead + (uint64_t)p * tail, w + v.trail, (size_t)tail * sizeof(float));
         }
-        const uint64_t n = (uint64_t)(B - 1) * (v.lead + tail);
+        const uint64_t n = (uint64_t)(B - 1) * (v.listed ? n_list : lead + tail);
         uint64_t differ = 0, off = 0;
         for (uint64_t i = 0; i < n; i++) differ += memcmp(gl + i, pack + i, sizeof(float)) != 0;
-        for (uint64_t i = 0; i + 1 < (uint64_t)v.lead; i++) off += memcmp(gl + i, whole_l + i + 1, sizeof(float)) != 0;
+        // one token off: each token's value against the whole head's for the token after it
+        if (v.listed) {
+            for (uint32_t i = 0; i < n_list; i++)
+                off += list[i] + 1 < V && memcmp(gl + i, whole_l + list[i] + 1, sizeof(float)) != 0;
+        } else
+            for (uint64_t i = 0; i + 1 < (uint64_t)lead; i++) off += memcmp(gl + i, whole_l + i + 1, sizeof(float)) != 0;
         magma_dflash_chain(d, anchor, v, pack, gs, 0, NULL, 0, cp, NULL, NULL);
         uint32_t chain = 0, moved = 0;
         for (uint32_t p = 0; p + 1 < B; p++) {
             chain += gp[p] != cp[p];
             moved += gp[p] != whole_p[p];
         }
-        printf("  subset %u, the tokens below %u and from %u: GPU %.1f ms; logits differing from the whole head's %llu "
+        char over[96];
+        vocab_name(d, v, over, sizeof over);
+        printf("  subset %u, %s: GPU %.1f ms; logits differing from the whole head's %llu "
                "of %llu, one token off %llu; proposals differing from the chain over those rows %u, from the whole "
                "vocabulary's %u\n",
-               s, v.lead, v.trail, t_gpu * 1e3, (unsigned long long)differ, (unsigned long long)n,
+               s, over, t_gpu * 1e3, (unsigned long long)differ, (unsigned long long)n,
                (unsigned long long)off, chain, moved);
         fails += differ != 0 || off == 0 || chain != 0;
     }
     return fails;
 }
 
-// magma_dflash_vocab on made-up tokens against the rule: with two subsets, the narrow one at s 0,
-// the wider at 1, the whole vocabulary at 2. The two cases at the window's edge (a token out of the
-// narrow subset 63 and 64 places back) catch a window off by one. Prints the failures; returns how
-// many.
-static int dflash_vocab_check(const magma_dflash *d) {
-    if (magma_dflash_subsets(d) != 2) return 0;
-    const magma_df_vocab nar = magma_dflash_subset(d, 0), wide = magma_dflash_subset(d, 1);
-    const uint32_t in = 1000, cjk = nar.lead, mid = wide.lead, special = wide.trail, N = 100;
+// magma_dflash_vocab on made-up tokens against the rule: with three subsets, the narrow range at s 0,
+// the listed tokens at 1, the wider range at 2, the whole vocabulary at 3. The tokens are found in
+// the drafter's own list: one in every subset, one of the wider range alone (CJK), one listed and
+// past both ranges, one in no subset. The cases at the window's edge (a token out of the narrow
+// subset 63 and 64 places back) catch a window off by one, and the last ones a subset taken for
+// the anchor alone or for the tokens before it alone. Prints the failures; returns how many.
+static int dflash_vocab_check(magma_dflash *d) {
+    if (magma_dflash_subsets(d) != 3) return 0;
+    const magma_df_vocab nar = magma_dflash_subset(d, 0), wide = magma_dflash_subset(d, 2);
+    const uint32_t V = magma_dflash_hparams(d)->n_vocab, N = 100, none = UINT32_MAX;
+    uint32_t n_list = 0, in = none, cjk = none, high = none, out = none, special = none;
+    const uint32_t *list = magma_dflash_listed(d, &n_list);
+    if (!magma_dflash_subset(d, 1).listed || nar.listed || wide.listed) {
+        fprintf(stderr, "the draft's vocabulary: the subsets are not a range, the list and a range\n");
+        return 1;
+    }
+    // the list ascends: a token is listed when the walk meets it
+    for (uint32_t t = 0, i = 0; t < V; t++) {
+        while (i < n_list && list[i] < t) i++;
+        const int listed = i < n_list && list[i] == t;
+        if (listed && t < nar.lead && t >= 1000 && in == none) in = t;
+        if (!listed && t >= nar.lead && t < wide.lead && cjk == none) cjk = t;
+        if (listed && t >= wide.lead && t < wide.trail && high == none) high = t;
+        if (!listed && t >= wide.lead && t < wide.trail && out == none) out = t;
+        if (listed && t >= wide.trail && special == none) special = t;
+    }
+    if (in == none || cjk == none || high == none || out == none || special == none) {
+        fprintf(stderr, "the draft's vocabulary: no token of a kind the cases need (%u %u %u %u %u)\n", in, cjk, high,
+                out, special);
+        return 1;
+    }
     uint32_t t[100];
     struct {
         uint32_t at, token, n, anchor, want;
         const char *what;
     } c[] = {
         {N, 0, N, in, 0, "every token narrow"},
-        {N - 63, cjk, N, in, 1, "a CJK token 63 places back"},
+        {N - 63, cjk, N, in, 2, "a CJK token 63 places back"},
         {N - 64, cjk, N, in, 0, "a CJK token 64 places back"},
-        {N - 1, mid, N, in, 2, "a token past the wider subset just before"},
+        {N - 63, high, N, in, 1, "a listed token past the ranges 63 places back"},
+        {N - 64, high, N, in, 0, "a listed token past the ranges 64 places back"},
+        {N - 1, out, N, in, 3, "a token of no subset just before"},
         {N, 0, N, special, 0, "a special token as the anchor"},
-        {N, 0, N, cjk, 1, "a CJK anchor"},
-        {N, 0, N, mid, 2, "an anchor past the wider subset"},
+        {N, 0, N, cjk, 2, "a CJK anchor"},
+        {N, 0, N, high, 1, "a listed anchor past the ranges"},
+        {N, 0, N, out, 3, "an anchor of no subset"},
         {N, 0, 10, in, 0, "ten narrow tokens"},
-        {0, cjk, 10, in, 1, "ten tokens, the first CJK"},
+        {0, cjk, 10, in, 2, "ten tokens, the first CJK"},
+        {0, high, 10, in, 1, "ten tokens, the first listed and past the ranges"},
         {N, 0, 0, in, 0, "no tokens before"},
+        {N - 1, cjk, N, high, 3, "a CJK token before a listed anchor past the ranges"},
+        {N - 1, high, N, cjk, 3, "a listed token past the ranges before a CJK anchor"},
     };
     int fails = 0;
     for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) {
@@ -3910,7 +3969,19 @@ static int dflash_vocab_check(const magma_dflash *d) {
             fails++;
         }
     }
-    printf("the draft's vocabulary rule: %zu cases, %d failing\n", sizeof c / sizeof c[0], fails);
+    // with the listed subset passed by, the rule is the two ranges': the listed cases turn whole
+    magma_dflash_use_listed(d, 0);
+    for (uint32_t j = 0; j < N; j++) t[j] = in;
+    t[N - 1] = high;
+    const uint32_t off = magma_dflash_vocab(d, t, N, in), off_cjk = magma_dflash_vocab(d, t, N - 1, cjk);
+    magma_dflash_use_listed(d, 1);
+    if (off != 3 || off_cjk != 2) {
+        fprintf(stderr, "the draft's vocabulary with the listed subset off: subsets %u and %u, the rule's 3 and 2\n",
+                off, off_cjk);
+        fails++;
+    }
+    printf("the draft's vocabulary rule: %zu cases, %d failing; tokens %u, %u, %u, %u, %u; %u listed of %u\n",
+           sizeof c / sizeof c[0] + 1, fails, in, cjk, high, out, special, n_list, V);
     return fails;
 }
 
@@ -3946,7 +4017,7 @@ static int cmd_dflashcheck(const char *path, const char *draft_path, const char 
         fprintf(stderr, "out of memory\n");
         ok = 0;
     }
-    const magma_df_vocab whole = {(uint32_t)V, (uint32_t)V};
+    const magma_df_vocab whole = {(uint32_t)V, (uint32_t)V, 0};
     int sub_fails = ok ? dflash_vocab_check(d) : 0;
     if (ok) {
         fprintf(stderr, "drafter: %.3f GB of weights and buffers, Metal %+.3f GB\n", magma_dflash_bytes(d) / 1e9,
@@ -4051,8 +4122,8 @@ static int cmd_dflashcheck(const char *path, const char *draft_path, const char 
         }
     }
     if (ok && dflash_kernel_times(&e, d, anchor, pos, whole) != 0) ok = 0;
-    if (ok && magma_dflash_subsets(d) && dflash_kernel_times(&e, d, anchor, pos, magma_dflash_subset(d, 0)) != 0)
-        ok = 0;
+    for (uint32_t s = 0; ok && d && s < magma_dflash_subsets(d); s++)
+        if (dflash_kernel_times(&e, d, anchor, pos, magma_dflash_subset(d, s)) != 0) ok = 0;
     if (d) magma_fwd_set_dflash(e.f, NULL, NULL, 0);  // unsetting never fails
     magma_dflash_close(d);
     free(ref_l);
@@ -6132,9 +6203,9 @@ static int serve_finish(void *ctx) {
     // Scripts may read these lines: keep the wording.
     if (st.drafts && ((const engine *)ctx)->df)
         fprintf(stderr, "chat: %u DFlash drafts in %.2f s, %u checked, %u accepted (%.1f%%), %u plain forwards; "
-                "vocabulary: %u narrow, %u wide, %u whole\n",
+                "vocabulary: %u narrow, %u listed, %u wide, %u whole\n",
                 st.drafts, st.t, st.checked, st.accepted, st.checked ? 100.0 * st.accepted / st.checked : 0, st.plain,
-                st.vocab[0], st.vocab[1], st.vocab[2]);
+                st.vocab[0], st.vocab[1], st.vocab[2], st.vocab[3]);
     else if (st.drafts)
         fprintf(stderr, "chat: %u MTP drafts in %.2f s, %u checked, %u accepted (%.1f%%), %u under the floor, %u plain "
                 "forwards\n", st.drafts, st.t, st.checked, st.accepted, st.checked ? 100.0 * st.accepted / st.checked : 0,
@@ -6275,6 +6346,7 @@ static void use_engine_options(const magma_args *a) {
     no_follow_opt = magma_args_has(a, MAGMA_OPT_NO_FOLLOW);
     no_queue_opt = magma_args_has(a, MAGMA_OPT_NO_QUEUE);
     whole_head_opt = magma_args_has(a, MAGMA_OPT_WHOLE_HEAD);
+    draft_ranges_opt = magma_args_has(a, MAGMA_OPT_DRAFT_RANGES);
     whole_kv_opt = magma_args_has(a, MAGMA_OPT_WHOLE_KV);
     follow_wobble = (uint64_t)(magma_args_num(a, MAGMA_OPT_FOLLOW_WOBBLE) * 1e9);
     check_qsa = magma_args_has(a, MAGMA_OPT_CHECK_QSA);

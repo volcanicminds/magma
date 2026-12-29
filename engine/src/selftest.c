@@ -394,6 +394,40 @@ static void make_vocab(blob *b, const char *pre, int clean) {
     make_vocab_of(b, pre, clean, toks, types, 4);
 }
 
+// The tokens the drafter's list keeps (magma_tok_latin): Latin letters with their accents, the rest
+// of ASCII and the special tokens; out go a Cyrillic letter, a CJK character, that character's
+// first byte alone and a special token whose own text holds it. The first byte of an accented
+// Latin letter stays: the two cut characters differ by that byte alone.
+static int test_tok_latin(void) {
+    // normal tokens are written as the byte-level vocabulary writes them, a code point a byte
+    static const char *const toks[] = {
+        "a",
+        ("\xC4\xA0" "a1_("),            // " a1_("; two literals, or \xA0a would be one escape
+        "\xC3\x83\xC2\xA9",             // e with an acute accent, C3 A9
+        "\xC3\x83",                     // its first byte alone
+        "\xC3\x90\xC2\xB4",             // a Cyrillic letter, D0 B4
+        "\xC3\xA4\xC2\xB8\xC5\x83",     // a CJK character, E4 B8 AD
+        "\xC3\xA4",                     // its first byte alone
+        "<x>",                          // a control token
+        "\xE4\xB8\xAD",                 // a user-defined token whose text is that CJK character
+    };
+    static const uint32_t types[] = {1, 1, 1, 1, 1, 1, 1, 3, 4};
+    static const uint8_t want[] = {1, 1, 1, 1, 0, 0, 0, 1, 0};
+    enum { N = sizeof want };
+    char err[256];
+    blob b;
+    magma_gguf g;
+    uint8_t got[N];
+    memset(got, 0xff, sizeof got);
+    make_vocab_of(&b, "qwen35", -1, toks, types, N);
+    int ok = magma_gguf_parse(&g, b.data, b.len, NULL, err, sizeof err) == 0;
+    ok = ok && magma_tok_latin(&g, N, got, err, sizeof err) == 0 && !memcmp(got, want, sizeof want);
+    // a vocabulary of another size is refused
+    ok = ok && magma_tok_latin(&g, N + 1, got, err, sizeof err) != 0;
+    magma_gguf_close(&g);
+    return report(ok, "tokens: the drafter's list keeps Latin text and drops other scripts, cut characters too");
+}
+
 // A request's text cannot name a special token: both templates mark what they take from the
 // request, and the tokenizer reads no special token there. Without the marks it does (the defect).
 static int test_plain_text(void) {
@@ -6311,6 +6345,7 @@ int magma_selftest(void) {
     failed |= test_gguf();
     failed |= test_tokenizer();
     failed |= test_plain_text();
+    failed |= test_tok_latin();
     failed |= test_effort();
     failed |= test_request_sampling();
     failed |= test_ranges();

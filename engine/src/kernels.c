@@ -1182,6 +1182,71 @@ int magma_k_matmul_rt(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nr
     return magma_batch_add(b, &d, err, err_len);
 }
 
+// kernel_mul_rt8_rows, the tile of 16 rows reading its rows through a list.
+static const char *rt_rows_kernel(uint32_t type) {
+    switch (type) {
+    case MAGMA_T_Q4_K: return "kernel_mul_rt8_rows_q4_K_f32";
+    case MAGMA_T_Q5_K: return "kernel_mul_rt8_rows_q5_K_f32";
+    case MAGMA_T_Q6_K: return "kernel_mul_rt8_rows_q6_K_f32";
+    case MAGMA_T_Q8_0: return "kernel_mul_rt8_rows_q8_0_f32";
+    case MAGMA_T_BF16: return "kernel_mul_rt8_rows_bf16_f32";
+    case MAGMA_T_IQ4_XS: return "kernel_mul_rt8_rows_iq4_xs_f32";
+    default: return NULL;
+    }
+}
+
+int magma_k_matmul_rt_rows_has(uint32_t type, uint32_t shape_rows) {
+    return rt_rows_kernel(type) && (shape_rows + 15) / 16 >= RT_FEW;
+}
+
+int magma_k_matmul_rt_rows(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t n_rows, uint32_t shape_rows,
+                           uint32_t n_tok, magma_arg w, magma_arg rows, magma_arg x, magma_arg y, char *err,
+                           size_t err_len) {
+    const char *kernel = rt_rows_kernel(type);
+    if (!kernel) {
+        snprintf(err, err_len, "matmul_rt_rows: type %u has no register tile over listed rows", type);
+        return -1;
+    }
+    if (n_rows == 0 || n_rows > shape_rows || n_tok > MAGMA_K_RT_MAX_TOK) {
+        snprintf(err, err_len, "matmul_rt_rows: %u rows of a matrix of %u by %u vectors, at most %d", n_rows,
+                 shape_rows, n_tok, MAGMA_K_RT_MAX_TOK);
+        return -1;
+    }
+    // the whole matrix's plan, so a listed row's sum is split as magma_k_matmul_rt splits it
+    rt_plan p;
+    if (rt_plan_of(b, type, ncols, shape_rows, 1, &p, err, err_len) != 0) return -1;
+    if (p.rows != 16) {
+        snprintf(err, err_len, "matmul_rt_rows: a matrix of %u rows takes the tile of 8 rows, which reads no list",
+                 shape_rows);
+        return -1;
+    }
+    const uint32_t max_threads = magma_batch_max_threads(b, kernel, err, err_len);
+    if (max_threads < p.nsg * 32) {
+        if (max_threads)
+            snprintf(err, err_len, "matmul_rt_rows: %s holds %u threads per group, the matrix takes %u", kernel,
+                     max_threads, p.nsg * 32);
+        return -1;
+    }
+    const mv_type *t;
+    ggml_metal_kargs_mul_mm args;
+    if (mm_prepare(type, ncols, n_rows, n_tok, w, x, y, &t, &args, err, err_len) != 0 ||
+        !fits(w, (uint64_t)shape_rows * args.nb01, "matmul_rt_rows weights", err, err_len) ||
+        !fits(rows, (uint64_t)n_rows * sizeof(uint32_t), "matmul_rt_rows list", err, err_len))
+        return -1;
+    const magma_arg bufs[] = {w, x, rows, y};
+    const magma_dispatch d = {
+        .kernel = kernel,
+        .consts = &args,
+        .consts_len = sizeof args,
+        .args = bufs,
+        .n_args = 4,
+        .grid = {(n_rows + p.rows - 1) / p.rows, 1, 1},
+        .group = {32, p.nsg, 1},
+        .shmem = p.nsg * p.rows * MAGMA_K_RT_MAX_TOK * sizeof(float),
+    };
+    return magma_batch_add(b, &d, err, err_len);
+}
+
 static const char *rt_swiglu_kernel(uint32_t type) {
     switch (type) {
     case MAGMA_T_Q4_K: return "kernel_mul_rt8_swiglu_q4_K_f32";

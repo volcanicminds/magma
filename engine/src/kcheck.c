@@ -1042,7 +1042,11 @@ static void check_matmul64(kc *c, const magma_tensor *t, uint32_t n_tok, uint32_
 // against finite) with the canary after them. With control, vector 1's joint results are also
 // compared with vector 0's alone, which must differ. A matrix the forward splits along K (a
 // hyper-connection down product, hc_mix) leaves parts partial sums ([parts][n_tok][nrows]): their
-// sum in part order is the one within TOL, and every partial sum is compared bit for bit.
+// sum in part order is the one within TOL, and every partial sum is compared bit for bit. Where
+// the matrix has the product over listed rows (magma_k_matmul_rt_rows_has), every other row from
+// the last one back goes through it, bit for bit the plain launch's: neither the order nor a
+// row's place in its tile is the plain launch's there. With control those results are also
+// compared with the plain launch's first rows, which a kernel reading no list would give.
 #define RT_SLICE0 8
 static void check_matmul_rt(kc *c, const magma_tensor *t, uint32_t n_tok, uint32_t nrows, int control) {
     char what[128];
@@ -1054,11 +1058,13 @@ static void check_matmul_rt(kc *c, const magma_tensor *t, uint32_t n_tok, uint32
     const int sliced = nrows >= 2 * RT_SLICE0;
     const size_t out = (size_t)n_tok * nrows, outp = parts * out, second = (outp + CANARY + 3) & ~(size_t)3;
     const size_t third = (second + outp + CANARY + 3) & ~(size_t)3, out3 = (size_t)n_tok * RT_SLICE0;
+    const uint32_t n_list = parts == 1 && magma_k_matmul_rt_rows_has(t->type, shape) ? nrows / 2 : 0;
+    const size_t fourth = (third + parts * out3 + CANARY + 3) & ~(size_t)3, out4 = (size_t)n_tok * n_list;
     const size_t n_w = (size_t)nrows * ncols, n_x = (size_t)n_tok * ncols;
     snprintf(what, sizeof what, "matmul_rt %-7s %.*s %ux%u by %u", magma_type_name(t->type), (int)t->name.len,
              t->name.ptr, nrows, ncols, n_tok);
     if (parts > 1) snprintf(what + strlen(what), sizeof what - strlen(what), ", %u partial sums", parts);
-    if (n_x > BX_LEN || third + parts * out3 + CANARY > BY_LEN) {
+    if (n_x > BX_LEN || fourth + out4 + CANARY > BY_LEN || n_list > BATCH_IDS) {
         snprintf(c->err, sizeof c->err, "larger than the check's buffers");
         fail(c, what);
         return;
@@ -1068,6 +1074,8 @@ static void check_matmul_rt(kc *c, const magma_tensor *t, uint32_t n_tok, uint32
         fail(c, what);
         return;
     }
+    uint32_t *list = magma_buf_ptr(c->bids);
+    for (uint32_t i = 0; i < n_list; i++) list[i] = nrows - 1 - 2 * i;
     float *wf = malloc(n_w * sizeof(float)), *sum = malloc(out * sizeof(float));
     if (!wf || !sum) {
         snprintf(c->err, sizeof c->err, "out of memory");
@@ -1088,6 +1096,7 @@ static void check_matmul_rt(kc *c, const magma_tensor *t, uint32_t n_tok, uint32
     batch_prime(y + second, outp);
     memset(y + second, 0x7f, outp * sizeof(float));
     if (sliced) batch_prime(y + third, parts * out3);
+    if (n_list) batch_prime(y + fourth, out4);
     double ms;
     magma_batch *b = begin(c);
     int rc = b ? magma_k_matmul_rt(b, t->type, ncols, nrows, shape, n_tok, parts, w, at(c->bx, 0), at(c->by, 0),
@@ -1103,6 +1112,9 @@ static void check_matmul_rt(kc *c, const magma_tensor *t, uint32_t n_tok, uint32
         rc = magma_k_matmul_rt(b, t->type, ncols, RT_SLICE0, shape, n_tok, parts, ws, at(c->bx, 0),
                                at(c->by, third * sizeof(float)), c->err, sizeof c->err);
     }
+    if (rc == 0 && n_list)
+        rc = magma_k_matmul_rt_rows(b, t->type, ncols, n_list, shape, n_tok, w, at(c->bids, 0), at(c->bx, 0),
+                                    at(c->by, fourth * sizeof(float)), c->err, sizeof c->err);
     if (!b || finish(c, b, rc, &ms) != 0) {
         fail(c, what);
         free(wf);
@@ -1115,7 +1127,8 @@ static void check_matmul_rt(kc *c, const magma_tensor *t, uint32_t n_tok, uint32
                 (float)dot_d(wf + (size_t)r * ncols, x + (size_t)tk * ncols, ncols);
     free(wf);
     for (int i = 0; i < CANARY; i++)
-        if (y[outp + i] != CANARY_VALUE || y[second + outp + i] != CANARY_VALUE) {
+        if (y[outp + i] != CANARY_VALUE || y[second + outp + i] != CANARY_VALUE ||
+            (n_list && y[fourth + out4 + i] != CANARY_VALUE)) {
             snprintf(c->err, sizeof c->err, "wrote past its result (float %d after it)", i);
             fail(c, what);
             free(sum);
@@ -1142,6 +1155,19 @@ static void check_matmul_rt(kc *c, const magma_tensor *t, uint32_t n_tok, uint32
         char slice[80];
         snprintf(slice, sizeof slice, "  its rows %d to %d against their launch alone", RT_SLICE0, 2 * RT_SLICE0 - 1);
         report_exact(c, slice, differ, parts * out3, 0);
+    }
+    if (n_list) {
+        size_t in_place = 0;
+        differ = 0;
+        for (uint32_t tk = 0; tk < n_tok; tk++)
+            for (uint32_t i = 0; i < n_list; i++) {
+                const float *listed = y + fourth + (size_t)tk * n_list + i, *plain = y + (size_t)tk * nrows;
+                differ += count_diff(listed, plain + list[i], 1);
+                in_place += count_diff(listed, plain + i, 1);
+            }
+        report_exact(c, "  every other row from the last, through a list", differ, out4, 0);
+        if (control)
+            report_exact(c, "control: the listed rows against the plain launch's first", in_place, out4, 1);
     }
     if (control && n_tok > 1)
         report_exact(c, "control: matmul_rt vector 1 against vector 0 alone", count_diff(y + nrows, y + second, nrows),

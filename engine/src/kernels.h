@@ -127,6 +127,15 @@ uint32_t magma_k_matmul_rt_parts(uint32_t type, uint32_t ncols, uint32_t shape_r
 int magma_k_matmul_rt(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t shape_rows,
                       uint32_t n_tok, uint32_t parts, magma_arg w, magma_arg x, magma_arg y, char *err,
                       size_t err_len);
+// magma_k_matmul_rt of n_rows listed rows of the matrix: rows holds their numbers (uint32_t, each
+// below shape_rows, the caller's word) and y is [n_tok][n_rows] in the list's order, each value the
+// one magma_k_matmul_rt gives that row, bit for bit. One sum, no split. Only where
+// magma_k_matmul_rt_rows_has: the types of magma_k_matmul_rt_has, over a matrix whose plain launch
+// takes the tile of 16 rows (305 rows or more).
+int magma_k_matmul_rt_rows_has(uint32_t type, uint32_t shape_rows);
+int magma_k_matmul_rt_rows(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t n_rows, uint32_t shape_rows,
+                           uint32_t n_tok, magma_arg w, magma_arg rows, magma_arg x, magma_arg y, char *err,
+                           size_t err_len);
 // y[i] = silu(Wg x[i]) (Wu x[i]) for n_tok <= MAGMA_K_RT_MAX_TOK vectors through the register tile:
 // the gate's and the up's rows, of the same type and shape (nrows of ncols), in one
 // launch, each sum in an order set by the shape alone, so a vector's results are the same at every

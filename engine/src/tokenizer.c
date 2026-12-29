@@ -132,6 +132,89 @@ static int decode_text(const magma_tokenizer *t, span s, magma_bytes *out) {
     return 0;
 }
 
+// Code points of letters in scripts other than Latin, first and last of each block. What is not
+// here counts as Latin's company: Latin itself (to U+024F and U+1E00 to U+1EFF), IPA, combining
+// marks, punctuation, currency, arrows, mathematics, box drawing, dingbats, emoji, private use.
+static const uint32_t other_scripts[][2] = {
+    {0x0370, 0x03FF},   {0x0400, 0x052F},   {0x0530, 0x058F}, {0x0590, 0x05FF}, {0x0600, 0x08FF}, {0x0900, 0x0DFF},
+    {0x0E00, 0x0EFF},   {0x0F00, 0x0FFF},   {0x1000, 0x109F}, {0x10A0, 0x10FF}, {0x1100, 0x11FF}, {0x1200, 0x139F},
+    {0x13A0, 0x1DBF},   {0x1F00, 0x1FFF},   {0x2C00, 0x2DFF}, {0x2E80, 0x2FFF}, {0x3000, 0x303F}, {0x3040, 0x30FF},
+    {0x3100, 0x312F},   {0x3130, 0x318F},   {0x3190, 0x31FF}, {0x3200, 0x33FF}, {0x3400, 0x9FFF}, {0xA000, 0xA4CF},
+    {0xA640, 0xA69F},   {0xA800, 0xABFF},   {0xAC00, 0xD7FF}, {0xF900, 0xFAFF}, {0xFB1D, 0xFDFF}, {0xFE30, 0xFE4F},
+    {0xFE70, 0xFEFC},   {0xFF00, 0xFFEF},   {0x10000, 0x1CFFF}, {0x1E000, 0x1EFFF}, {0x20000, 0x3FFFF},
+};
+
+// Whether bytes hold a letter of other_scripts. A character cut after its first byte counts when
+// that byte can only start one of them: 0xCE to 0xE0 (Greek to the Indic scripts) and 0xE3 to
+// 0xEE (CJK, Hangul). 0xE1 (Georgian and Hangul's jamo, but Vietnamese's Latin too), 0xE2
+// (punctuation and symbols), 0xEF and 0xF0 (emoji and their selectors) do not; neither does the
+// tail of a character cut before these bytes.
+static int other_script(const uint8_t *b, size_t n) {
+    for (size_t i = 0; i < n;) {
+        const uint8_t c = b[i];
+        const size_t size = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 1;
+        if (size == 1) {
+            i++;
+            continue;
+        }
+        int whole = i + size <= n;
+        for (size_t k = 1; whole && k < size; k++) whole = (b[i + k] & 0xC0) == 0x80;
+        if (!whole) {
+            if ((c >= 0xCE && c <= 0xE0) || (c >= 0xE3 && c <= 0xEE)) return 1;
+            i++;
+            continue;
+        }
+        uint32_t cp = c & (size == 2 ? 0x1Fu : size == 3 ? 0x0Fu : 0x07u);
+        for (size_t k = 1; k < size; k++) cp = cp << 6 | (b[i + k] & 0x3Fu);
+        for (size_t r = 0; r < sizeof other_scripts / sizeof other_scripts[0]; r++)
+            if (cp >= other_scripts[r][0] && cp <= other_scripts[r][1]) return 1;
+        i += size;
+    }
+    return 0;
+}
+
+int magma_tok_latin(const magma_gguf *g, uint32_t n_vocab, uint8_t *latin, char *err, size_t err_len) {
+    uint64_t n_tok, n_type;
+    const uint8_t *d_tok, *d_type;
+    if (magma_gguf_array(g, "tokenizer.ggml.tokens", MAGMA_V_STRING, &n_tok, &d_tok, err, err_len) != 0 ||
+        magma_gguf_array(g, "tokenizer.ggml.token_type", MAGMA_V_I32, &n_type, &d_type, err, err_len) != 0)
+        return -1;
+    if (n_tok != n_vocab || n_type != n_vocab) {
+        magma_errf(err, err_len, "%llu tokens and %llu token types for a vocabulary of %u", (unsigned long long)n_tok,
+                   (unsigned long long)n_type, n_vocab);
+        return -1;
+    }
+    magma_tokenizer map;  // the byte map alone
+    build_byte_map(&map);
+    magma_bytes piece = {0};
+    for (uint32_t id = 0; id < n_vocab; id++) {
+        const span s = next_str(&d_tok);
+        int32_t ty;
+        memcpy(&ty, d_type + (size_t)id * sizeof ty, sizeof ty);
+        if (ty != TT_NORMAL) {  // a special token's text is its own; undefined and unused tokens decode to nothing
+            latin[id] = (uint8_t)!(is_special_type((uint8_t)ty) && other_script(s.ptr, s.len));
+            continue;
+        }
+        // the bytes the token stands for; a code point that stands for none is judged as itself
+        piece.n = 0;
+        size_t off = 0;
+        while (off < s.len) {
+            const size_t at = off;
+            const uint32_t cpt = magma_utf8_next(s.ptr, s.len, &off);
+            const int known = cpt < sizeof map.cpt_byte / sizeof map.cpt_byte[0] && map.cpt_byte[cpt] >= 0;
+            const uint8_t b = known ? (uint8_t)map.cpt_byte[cpt] : 0;
+            if (known ? magma_bytes_put(&piece, &b, 1) : magma_bytes_put(&piece, s.ptr + at, off - at)) {
+                magma_bytes_free(&piece);
+                magma_errf(err, err_len, "out of memory");
+                return -1;
+            }
+        }
+        latin[id] = (uint8_t)!other_script((const uint8_t *)piece.p, piece.n);
+    }
+    magma_bytes_free(&piece);
+    return 0;
+}
+
 static int ascending(const void *a, const void *b) {
     const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
     return x < y ? -1 : x > y;

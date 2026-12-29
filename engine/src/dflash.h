@@ -70,18 +70,28 @@ int magma_dflash_capture(magma_dflash *d, magma_batch *b, uint32_t il, magma_arg
 uint32_t magma_dflash_first_layer(const magma_dflash *d);
 // The first n rows of the last step stay (magma_fwd_step_keep); all of them until this is called.
 void magma_dflash_keep(magma_dflash *d, uint32_t n);
-// A draft's vocabulary: the tokens below lead and those from trail to the end. The whole one is
-// {n_vocab, n_vocab}. A draft over a subset computes the head's rows of its tokens only, the same
-// values as the whole head's, and proposes from them alone.
+// A draft's vocabulary: the tokens below lead and those from trail to the end, or, with listed
+// set, the drafter's listed tokens (magma_dflash_listed; lead and trail are then not read). The
+// whole one is {n_vocab, n_vocab}. A draft over a subset computes the head's rows of its tokens
+// only, the same values as the whole head's, and proposes from them alone.
 typedef struct {
     uint32_t lead, trail;
+    int listed;
 } magma_df_vocab;
 #define MAGMA_DF_VOCAB_WINDOW 64  // the anchor and the tokens before it a subset must hold
-// The drafter's subsets, narrowest first (on Qwen's 248,320 tokens, Splash 9673ab7's two, the narrow
-// one of Latin script and code first): how many, at most 2, and the i-th, the whole vocabulary for
-// i from their count on.
+// The drafter's subsets, narrowest first: how many, at most 3, and the i-th, the whole vocabulary
+// for i from their count on. On Qwen's 248,320 tokens they are Splash 9673ab7's narrow range, the
+// listed tokens and Splash's wider range.
 uint32_t magma_dflash_subsets(const magma_dflash *d);
 magma_df_vocab magma_dflash_subset(const magma_dflash *d, uint32_t i);
+// The listed tokens, ascending: those of the target's vocabulary with no letter of a script other
+// than Latin (magma_tok_latin), 57.7% of Qwen's. Text in a Latin alphabet other than English has
+// about a fifth of its tokens above both of Splash's ranges, and its drafts read these rows in
+// place of the whole head's. NULL and 0 without subsets.
+const uint32_t *magma_dflash_listed(const magma_dflash *d, uint32_t *n);
+// With on 0 magma_dflash_vocab passes the listed subset by and the rule is the two ranges' alone
+// (--draft-ranges, to measure the list against them); with 1, the default, it reads it again.
+void magma_dflash_use_listed(magma_dflash *d, int on);
 // The vocabulary of a draft after anchor, before[0..n) the tokens before it, as magma_dflash_subset's
 // index: the narrowest subset that holds the anchor and the last MAGMA_DF_VOCAB_WINDOW - 1 tokens
 // before it, else the whole vocabulary (Splash's DFlashDraft::vocabulary).
@@ -130,7 +140,8 @@ int magma_dflash_observe(magma_dflash *d, uint32_t n, uint32_t taken);
 const uint32_t *magma_dflash_top(const magma_dflash *d, uint32_t i);
 // That chain over any logits and selector rows laid out as a draft over v's ([MAGMA_DF_BLOCK - 1]
 // rows of v.lead logits, the tokens below it, then as many rows of the tokens from v.trail; with
-// the whole vocabulary [MAGMA_DF_BLOCK - 1][n_vocab]; the selector's [..][sel_rank]): each row's
+// the whole vocabulary [MAGMA_DF_BLOCK - 1][n_vocab]; with the listed tokens as many rows of
+// theirs, in the list's order; the selector's [..][sel_rank]): each row's
 // top MAGMA_DF_TOP (by value, then lower id) rescored by the codebooks' edge from the token before,
 // the best kept (ties to the higher logit's), from anchor. text: the candidates are rescored also by
 // what followed the chain's last tokens at their earlier places in magma_dflash_text's text, whose

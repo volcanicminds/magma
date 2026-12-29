@@ -243,6 +243,11 @@ const magma_opt_def magma_opts[MAGMA_OPT_COUNT] = {
                                 "<file>", "drafts at every position and writes the candidates, checking none", NULL},
     [MAGMA_OPT_DFLASH_ROWS] = {"--dflash-rows", NULL, MAGMA_T_UINT, 0, B(GENERATE), 2, MAGMA_DF_BLOCK, 0, 0, NULL, NULL,
                                DIAG, "<rows>", "each cycle checks at most rows - 1 of the draft's tokens", NULL},
+    [MAGMA_OPT_DRAFT_RANGES] = {"--draft-ranges", NULL, MAGMA_T_FLAG, 0, SERVED | B(GENERATE), 0, 0, 0, 0, NULL, NULL,
+                                DIAG, NULL,
+                                "the drafter's vocabulary by its two token ranges alone, without the list of "
+                                "Latin-script tokens",
+                                NULL},
     [MAGMA_OPT_FORCE] = {"--force", NULL, MAGMA_T_TEXT, 0, B(GENERATE), 0, 0, 0, 0, NULL, NULL, DIAG, "<ids file>",
                          "generates the file's tokens instead of the picks, to score a draft on another text", NULL},
 

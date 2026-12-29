@@ -152,13 +152,14 @@ static inline float rt_iq4_scale(uint head, uint scales_l, short g) {
 // (i / CH) n + CH tgpig.x + i % CH, summed as the plain tile sums it, and the group writes
 // hc_mixed's value of its CH channels from them and the streams xn ([ne1][4][n]) to dst
 // ([ne1][n]), the gates never written. HC and SW need one group along K.
-template <int FMT, int NF, bool SW, bool HC>
+template <int FMT, int NF, bool SW, bool HC, bool IX>
 static inline void rt_tile(
         constant ggml_metal_kargs_mul_mm & args,
         device const char * src0,
         device const char * src0u,
         device const char * src1,
         device const float * xn,
+        device const uint * rows,
         device       char * dst,
         threadgroup float * shmem,
         uint3  tgpig,
@@ -187,7 +188,9 @@ static inline void rt_tile(
     for (short nf = 0; nf < NF; ++nf) {
         const int i = nf * 8 + (int)fm;
         const int r = min(SW ? row0 + (int)fm : HC ? i / CH * (ne0 / 4) + row0 + i % CH : row0 + i, ne0 - 1);
-        xr[nf] = (SW && nf == 1 ? src0u : src0) + (uint64_t)r * args.nb01;
+        uint64_t mr = (uint64_t)r;
+        if constexpr (IX) mr = rows[r];
+        xr[nf] = (SW && nf == 1 ? src0u : src0) + mr * args.nb01;
     }
     device const float * y0 = (device const float *)(src1 + (uint64_t)min((int)fn, ne1 - 1) * args.nb11) + lb;
     device const float * y1 = (device const float *)(src1 + (uint64_t)min((int)fn + 1, ne1 - 1) * args.nb11) + lb;
@@ -399,7 +402,7 @@ kernel void kernel_mul_rt8(
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]],
         ushort nsg   [[simdgroups_per_threadgroup]]) {
-    rt_tile<FMT, NF, false, false>(args, src0, src0, src1, nullptr, dst, shmem, tgpig, tgpg, tiisg, sgitg, nsg);
+    rt_tile<FMT, NF, false, false, false>(args, src0, src0, src1, nullptr, nullptr, dst, shmem, tgpig, tgpg, tiisg, sgitg, nsg);
 }
 
 // silu(gate x) (up x) over 8 rows a group: buffers gate, up, the vectors, the output.
@@ -416,7 +419,7 @@ kernel void kernel_mul_rt8_swiglu(
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]],
         ushort nsg   [[simdgroups_per_threadgroup]]) {
-    rt_tile<FMT, 2, true, false>(args, src0, src0u, src1, nullptr, dst, shmem, tgpig, tgpg, tiisg, sgitg, nsg);
+    rt_tile<FMT, 2, true, false, false>(args, src0, src0u, src1, nullptr, nullptr, dst, shmem, tgpig, tgpg, tiisg, sgitg, nsg);
 }
 
 // hc_mixed of the product over 2 NF channels of 4 streams a group: buffers the matrix, the vectors,
@@ -434,8 +437,35 @@ kernel void kernel_mul_rt8_hc_mixed(
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]],
         ushort nsg   [[simdgroups_per_threadgroup]]) {
-    rt_tile<FMT, NF, false, true>(args, src0, src0, src1, xn, dst, shmem, tgpig, tgpg, tiisg, sgitg, nsg);
+    rt_tile<FMT, NF, false, true, false>(args, src0, src0, src1, xn, nullptr, dst, shmem, tgpig, tgpg, tiisg, sgitg, nsg);
 }
+
+// The plain tile over listed rows of the matrix: buffers the matrix, the vectors, the list (ne0
+// row numbers), the output. Tile row i is the matrix's row rows[i], summed as the plain tile sums
+// that row; dst [grid.y][ne1][ne0] in the list's order.
+template <int FMT, int NF>
+kernel void kernel_mul_rt8_rows(
+        constant ggml_metal_kargs_mul_mm & args,
+        device const char * src0,
+        device const char * src1,
+        device const uint * rows,
+        device       char * dst,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        uint3  tgpg  [[threadgroups_per_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort nsg   [[simdgroups_per_threadgroup]]) {
+    rt_tile<FMT, NF, false, false, true>(args, src0, src0, src1, nullptr, rows, dst, shmem, tgpig, tgpg, tiisg, sgitg, nsg);
+}
+
+typedef decltype(kernel_mul_rt8_rows<RT_Q4_K, 2>) kernel_mul_rt8_rows_t;
+template [[host_name("kernel_mul_rt8_rows_q4_K_f32")]] kernel kernel_mul_rt8_rows_t kernel_mul_rt8_rows<RT_Q4_K, 2>;
+template [[host_name("kernel_mul_rt8_rows_q5_K_f32")]] kernel kernel_mul_rt8_rows_t kernel_mul_rt8_rows<RT_Q5_K, 2>;
+template [[host_name("kernel_mul_rt8_rows_q6_K_f32")]] kernel kernel_mul_rt8_rows_t kernel_mul_rt8_rows<RT_Q6_K, 2>;
+template [[host_name("kernel_mul_rt8_rows_q8_0_f32")]] kernel kernel_mul_rt8_rows_t kernel_mul_rt8_rows<RT_Q8_0, 2>;
+template [[host_name("kernel_mul_rt8_rows_bf16_f32")]] kernel kernel_mul_rt8_rows_t kernel_mul_rt8_rows<RT_BF16, 2>;
+template [[host_name("kernel_mul_rt8_rows_iq4_xs_f32")]] kernel kernel_mul_rt8_rows_t kernel_mul_rt8_rows<RT_IQ4_XS, 2>;
 
 // NF as the host's rt_hc_kernel states it: Q6_K's four fragments spill
 typedef decltype(kernel_mul_rt8_hc_mixed<RT_Q8_0, 4>) kernel_mul_rt8_hc_mixed_t;
