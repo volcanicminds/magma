@@ -4375,28 +4375,28 @@ static int test_models(void) {
     magma_args_free(&a);
     failed |= report(!clash && moved, "options: those of before the command read after it too, no two of one name");
 
-    // The help's overview keeps to 80 columns and has the everyday commands; help all has every one.
+    // The help's two lists keep to 80 columns and have every command between them, each once.
     char line[1024], word[64];
     int seen[2][MAGMA_CMD_COUNT] = {{0}}, wide = 0;
-    for (int all = 0; all < 2; all++) {
+    for (int adv = 0; adv < 2; adv++) {
         FILE *f = tmpfile();
         if (!f) return report(0, "help: no temporary file");
-        magma_help(f, all ? MAGMA_HELP_ALL : MAGMA_HELP_OVERVIEW);
+        magma_help(f, adv ? MAGMA_HELP_ADVANCED : MAGMA_HELP_OVERVIEW);
         rewind(f);
         while (fgets(line, sizeof line, f)) {
-            wide |= !all && strcspn(line, "\n") > 80;
+            wide |= strcspn(line, "\n") > 80;
             if (strncmp(line, "  ", 2) != 0 || sscanf(line, "%63[^ :\n]", word) == 1) continue;
             if (sscanf(line, " %63[^ :\n]", word) == 1 && magma_cmd_find(word) != MAGMA_CMD_COUNT)
-                seen[all][magma_cmd_find(word)]++;
+                seen[adv][magma_cmd_find(word)]++;
         }
         fclose(f);
     }
     int every = 1;
-    for (int c = 0; c < MAGMA_CMD_COUNT; c++) every &= seen[1][c] == 1 && seen[0][c] <= 1;
+    for (int c = 0; c < MAGMA_CMD_COUNT; c++) every &= seen[0][c] + seen[1][c] == 1;
     failed |= report(!wide && every && seen[0][MAGMA_CMD_SETUP] && seen[0][MAGMA_CMD_SERVE] && seen[0][MAGMA_CMD_LS] &&
                          seen[0][MAGMA_CMD_BENCHMARK] && magma_cmd_find("list") == MAGMA_CMD_LS &&
                          magma_cmd_find("nope") == MAGMA_CMD_COUNT,
-                     "help: the overview in 80 columns with the everyday commands, help all with every command once");
+                     "help: the everyday commands and the advanced ones in 80 columns, every command in one of the two");
     return failed;
 }
 

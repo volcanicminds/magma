@@ -125,7 +125,7 @@ Qwen4 thinks before it answers; `"chat_template_kwargs": {"enable_thinking": fal
 
 ## Main server options
 
-`magma help serve` lists them all; `magma help` shows the commands by section.
+`magma help serve` lists them all; `magma help` shows the everyday commands, `magma help advanced` the others.
 
 | Option | Effect |
 | --- | --- |

@@ -338,7 +338,7 @@ const size_t magma_opt_n_needs = sizeof magma_opt_needs / sizeof magma_opt_needs
 
 const magma_cmd_def magma_cmds[MAGMA_CMD_COUNT] = {
     [MAGMA_CMD_KL] = {"kl", "<gguf> <llama-perplexity base file> [chunks]",
-                      "KL divergence and perplexity against llama-perplexity's base logits", 2, 3, 0},
+                      "KL divergence and perplexity against llama-perplexity's logits", 2, 3, 0},
     [MAGMA_CMD_GENERATE] = {"generate", "<gguf> <tokens to generate> <prompt ids file>",
                             "greedy decoding on the GPU after a batched prompt", 3, 3, 0},
     [MAGMA_CMD_SPEED] = {"speed", "<gguf> <token ids file> <depth>... (ascending, at most " STR(MAGMA_SPEED_DEPTHS) ")",
@@ -404,8 +404,8 @@ const magma_cmd_def magma_cmds[MAGMA_CMD_COUNT] = {
                        1, 0},
     [MAGMA_CMD_WIZARD] = {"wizard", "[<settings file>]",
                           "asks for the server's settings and writes them, by default to magma-settings.json", 0, 1, 0},
-    [MAGMA_CMD_HELP] = {"help", "[<command> | all]",
-                        "the everyday commands, one command's arguments and options, or every command", 0, 1, 0},
+    [MAGMA_CMD_HELP] = {"help", "[<command> | advanced]",
+                        "the everyday commands, one command's arguments and options, or the other commands", 0, 1, 0},
     [MAGMA_CMD_LOAD] = {"load", "<gguf>", "loads the model's weights on the GPU", 1, 1, 0},
     [MAGMA_CMD_REF] = {"ref", "<gguf> <tokens to generate> <prompt token id>...", "the CPU reference forward", 3,
                        MAGMA_ARGS_ANY, 0},
@@ -415,7 +415,7 @@ const magma_cmd_def magma_cmds[MAGMA_CMD_COUNT] = {
     [MAGMA_CMD_KERNELS] = {"kernels", "<gguf>", "checks the matrix products against the CPU", 1, 1, 0},
     [MAGMA_CMD_MVTIME] = {"mvtime", "<gguf>", "times the matrix products", 1, 1, 0},
     [MAGMA_CMD_EXPTIME] = {"exptime", "<gguf>",
-                           "checks the routed experts' products, then times the step's, from the file alone",
+                           "checks the routed experts' products, then times a step's",
                            1, 1, 0},
     [MAGMA_CMD_CODETIME] = {"codetime", "", "times EXL3's 2-bit decode against IQ2_XS on synthetic weights", 0, 0, 0},
     [MAGMA_CMD_INFO] = {"info", "", "the Mac's GPU and memory", 0, 0, 0},
@@ -732,69 +732,70 @@ static void print_opt_help(FILE *out, magma_opt o) {
     fprintf(out, "\n");
 }
 
-// The sections of the help, in the order of use. A command in none is a measure or a check of the
-// engine: magma help all lists it, the overview only says how many there are.
+// The sections of the help, in the order of use: the everyday ones in the overview, the others in
+// magma help advanced, which ends with every command in no section, the engine's measures and checks.
 typedef struct {
+    int advanced;
     const char *title;
     struct {
         magma_cmd cmd;
-        const char *args, *brief;  // for the overview: one line of 80 columns
+        const char *args, *brief;  // one line of 80 columns
     } c[8];  // up to the first with no brief
 } help_section;
 
 static const help_section help_sections[] = {
-    {"Models",
+    {0, "Models",
      {{MAGMA_CMD_SETUP, "[<model>]", "prepare a model, or change its answers"},
       {MAGMA_CMD_LS, "", "list the models (also: list)"},
       {MAGMA_CMD_ADD, "<gguf> [<name>]", "add a model file as it is"},
       {MAGMA_CMD_RM, "<name>", "remove a model and the files made for it"}}},
-    {"Use",
+    {0, "Use",
      {{MAGMA_CMD_SERVE, "[<model>]", "start the OpenAI-compatible server"},
-      {MAGMA_CMD_BENCHMARK, "[<model>]", "measure a model's speed on this Mac"},
-      {MAGMA_CMD_WIZARD, "[<file>]", "write the server's settings to a file"},
-      {MAGMA_CMD_RUN, "<file>", "start what a settings file holds"}}},
-    {"This program",
-     {{MAGMA_CMD_HELP, "[<command> | all]", "a command's options, or every command"},
-      {MAGMA_CMD_INFO, "", "show the Mac's GPU and memory"},
-      {MAGMA_CMD_SELFTEST, "", "run the engine's own tests"},
+      {MAGMA_CMD_BENCHMARK, "[<model>]", "measure a model's speed on this Mac"}}},
+    {0, "This program",
+     {{MAGMA_CMD_HELP, "[<command>]", "this list, or a command's arguments and options"},
       {MAGMA_CMD_UNINSTALL, "", "delete what magma made on this Mac"}}},
-    {"Steps of setup, one by one",
+    {1, "Settings in a file",
+     {{MAGMA_CMD_WIZARD, "[<file>]", "write the server's settings to a file"},
+      {MAGMA_CMD_RUN, "<file>", "start what a settings file holds"}}},
+    {1, "This Mac and the engine",
+     {{MAGMA_CMD_INFO, "", "show the Mac's GPU and memory"},
+      {MAGMA_CMD_SELFTEST, "", "run the engine's own tests"}}},
+    {1, "Steps of setup, one by one",
      {{MAGMA_CMD_PROFILE, "<gguf>", "measure this Mac"},
       {MAGMA_CMD_REALIGN, "<gguf> <out>", "copy a model aligned to 4 KiB, for less CPU work"},
       {MAGMA_CMD_DRAFTER, "<folder> <out>", "convert a DFlash 2 drafter to GGUF"},
       {MAGMA_CMD_AHEAD, "<gguf>", "fit the read-ahead, for fewer waits on the SSD"},
       {MAGMA_CMD_RECOMMEND, "<gguf> ...", "measure the expert cache a model needs"}}},
-    {"A model of your own", {{MAGMA_CMD_MIX, "<gguf> ...", "mix the experts of two quantizations"}}},
+    {1, "A model of your own", {{MAGMA_CMD_MIX, "<gguf> ...", "mix the experts of two quantizations"}}},
 };
 
-static void help_overview(FILE *out, int all) {
+static void help_list(FILE *out, int advanced) {
     char listed[MAGMA_CMD_COUNT] = {0};
-    int n = 0;
     fprintf(out, "usage: magma <command> [arguments] [options]\n");
     for (size_t s = 0; s < sizeof help_sections / sizeof *help_sections; s++) {
         const help_section *h = &help_sections[s];
-        fprintf(out, "\n%s\n", h->title);
+        if (h->advanced == advanced) fprintf(out, "\n%s\n", h->title);
         for (size_t k = 0; k < sizeof h->c / sizeof *h->c && h->c[k].brief; k++) {
-            const magma_cmd_def *d = &magma_cmds[h->c[k].cmd];
             listed[h->c[k].cmd] = 1;
-            if (all) fprintf(out, "  %s%s%s: %s\n", d->name, *d->args ? " " : "", d->args, d->help);
-            else fprintf(out, "  %-10s %-17s  %s\n", d->name, h->c[k].args, h->c[k].brief);
+            if (h->advanced == advanced)
+                fprintf(out, "  %-10s %-15s  %s\n", magma_cmds[h->c[k].cmd].name, h->c[k].args, h->c[k].brief);
         }
     }
-    if (all) fprintf(out, "\nMeasures and checks of the engine\n");
-    for (int c = 0; c < MAGMA_CMD_COUNT; c++) {
-        const magma_cmd_def *d = &magma_cmds[c];
-        if (listed[c]) continue;
-        n++;
-        if (all) fprintf(out, "  %s%s%s: %s\n", d->name, *d->args ? " " : "", d->args, d->help);
+    if (advanced) {
+        // Their own help lines, which keep to 80 columns here (selftest).
+        fprintf(out, "\nMeasures and checks of the engine\n");
+        for (int c = 0; c < MAGMA_CMD_COUNT; c++)
+            if (!listed[c]) fprintf(out, "  %-13s  %s\n", magma_cmds[c].name, magma_cmds[c].help);
     }
     fprintf(out, "\nmagma help <command>: its arguments and options\n");
-    if (!all) fprintf(out, "magma help all: every command, with %d measures and checks of the engine\n", n);
+    if (advanced) fprintf(out, "magma help: the everyday commands\n");
+    else fprintf(out, "magma help advanced: settings files, the steps of setup, checks of the engine\n");
 }
 
 void magma_help(FILE *out, int cmd) {
     if (cmd < 0 || cmd >= MAGMA_CMD_COUNT) {
-        help_overview(out, cmd == MAGMA_HELP_ALL);
+        help_list(out, cmd == MAGMA_HELP_ADVANCED);
         return;
     }
     fprintf(out, "usage: magma [options] %s%s%s [options]\n%s\n", magma_cmds[cmd].name,

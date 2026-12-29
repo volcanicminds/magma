@@ -6445,8 +6445,8 @@ static int run_command(const magma_args *a, const char *argv0) {
     case MAGMA_CMD_WIZARD:
         return magma_wizard(n ? P[0] : MAGMA_WIZARD_FILE, argv0, profile_path, stdin, stdout);
     case MAGMA_CMD_HELP:
-        if (n == 0 || strcmp(P[0], "all") == 0) {
-            magma_help(stdout, n ? MAGMA_HELP_ALL : MAGMA_HELP_OVERVIEW);
+        if (n == 0 || strcmp(P[0], "advanced") == 0) {
+            magma_help(stdout, n ? MAGMA_HELP_ADVANCED : MAGMA_HELP_OVERVIEW);
             return 0;
         }
         if (magma_cmd_find(P[0]) == MAGMA_CMD_COUNT) break;

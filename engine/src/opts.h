@@ -284,9 +284,9 @@ void magma_args_sampling(const magma_args *a, magma_sampling *on, magma_sampling
 int magma_args_kv(const magma_args *a);
 
 // The help: one command's arguments and options, or with one of the two below the everyday commands
-// by section, a line each, or every command with its arguments.
+// or all the others, by section, a line each.
 #define MAGMA_HELP_OVERVIEW (-1)
-#define MAGMA_HELP_ALL (-2)
+#define MAGMA_HELP_ADVANCED (-2)
 void magma_help(FILE *out, int cmd);
 // The command of a name ("list" is ls), MAGMA_CMD_COUNT for none.
 magma_cmd magma_cmd_find(const char *name);
