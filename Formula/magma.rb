@@ -1,8 +1,8 @@
 class Magma < Formula
   desc "Runs mixture-of-experts models larger than the Mac's memory"
   homepage "https://github.com/volcanicminds/magma"
-  url "https://github.com/volcanicminds/magma/archive/refs/tags/v0.2.2.tar.gz"
-  sha256 "d6a9e1a66f94fc9b3965a38859512c674442484ef5943b7c169a4ffd32ac219a"
+  url "https://github.com/volcanicminds/magma/archive/refs/tags/v0.2.3.tar.gz"
+  sha256 "1a8e4d2f9e883d077ef9cb646c2432de8e77da8685c3d9fc32118890a01255e1"
   license all_of: ["MIT", "Apache-2.0"]
 
   depends_on arch: :arm64
