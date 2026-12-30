@@ -24,25 +24,25 @@ The server handles one request at a time and reads text only. Images, `response_
 
 ## Performance
 
-magma 0.2.3 against [Splash](https://github.com/paperniuk/splash) 1.9.1-m1 and [llama.cpp](https://github.com/ggml-org/llama.cpp) at commit `a730967`, all on Qwen4-35B-A3B and an M1 Pro with 16 GB. magma runs its default model, IQ2_S with [EXL3 experts](#the-exl3-experts), which the other two cannot open; they run the plain IQ2_S file. magma was measured on 29 December 2026, llama.cpp on 27 December and Splash on 22 December. The prompts are code of 7,936 (8K), 130,816 (128K) and 261,888 (256K) tokens, followed by 256 tokens decoded greedily.
+magma 0.2.4 against [Splash](https://github.com/paperniuk/splash) 1.9.1-m1 and [llama.cpp](https://github.com/ggml-org/llama.cpp) at commit `a730967`, all on Qwen4-35B-A3B and an M1 Pro with 16 GB. magma runs its default model, IQ2_S with [EXL3 experts](#the-exl3-experts), which the other two cannot open; they run the plain IQ2_S file. magma was measured on 30 December 2026, llama.cpp on 27 December and Splash on 22 December. The prompts are code of 7,936 (8K), 130,816 (128K) and 261,888 (256K) tokens, followed by 256 tokens decoded greedily.
 
 | Context | | magma | Splash | llama.cpp |
 | --- | --- | --- | --- | --- |
-| 8K | Prompt read, tokens a second | 520 | 490 | 298 |
-| | Decode, tokens a second | 87 | 65 | 29 |
-| | Rise in wired memory, GB | 10.21 | 10.72 | 12.65 |
-| 128K | Prompt read, tokens a second | 509 | 472 | 204 |
-| | Decode, tokens a second | 88 | 40 | 12 |
+| 8K | Prompt read, tokens a second | 534 | 490 | 298 |
+| | Decode, tokens a second | 88 | 65 | 29 |
+| | Rise in wired memory, GB | 10.16 | 10.72 | 12.65 |
+| 128K | Prompt read, tokens a second | 521 | 472 | 204 |
+| | Decode, tokens a second | 87 | 40 | 12 |
 | | Rise in wired memory, GB | 10.28 | 11.38 | 10.91 |
-| 256K | Prompt read, tokens a second | 485 | 451 | 182 |
-| | Decode, tokens a second | 72 | 38 | 11 |
-| | Rise in wired memory, GB | 10.34 | 10.94 | 11.08 |
+| 256K | Prompt read, tokens a second | 503 | 451 | 182 |
+| | Decode, tokens a second | 73 | 38 | 11 |
+| | Rise in wired memory, GB | 10.26 | 10.94 | 11.08 |
 
 On the same plain IQ2_S file as the others, magma 0.2.0, the last version measured on it, read 516, 507 and 483 tokens a second and decoded 78, 71 and 58.
 
-Each figure is the middle of the range over repeated runs, which differ by less than 4%, or by up to 8% for the decode at 256K, where Splash wrote two different texts and magma decoded both. llama.cpp's 256K is a single run.
+Each figure is the middle of the range over repeated runs, which differ by less than 5%, or by up to 8% for the decode at 256K, where Splash wrote two different texts and magma decoded both. llama.cpp's 256K is a single run.
 
-magma and Splash used a DFlash 2 drafter, with memory budgets of 10.4 to 10.5 GB and 11.1 GB. The speed of a drafter depends on the text and the two engines write slightly different ones, so magma was made to decode Splash's; on its own text it decoded 66 tokens a second at 8K and 91 at 128K.
+magma and Splash used a DFlash 2 drafter, with memory budgets of 10.4 to 10.5 GB and 11.1 GB. The speed of a drafter depends on the text and the two engines write slightly different ones, so magma was made to decode Splash's; on its own text it decoded 80 tokens a second at 8K and 83 at 128K.
 
 llama.cpp has the fastest settings found for it in 26 trials on this Mac: the KV cache at 8 bits and no drafter, which made it slower here (28 tokens a second at 8K with drafts of 3 tokens, 21 with 7). At 8K the whole model is in GPU memory. At 128K that no longer fits, so it runs with its own cache of experts (`--moe-cache-fit`), set to 4,500 MiB at 128K and 2,000 MiB at 256K, sizes that decoded about twice as fast as the ones it picks by itself. Leaving the experts of six layers to the CPU decoded faster still at 128K, 18 tokens a second against 15 in a trial with a short prompt, but read the prompt 2.7 times slower.
 
@@ -141,7 +141,7 @@ These files have been run with magma on an M1 Pro with 16 GB. Each name links to
 
 | Model | magma | Download | 8K, read / decode | 128K, read / decode | 256K, read / decode | Closeness to the original | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [Qwen4-35B-A3B, IQ2_S with EXL3 experts](https://huggingface.co/volcanicminds/Qwen4-35B-A3B-IQ2_S-EXL3-magma) | 0.2.3 | 22.8 GB | 520 / 87 | 509 / 88 | 485 / 71 | 91.3% | the model `setup` proposes ([what it is](#the-exl3-experts)) |
+| [Qwen4-35B-A3B, IQ2_S with EXL3 experts](https://huggingface.co/volcanicminds/Qwen4-35B-A3B-IQ2_S-EXL3-magma) | 0.2.4 | 22.8 GB | 534 / 88 | 521 / 87 | 503 / 72 | 91.4% | the model `setup` proposes ([what it is](#the-exl3-experts)) |
 | [Qwen4-35B-A3B, IQ2_S](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF) | 0.2.0 | 24.5 GB | 516 / 78 | 507 / 71 | 483 / 60 | 90.2% | `magma setup qwen4-iq2s` |
 | [Qwen4-35B-A3B QUASAR, IQ2_S](https://huggingface.co/QUASAR-QAT/Qwen4-35B-A3B-GGUF) | 0.1.4 | 13.4 GB | 502 / 72 | 491 / 61 | 468 / 54 | 92.0% | separate n-gram table; needs magma 0.1.4 |
 | [Qwen4-35B-A3B GSQ-RCO, IQ2_S](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | 0.1.4 (128K: 0.1.3) | 13.4 GB | 514 / 70 | 483 / 57 | 478 / 54 | 91.4% | separate n-gram table |
@@ -149,7 +149,7 @@ These files have been run with magma on an M1 Pro with 16 GB. Each name links to
 | [Swift-Qwen4-35B-A3B, IQ2_S](https://huggingface.co/bartowski/ukisai_Swift-Qwen4-35B-A3B-GGUF) | 0.1.4 | 24.5 GB | 521 / 71 | 507 / 64 | 482 / 55 | not measured | fine-tune of Qwen4-35B-A3B |
 | [Ornith-1.5-35B-A3B, IQ2_S](https://huggingface.co/bartowski/Ornith-1.5-35B-A3B-GGUF) | 0.1.4 | 11.5 GB | 563 / 50 | 176 / 25 | 100 / 17 | not measured | no drafter, which is for Qwen4 models only |
 
-Speeds are in tokens a second: the prompt read, then the decode. The magma column is the version they were measured on, the latest there is for each model. All were taken from 23 to 29 December 2026, with code prompts of 7,936 (8K), 130,816 (128K) and 261,888 (256K) tokens, 256 tokens decoded, a memory budget of 10.4 GB at 8K and 10.5 GB beyond, and the GPU wired limit at 13,312 MiB. At each length every model decoded the same text, one that Splash wrote. [Performance](#performance) has two of them at 256K, which is why the default model's decode differs there. At 128K and beyond Ornith's context takes the memory its experts would use, so it reads more of them from the SSD and slows down more than the others.
+Speeds are in tokens a second: the prompt read, then the decode. The magma column is the version they were measured on, the latest there is for each model. All were taken from 23 to 30 December 2026, with code prompts of 7,936 (8K), 130,816 (128K) and 261,888 (256K) tokens, 256 tokens decoded, a memory budget of 10.4 GB at 8K and 10.5 GB beyond, and the GPU wired limit at 13,312 MiB. At each length every model decoded the same text, one that Splash wrote. [Performance](#performance) has two of them at 256K, which is why the default model's decode differs there. At 128K and beyond Ornith's context takes the memory its experts would use, so it reads more of them from the SSD and slows down more than the others.
 
 Closeness to the original is how often the model's most likely next token is also the first choice of Qwen4-35B-A3B at Q5_K_M, a much less compressed copy, over 15,345 tokens of code. It measures how much of the original the compression keeps. How well each model does a task has not been compared here.
 
@@ -165,21 +165,21 @@ magma serve quasar
 
 ### The EXL3 experts
 
-The default model is the plain IQ2_S file with other experts in 39 of its 40 layers, which come from [an EXL3 copy of the same model](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-2.0bpw) at 2 bits a weight. They are smaller, so all the experts take 8.3 GB against 10.1 and more of them stay in memory, and they are quicker to unpack when several tokens are checked together. The last layer keeps the plain file's experts, which have more bits, because it is the one where more bits help most. Only magma 0.2.0 or later opens this file.
+The default model is the plain IQ2_S file with other experts in 39 of its 40 layers, which come from [an EXL3 copy of the same model](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-2.0bpw) at 2 bits a weight. They are smaller, so all the experts take 8.3 GB against 10.1 and more of them stay in memory, and they are quicker to unpack when several tokens are checked together. The last layer keeps the plain file's experts, which have more bits, because it is the one where more bits help most. The scales of the EXL3 experts are then refitted, one factor for each channel, on Italian, English, code and conversations with tools, to bring their results nearer to those of 4-bit experts. Only magma 0.2.0 or later opens this file.
 
 It was compared with the plain file beyond code, both against the same model with 4-bit experts, by how often the first choice is the same:
 
 | Text | Plain IQ2_S | Default model |
 | --- | --- | --- |
-| Italian prose | 77.7% | 79.4% |
-| English prose | 84.1% | 86.9% |
-| Conversations with tools | 80.7% | 84.1% |
+| Italian prose | 77.7% | 79.9% |
+| English prose | 84.1% | 87.1% |
+| Conversations with tools | 80.7% | 83.9% |
 
 On four coding tasks run three times each, the plain file and the default of 0.2.1 both passed 11 runs of 12. With so few runs only a large difference would show.
 
-The default of 0.2.1 had EXL3 experts in layer 39 too. The new file is closer to the original on every text measured, most of all on Italian, and decodes about 1% slower at 8K and 2% at 128K and 256K. Models already set up stay as they are: to add the new one, run `magma setup` and choose the first download. `magma rm <name>` removes the old one.
+The refit is new in 0.2.4. Against the default of 0.2.2 and 0.2.3, the same file without it, the mean KL divergence is 3.3% lower on the Italian text and 1.4% on code; on the English one and on conversations the difference is within the error of the measure. Models already set up stay as they are: to add the new one, run `magma setup` and choose the first download. `magma rm <name>` removes the old one.
 
-The file can also be made on your Mac from its two sources. Three of the EXL3 copy's twelve parts are enough, 12.9 GB:
+The file without the refit, the default of 0.2.2 and 0.2.3, can also be made on your Mac from its two sources. Three of the EXL3 copy's twelve parts are enough, 12.9 GB:
 
 ```sh
 for n in 10 11 12; do
