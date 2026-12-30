@@ -8,6 +8,7 @@
 #define MAGMA_FWD_H
 
 #include <stdio.h>
+#include <sys/uio.h>
 
 #include "dflash.h"
 #include "experts.h"
@@ -224,23 +225,37 @@ int magma_fwd_restore(magma_fwd *f, magma_fwd_checkpoint *c, char *err, size_t e
 
 // Prompt states on disk: what a restorable checkpoint holds and the cache rows
 // below its position, written out and read back into a forward of the same model and format, so a
-// sequence goes on after a restart or after another sequence. The regions, in this order: each
-// DeltaNet layer's window then state, by layer; qwen4exp's n-gram history; the tokens before the
-// next (MAGMA_PLE_MAX_NGRAM int32); with the MTP draft and mtp_has_h, the trunk's state the draft
-// reads (magma_hidden_len floats); then each attention layer's, by layer: key rows, then value
-// rows, below n_pos (with the 8-bit cache the halves of the first min(n_pos, kv_f16) positions,
-// then the q8_0 blocks of every position, keys then values), and qwen4exp's raw indexer keys of the
-// incomplete pool before n_pos (none at a pool's start) and pooled keys of the whole pools below it;
-// then the MTP layer's cells below mtp_done the same way, in halves. Invariant: a change to this
-// list or to a region's layout raises MAGMA_FWD_STATE_VERSION, which a file carries.
-#define MAGMA_FWD_STATE_VERSION 2
+// sequence goes on after a restart or after another sequence. A state is handed over in parts, in
+// order. Part 0 is what every position changes: each DeltaNet layer's window then state, by layer;
+// qwen4exp's n-gram history; the tokens before the next (MAGMA_PLE_MAX_NGRAM int32); with the MTP
+// draft and mtp_has_h, the trunk's state the draft reads (magma_hidden_len floats); qwen4exp's raw
+// indexer keys of the incomplete pool before n_pos, by attention layer (none at a pool's start), and
+// those of the MTP layer before mtp_done. Part i holds the rows of the positions from (i - 1) *
+// MAGMA_FWD_STATE_ROWS up to i * MAGMA_FWD_STATE_ROWS that are below n_pos, which later positions
+// leave as they are: each attention layer's, by layer, key rows then value rows (with the 8-bit cache
+// the halves of those below kv_f16, then the q8_0 blocks, keys then values) and qwen4exp's pooled
+// keys of the whole pools that end there; then the MTP layer's cells below mtp_done the same way, in
+// halves. Invariant: a change to this list, to a part's layout or to the rows a part holds raises
+// MAGMA_FWD_STATE_VERSION, which a file carries.
+#define MAGMA_FWD_STATE_VERSION 3
+#define MAGMA_FWD_STATE_ROWS 512
+#define MAGMA_FWD_STATE_PAGE 16384  // the parts' rooms are whole pages
 typedef struct {
     uint32_t n_pos;     // the sequence's positions held
     uint32_t mtp_done;  // the MTP draft's cells of the sequence, up to n_pos; 0 without the draft
     int mtp_has_h;      // the trunk's state for the draft is held
 } magma_fwd_state_pos;
-// A region's bytes at p: the writer reads them, the reader fills them. 0, or -1 to stop.
-typedef int (*magma_fwd_state_io)(void *ctx, void *p, uint64_t n);
+// A part's pieces in memory, in order: the writer reads them, the reader fills them. room is the most
+// bytes the part takes at any position, so the parts laid out by their rooms stay in place as the
+// sequence grows.
+typedef struct {
+    uint32_t i;
+    uint64_t room;
+    const struct iovec *v;
+    int n;
+} magma_fwd_state_part;
+// 0, or -1 to stop.
+typedef int (*magma_fwd_state_io)(void *ctx, const magma_fwd_state_part *p);
 // The model's key, magma_fnv64 of the first MAGMA_AHEAD_FIT_KEY_BYTES bytes of layer 1's router, which
 // ties read-ahead matrices and prompt states to it, and the forward's format a state must match:
 // kv_f16 0 with the f16 cache, else the positions the 8-bit cache keeps in halves; mtp 1 with the MTP
@@ -263,13 +278,15 @@ void magma_fwd_state_format(const magma_fwd *f, uint32_t *kv_f16, int *v4, int *
 // checkpoint rules), and then nothing is written of it.
 int magma_fwd_state_of(const magma_fwd *f, const magma_fwd_checkpoint *c, magma_fwd_state_pos *s, char *err,
                        size_t err_len);
-// The regions' bytes for s on this forward.
+// The parts of s, and the bytes they take on this forward laid out by their rooms: up to the end of
+// the last one's pieces. 0 when out of memory.
+uint32_t magma_fwd_state_parts(const magma_fwd_state_pos *s);
 uint64_t magma_fwd_state_bytes(const magma_fwd *f, const magma_fwd_state_pos *s);
-// Hands io checkpoint c's regions in order; c must be restorable. No batch may be in flight. 0, or
+// Hands io checkpoint c's parts in order; c must be restorable. No batch may be in flight. 0, or
 // -1 with the reason in err (io's failure: "stopped").
 int magma_fwd_state_write(const magma_fwd *f, const magma_fwd_checkpoint *c, magma_fwd_state_io io, void *ctx,
                           char *err, size_t err_len);
-// Resets the forward and has io fill the regions of s, then stands at s->n_pos as after a restore:
+// Resets the forward and has io fill the parts of s, then stands at s->n_pos as after a restore:
 // the next token goes there, earlier checkpoints are void. No batch may be in flight. 0, or -1
 // with the reason in err, the forward then reset.
 int magma_fwd_state_read(magma_fwd *f, const magma_fwd_state_pos *s, magma_fwd_state_io io, void *ctx, char *err,

@@ -4410,26 +4410,24 @@ static int cmd_stepcheck(const char *path, const char *ids_path) {
     return ok && (n_diff == 0 || fast_opt) && n_pick_diff == 0 ? 0 : 1;
 }
 
-// The bytes of a state in memory, for magma_fwd_state_write and magma_fwd_state_read.
+// A state's parts in memory, each at its room, for magma_fwd_state_write and magma_fwd_state_read.
 typedef struct {
     uint8_t *p;
-    uint64_t at, len;
+    uint64_t at, len;  // where the next part goes, the bytes at p
+    int out;           // from p into the forward
 } mem_state;
 
-static int mem_put(void *ctx, void *p, uint64_t n) {
+static int mem_part(void *ctx, const magma_fwd_state_part *p) {
     mem_state *s = ctx;
-    if (n > s->len - s->at) return -1;
-    memcpy(s->p + s->at, p, n);
-    s->at += n;
-    return 0;
-}
-
-static int mem_get(void *ctx, void *p, uint64_t n) {
-    mem_state *s = ctx;
-    if (n > s->len - s->at) return -1;
-    memcpy(p, s->p + s->at, n);
-    s->at += n;
-    return 0;
+    uint64_t at = s->at;
+    for (int k = 0; k < p->n; k++) {
+        const uint64_t n = p->v[k].iov_len;
+        if (at > s->len || n > s->len - at) return -1;
+        memcpy(s->out ? p->v[k].iov_base : s->p + at, s->out ? s->p + at : p->v[k].iov_base, n);
+        at += n;
+    }
+    s->at += p->room;
+    return at <= s->at ? 0 : -1;
 }
 
 // magma restorecheck: a state taken back leaves nothing behind. From each prefix, at every place in
@@ -4486,8 +4484,8 @@ static int cmd_restorecheck(const char *path, const char *ids_path) {
         ok = engine_prompt(&e, ids, n, 0) == 0 && save_said(e.f, c);
         if (ok && (magma_fwd_state_of(e.f, c, &at, err, sizeof err) != 0 ||
                    !(st.p = malloc(st.len = magma_fwd_state_bytes(e.f, &at))) ||
-                   magma_fwd_state_write(e.f, c, mem_put, &st, err, sizeof err) != 0 || st.at != st.len)) {
-            fprintf(stderr, "the state at position %u: %s\n", n, !st.p ? "out of memory" : st.at != st.len ? "its size" : err);
+                   magma_fwd_state_write(e.f, c, mem_part, &st, err, sizeof err) != 0)) {
+            fprintf(stderr, "the state at position %u: %s\n", n, st.p ? err : "out of memory");
             ok = 0;
         }
         for (int r = 0; ok && r < RUNS; r++) {
@@ -4500,7 +4498,8 @@ static int cmd_restorecheck(const char *path, const char *ids_path) {
                 magma_fwd_reset(e.f);
                 magma_fwd_poison_caches(e.f, need);
                 st.at = 0;
-                rc = magma_fwd_state_read(e.f, &at, mem_get, &st, err, sizeof err);
+                st.out = 1;
+                rc = magma_fwd_state_read(e.f, &at, mem_part, &st, err, sizeof err);
             }
             if (rc) {
                 fprintf(stderr, "position %u, %s: %s\n", n, run_name[r], err);

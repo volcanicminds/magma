@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/clonefile.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1795,6 +1796,160 @@ static int test_states_crc(void) {
     printf("%s prompt states' CRC-32C: check value %s, hardware and bitwise %s over every length and alignment, "
            "chaining %s, one flipped bit %s\n", failed ? "FAIL" : "ok", check ? "as published" : "wrong",
            agree ? "agree" : "differ", chained ? "holds" : "broken", planted ? "caught" : "missed");
+    return failed;
+}
+
+// A prompt state of a made-up forward: a fixed part of two pieces, one of odd length, and rows of two
+// arrays, one a position and one every fourth. The hand stops before part `stop` of its second pass.
+enum { FAKE_POS = 3000, FAKE_FIXED = 5003, FAKE_ROW = 48, FAKE_POOL = 16 };
+typedef struct {
+    uint8_t fixed[FAKE_FIXED], rows[FAKE_POS * FAKE_ROW], pool[FAKE_POS / 4 * FAKE_POOL];
+} fake_state;
+typedef struct {
+    fake_state *s;
+    uint32_t n_pos, stop, passes;
+} fake_src;
+
+static int fake_hand(void *src, magma_fwd_state_io io, void *ctx) {
+    fake_src *f = src;
+    f->passes++;
+    const uint32_t each = MAGMA_FWD_STATE_ROWS, parts = magma_fwd_state_parts(&(magma_fwd_state_pos){.n_pos = f->n_pos});
+    for (uint32_t i = 0; i < parts; i++) {
+        if (f->stop && f->passes == 2 && i == f->stop) return -1;
+        struct iovec v[2];
+        uint64_t room = MAGMA_FWD_STATE_PAGE;
+        if (i == 0) {
+            v[0] = (struct iovec){f->s->fixed, 1001};
+            v[1] = (struct iovec){f->s->fixed + 1001, FAKE_FIXED - 1001};
+        } else {
+            const uint32_t from = (i - 1) * each, to = from + each < f->n_pos ? from + each : f->n_pos;
+            v[0] = (struct iovec){f->s->rows + from * FAKE_ROW, (to - from) * FAKE_ROW};
+            v[1] = (struct iovec){f->s->pool + from / 4 * FAKE_POOL, (to / 4 - from / 4) * FAKE_POOL};
+            room = each * FAKE_ROW + each / 4 * FAKE_POOL;
+        }
+        const magma_fwd_state_part p = {.i = i, .room = room, .v = v, .n = v[1].iov_len ? 2 : 1};
+        if (io(ctx, &p) != 0) return -1;
+    }
+    return 0;
+}
+
+static magma_states_head fake_head(uint32_t n_pos) {
+    const uint32_t each = MAGMA_FWD_STATE_ROWS, last = (n_pos - 1) / each, rows = n_pos - last * each;
+    return (magma_states_head){.version = MAGMA_FWD_STATE_VERSION, .key = 7, .n_pos = n_pos, .n_parts = last + 2,
+                               .span = MAGMA_FWD_STATE_PAGE + (uint64_t)last * (each * FAKE_ROW + each / 4 * FAKE_POOL) +
+                                       rows * FAKE_ROW + rows / 4 * FAKE_POOL};
+}
+
+// Whether the file at path is the state of s's first n_pos positions with this head of ids; else why.
+static const char *fake_read(const char *path, const fake_state *s, const uint32_t *ids, uint32_t n_pos) {
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) return "no file";
+    fake_state *got = calloc(1, sizeof *got);
+    uint32_t *head = NULL;
+    uint64_t *sums = NULL;
+    int damaged;
+    magma_states_head h;
+    const char *why = got ? magma_states_file_head(fd, &h) : "out of memory";
+    if (!why && h.n_pos != n_pos) why = "other positions";
+    if (!why) why = magma_states_file_tail(fd, &h, &sums, &head, &damaged);
+    fake_src src = {.s = got, .n_pos = n_pos};
+    if (!why) why = magma_states_file_parts(fd, sums, fake_hand, &src);
+    if (!why && (memcmp(head, ids, n_pos * sizeof *ids) != 0 || memcmp(got->fixed, s->fixed, sizeof got->fixed) != 0 ||
+                 memcmp(got->rows, s->rows, n_pos * FAKE_ROW) != 0 || memcmp(got->pool, s->pool, n_pos / 4 * FAKE_POOL) != 0))
+        why = "other bytes";
+    free(head);
+    free(sums);
+    free(got);
+    close(fd);
+    return why;
+}
+
+// The prompt states' files, on a made-up state: one written whole, one that goes on from it and one cut
+// back and changed by a bit in the middle write the parts that changed and no more, and each reads back
+// the same with the file it started from untouched; a write that stops half-way leaves no file; a
+// flipped bit in each kind of byte and a cut file are refused.
+static int test_states_file(void) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[1024], a[1100], b[1100], c[1100], d[1200], err[512];
+    snprintf(dir, sizeof dir, "%s/magma-states-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    fake_state *s = malloc(sizeof *s), *cut = malloc(sizeof *cut);
+    uint32_t ids[FAKE_POS];
+    if (!s || !cut || !mkdtemp(dir)) {
+        free(s);
+        free(cut);
+        return report(0, "prompt states' files: memory and a temporary directory");
+    }
+    snprintf(a, sizeof a, "%s/a", dir);
+    snprintf(b, sizeof b, "%s/b", dir);
+    snprintf(c, sizeof c, "%s/c", dir);
+    for (size_t i = 0; i < sizeof *s; i++) ((uint8_t *)s)[i] = (uint8_t)(i * 2654435761u >> 13);
+    for (uint32_t i = 0; i < FAKE_POS; i++) ids[i] = i * 7919u;
+    enum { N_A = 1300, N_B = 1900, N_C = 1500 };  // 3, 4 and 3 parts of rows, the last ones not full
+    const uint64_t part = MAGMA_FWD_STATE_ROWS * FAKE_ROW + MAGMA_FWD_STATE_ROWS / 4 * FAKE_POOL,
+                   more = MAGMA_FWD_STATE_PAGE + FAKE_FIXED;
+    uint64_t sums[3][8], wrote = 0;
+    const magma_states_base none = {0}, from_a = {a, sums[0], 4}, from_b = {b, sums[1], 5};
+    magma_states_head h = fake_head(N_A);
+    fake_src src = {.s = s, .n_pos = N_A};
+    const char *why = NULL;
+    int ok = magma_states_file_write(a, &none, &h, ids, fake_hand, &src, sums[0], &wrote, err, sizeof err) == 0 &&
+             wrote == more + 2 * part + (N_A - 1024) * (FAKE_ROW + FAKE_POOL / 4) + 4 * 8 + N_A * 4 &&
+             !(why = fake_read(a, s, ids, N_A));
+    snprintf(d, sizeof d, "%s/clone", dir);
+    const int clones = clonefile(a, d, 0) == 0;
+    unlink(d);
+    // On to N_B: another fixed part, the third part of rows filled, a fourth.
+    s->fixed[9] ^= 1;
+    h = fake_head(N_B);
+    src = (fake_src){.s = s, .n_pos = N_B};
+    ok = ok && magma_states_file_write(b, &from_a, &h, ids, fake_hand, &src, sums[1], &wrote, err, sizeof err) == 0 &&
+         wrote == more + (clones ? 1 : 3) * part + (N_B - 1536) * (FAKE_ROW + FAKE_POOL / 4) + 5 * 8 + N_B * 4 &&
+         !(why = fake_read(b, s, ids, N_B));
+    s->fixed[9] ^= 1;
+    ok = ok && !(why = fake_read(a, s, ids, N_A));
+    s->fixed[9] ^= 1;
+    // Back to N_C with one bit of position 700 changed.
+    memcpy(cut, s, sizeof *s);
+    cut->rows[700 * FAKE_ROW + 5] ^= 16;
+    h = fake_head(N_C);
+    src = (fake_src){.s = cut, .n_pos = N_C};
+    ok = ok && magma_states_file_write(c, &from_b, &h, ids, fake_hand, &src, sums[2], &wrote, err, sizeof err) == 0 &&
+         wrote == more - (clones ? FAKE_FIXED : 0) + (clones ? 1 : 2) * part + (N_C - 1024) * (FAKE_ROW + FAKE_POOL / 4) +
+                      4 * 8 + N_C * 4 &&
+         !(why = fake_read(c, cut, ids, N_C)) && !(why = fake_read(b, s, ids, N_B));
+    char line[256];
+    snprintf(line, sizeof line, "prompt states' files: written whole, gone on and cut back %s, read back the same%s%s",
+             clones ? "in the changed parts" : "whole, on a disk without clones", why ? ": " : "", why ? why : "");
+    int failed = report(ok, line);
+    // A write that stops after the changed part, over the file it goes on from.
+    unlink(c);
+    src = (fake_src){.s = cut, .n_pos = N_C, .stop = 3};
+    ok = magma_states_file_write(b, &from_b, &h, ids, fake_hand, &src, sums[2], &wrote, err, sizeof err) == -1 &&
+         strcmp(err, "stopped") == 0 && !(why = fake_read(b, s, ids, N_B));
+    snprintf(d, sizeof d, "%s.tmp", b);
+    ok = ok && access(d, F_OK) != 0;
+    const uint64_t end = magma_states_file_size(&(magma_states_head){.n_pos = N_A, .n_parts = 4, .span = fake_head(N_A).span});
+    s->fixed[9] ^= 1;
+    const uint64_t at[] = {16, MAGMA_FWD_STATE_PAGE + 10, 2 * MAGMA_FWD_STATE_PAGE + part + 77, end - N_A * 4 - 3, end - 1};
+    int refused = 0;
+    for (size_t i = 0; i < sizeof at / sizeof *at; i++) {
+        const int fd = open(a, O_RDWR);
+        uint8_t byte;
+        if (fd < 0 || pread(fd, &byte, 1, (off_t)at[i]) != 1) break;
+        const uint8_t bad = byte ^ 8;
+        if (pwrite(fd, &bad, 1, (off_t)at[i]) == 1) refused += (why = fake_read(a, s, ids, N_A)) && strstr(why, "checksum");
+        if (pwrite(fd, &byte, 1, (off_t)at[i]) != 1) refused = -100;
+        close(fd);
+    }
+    ok = ok && refused == 5 && !fake_read(a, s, ids, N_A) && truncate(a, (off_t)end - 1) == 0 && fake_read(a, s, ids, N_A);
+    failed |= report(ok, "prompt states' files: a stopped write leaves the earlier file and no other; a flipped bit in "
+                         "header, fixed part, rows, checksums or ids and a cut file refused");
+    unlink(a);
+    unlink(b);
+    unlink(c);
+    rmdir(dir);
+    free(s);
+    free(cut);
     return failed;
 }
 
@@ -6463,14 +6618,15 @@ int magma_selftest(void) {
     failed |= test_read_aligned();
     failed |= test_quant();
     failed |= test_kld();
+    failed |= test_states_crc();
+    failed |= test_states_file();
+    failed |= test_states_uses();
     failed |= test_gpu();
     failed |= test_mma();
     failed |= test_timing();
     failed |= test_commit_wait();
     failed |= test_guess_take();
     failed |= test_ahead_fit_header();
-    failed |= test_states_crc();
-    failed |= test_states_uses();
     failed |= test_pause();
     failed |= test_argmax();
     failed |= test_causal_mask();

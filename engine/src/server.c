@@ -1436,12 +1436,13 @@ static void state_write(server *s, const magma_fwd_checkpoint *c, int system, co
     if (magma_fwd_state_of(s->f, c, &p, err, sizeof err) != 0 || p.n_pos > s->n_cache) return;
     const char *what = system ? "system messages'" : "conversation's";
     const double t = now_s();
-    if (magma_states_save(s->st, s->f, c, s->cache, system, err, sizeof err) != 0) {
+    uint64_t size, wrote;
+    if (magma_states_save(s->st, s->f, c, s->cache, system, &size, &wrote, err, sizeof err) != 0) {
         fprintf(stderr, "states: the %s state not written %s: %s\n", what, why, err);
         return;
     }
-    fprintf(stderr, "states: the %s state of %u positions written %s, %.2f GB in %.2f s\n", what, p.n_pos, why,
-            (MAGMA_STATES_HEADER + p.n_pos * 4.0 + magma_fwd_state_bytes(s->f, &p)) / 1e9, now_s() - t);
+    fprintf(stderr, "states: the %s state of %u positions written %s, %.3f of its %.2f GB in %.2f s\n", what,
+            p.n_pos, why, wrote / 1e9, size / 1e9, now_s() - t);
 }
 
 // The conversation's checkpoint not yet on disk, if any.

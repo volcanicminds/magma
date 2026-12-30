@@ -2351,74 +2351,119 @@ int magma_fwd_state_of(const magma_fwd *f, const magma_fwd_checkpoint *c, magma_
     return 0;
 }
 
-// Hands io each region of state s (fwd.h's order): the checkpoint's states, tokens, MTP row and raw
+// The pieces of a part as they are gathered, and the most bytes the part takes at any position.
+typedef struct {
+    struct iovec *v;
+    int n;
+    uint64_t room;
+} part_pieces;
+
+static void piece(part_pieces *p, void *at, uint64_t bytes, uint64_t room) {
+    p->room += room;
+    if (bytes) p->v[p->n++] = (struct iovec){at, (size_t)bytes};
+}
+
+// The rows [from, to) of an array of `row` bytes each that lie below n; none when to is not past from.
+static void piece_rows(part_pieces *p, const magma_arg *a, uint64_t row, uint32_t from, uint32_t to, uint32_t n) {
+    if (to <= from) return;
+    const uint32_t have = n < to ? n : to;
+    piece(p, (uint8_t *)magma_buf_ptr(a->buf) + a->offset + from * row, have > from ? (have - from) * row : 0, (to - from) * row);
+}
+
+static int hand_part(part_pieces *p, uint32_t i, magma_fwd_state_io io, void *ctx) {
+    const uint64_t page = MAGMA_FWD_STATE_PAGE;
+    const magma_fwd_state_part part = {.i = i, .room = (p->room + page - 1) / page * page, .v = p->v, .n = p->n};
+    const int rc = io(ctx, &part);
+    p->n = 0;
+    p->room = 0;
+    return rc;
+}
+
+// Hands io each part of state s (fwd.h's order): the checkpoint's states, tokens, MTP row and raw
 // indexer keys from c, or with c NULL those of the forward that a restore writes (the states, f->prev,
 // the draft's row, the rings), and the cache rows from the forward either way, which the writer only
 // reads. -1 when io stops.
-static int state_regions(magma_fwd *f, const magma_fwd_checkpoint *c, const magma_fwd_state_pos *s,
-                         magma_fwd_state_io io, void *ctx) {
+static int state_parts(magma_fwd *f, const magma_fwd_checkpoint *c, const magma_fwd_state_pos *s,
+                       magma_fwd_state_io io, void *ctx) {
     const magma_hparams *hp = &f->m->hp;
+    const uint32_t nl = hp->n_layer;
+    // At most two pieces a DeltaNet layer, or one raw tail an attention layer, and three more in part
+    // 0; five a layer, the draft's among them, in a part of rows.
+    part_pieces p = {.v = malloc((5 * (size_t)nl + 8) * sizeof *p.v)};
+    if (!p.v) return -1;
     const uint64_t cb = conv_bytes(f), sb = state_bytes(f), pb = ple_bytes(f);
     uint8_t *packed = c ? (uint8_t *)c->states : NULL;  // the checkpoint is the writer's: io only reads it
     uint8_t *base = f->states ? magma_buf_ptr(f->states) : NULL;
-    for (uint32_t il = 0; il < hp->n_layer; il++) {
+    for (uint32_t il = 0; il < nl; il++) {
         if (f->m->layers[il].kind != MAGMA_LAYER_DELTANET) continue;
-        if (io(ctx, c ? packed : base + f->dn[il].conv_state.offset, cb)) return -1;
-        if (c) packed += cb;
-        if (io(ctx, c ? packed : base + f->dn[il].state.offset, sb)) return -1;
-        if (c) packed += sb;
+        piece(&p, c ? packed : base + f->dn[il].conv_state.offset, cb, cb);
+        piece(&p, c ? packed + cb : base + f->dn[il].state.offset, sb, sb);
+        if (c) packed += cb + sb;
     }
-    if (pb && io(ctx, c ? packed : base + f->ple_state, pb)) return -1;
-    if (io(ctx, c ? (void *)c->prev : f->prev, sizeof f->prev)) return -1;
-    const uint64_t hw = (uint64_t)magma_hidden_len(hp) * sizeof(float);
-    if (s->mtp_has_h && f->mtp_w && io(ctx, c ? (void *)c->mtp_row : (uint8_t *)magma_buf_ptr(f->mtp_io) + f->mtp_rows, hw))
-        return -1;
-    const uint64_t half = sizeof(_Float16), idx_n = f->q4 ? hp->idx_head_dim : 0;
-    for (uint32_t il = 0; il <= hp->n_layer; il++) {
-        const int mtp = il == hp->n_layer;
-        if (mtp ? !f->mtp_w || !s->mtp_done : f->m->layers[il].kind != MAGMA_LAYER_ATTENTION) continue;
-        const at_layer *A = &f->at[il];
-        // The trunk's caches, or the draft's in mtp_io.
-        uint8_t *k = (uint8_t *)magma_buf_ptr(A->kcache.buf) + A->kcache.offset;
-        uint8_t *v = (uint8_t *)magma_buf_ptr(A->vcache.buf) + A->vcache.offset;
-        const uint64_t n = mtp ? s->mtp_done : s->n_pos;
-        const uint64_t n16 = A->q8 && n > f->kv_f16 ? f->kv_f16 : n;
-        if (io(ctx, k, n16 * f->kv_dim * half) || io(ctx, v, n16 * f->kv_dim * half)) return -1;
-        if (A->q8) {
-            const uint64_t q8 = n * magma_k_q8_bytes(f->kv_dim);
-            if (io(ctx, (uint8_t *)magma_buf_ptr(A->kq.buf) + A->kq.offset, q8) ||
-                io(ctx, (uint8_t *)magma_buf_ptr(A->vq.buf) + A->vq.offset, q8))
-                return -1;
-        }
-        if (!f->q4) continue;
+    if (pb) piece(&p, c ? packed : base + f->ple_state, pb, pb);
+    piece(&p, c ? (void *)c->prev : f->prev, sizeof f->prev, sizeof f->prev);
+    if (f->mtp_w) {
+        const uint64_t hw = (uint64_t)magma_hidden_len(hp) * sizeof(float);
+        piece(&p, c ? (void *)c->mtp_row : (uint8_t *)magma_buf_ptr(f->mtp_io) + f->mtp_rows, s->mtp_has_h ? hw : 0, hw);
+    }
+    for (uint32_t il = 0; f->q4 && il <= nl; il++) {
+        if (il == nl ? !f->mtp_w : f->m->layers[il].kind != MAGMA_LAYER_ATTENTION) continue;
         uint64_t bytes;
-        uint8_t *tail = raw_tail(f, il, (uint32_t)n, &bytes);
-        if ((bytes && io(ctx, c ? c->raw + il * raw_slot(f) : tail, bytes)) ||
-            io(ctx, (uint8_t *)magma_buf_ptr(A->ipool.buf) + A->ipool.offset, n / hp->idx_pool * idx_n * half))
-            return -1;
+        uint8_t *tail = raw_tail(f, il, il == nl ? s->mtp_done : s->n_pos, &bytes);
+        piece(&p, c ? c->raw + il * raw_slot(f) : tail, bytes, raw_slot(f));
     }
-    return 0;
+    int rc = hand_part(&p, 0, io, ctx);
+    const uint64_t row = f->kv_dim * sizeof(_Float16), rowq = magma_k_q8_bytes(f->kv_dim),
+                   row_idx = f->q4 ? hp->idx_head_dim * sizeof(_Float16) : 0;
+    for (uint32_t i = 1; !rc && i < magma_fwd_state_parts(s); i++) {
+        const uint32_t from = (i - 1) * MAGMA_FWD_STATE_ROWS, to = from + MAGMA_FWD_STATE_ROWS;
+        for (uint32_t il = 0; il <= nl; il++) {
+            const int mtp = il == nl;
+            if (mtp ? !f->mtp_w : f->m->layers[il].kind != MAGMA_LAYER_ATTENTION) continue;
+            const at_layer *A = &f->at[il];  // the trunk's caches, or the draft's in mtp_io
+            const uint32_t n = mtp ? s->mtp_done : s->n_pos, to16 = A->q8 && to > f->kv_f16 ? f->kv_f16 : to;
+            piece_rows(&p, &A->kcache, row, from, to16, n);
+            piece_rows(&p, &A->vcache, row, from, to16, n);
+            if (A->q8) {
+                piece_rows(&p, &A->kq, rowq, from, to, n);
+                piece_rows(&p, &A->vq, rowq, from, to, n);
+            }
+            if (f->q4) piece_rows(&p, &A->ipool, row_idx, from / hp->idx_pool, to / hp->idx_pool, n / hp->idx_pool);
+        }
+        rc = hand_part(&p, i, io, ctx);
+    }
+    free(p.v);
+    return rc ? -1 : 0;
 }
 
-static int count_bytes(void *ctx, void *p, uint64_t n) {
-    (void)p;
-    *(uint64_t *)ctx += n;
+uint32_t magma_fwd_state_parts(const magma_fwd_state_pos *s) {
+    return 1 + (s->n_pos + MAGMA_FWD_STATE_ROWS - 1) / MAGMA_FWD_STATE_ROWS;
+}
+
+typedef struct {
+    uint64_t at, end;
+} part_span;
+
+static int count_part(void *ctx, const magma_fwd_state_part *p) {
+    part_span *s = ctx;
+    s->end = s->at;
+    for (int k = 0; k < p->n; k++) s->end += p->v[k].iov_len;
+    s->at += p->room;
     return 0;
 }
 
 uint64_t magma_fwd_state_bytes(const magma_fwd *f, const magma_fwd_state_pos *s) {
-    uint64_t total = 0;
+    part_span span = {0};
     // Only counts: the forward's pointers are taken, never written.
-    state_regions((magma_fwd *)f, NULL, s, count_bytes, &total);
-    return total;
+    return state_parts((magma_fwd *)f, NULL, s, count_part, &span) == 0 ? span.end : 0;
 }
 
 int magma_fwd_state_write(const magma_fwd *f, const magma_fwd_checkpoint *c, magma_fwd_state_io io, void *ctx,
                           char *err, size_t err_len) {
     magma_fwd_state_pos s;
     if (magma_fwd_state_of(f, c, &s, err, err_len) != 0) return -1;
-    // The writer's io only reads the regions handed to it.
-    if (state_regions((magma_fwd *)f, c, &s, io, ctx) != 0) {
+    // The writer's io only reads the parts handed to it.
+    if (state_parts((magma_fwd *)f, c, &s, io, ctx) != 0) {
         magma_errf(err, err_len, "stopped");
         return -1;
     }
@@ -2436,7 +2481,7 @@ int magma_fwd_state_read(magma_fwd *f, const magma_fwd_state_pos *s, magma_fwd_s
         return -1;
     }
     if (kv_room(f, s->n_pos, err, err_len) != 0) return -1;
-    if (state_regions(f, NULL, s, io, ctx) != 0) {
+    if (state_parts(f, NULL, s, io, ctx) != 0) {
         magma_fwd_reset(f);
         magma_errf(err, err_len, "stopped");
         return -1;
