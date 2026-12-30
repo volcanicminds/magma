@@ -373,18 +373,20 @@ struct magma_fwd {
     // qwen4exp's prompt in groups: what a micro-batch carries from layer to layer
     // and, within a MoE layer, from its routes to its products and from its products (ed, sd: the
     // routed experts' and the shared one's, which a layer's staging rounds over the whole group fill
-    // before any combine) to its combine, at these offsets in a unit's block of unit_len bytes (0
-    // for other models). area, lent by the expert cache for the prompt (magma_experts_lend_area),
-    // holds the prompt's p_prompt regions unless p_held, then from unit_base the group's first
-    // micro-batch's routes at route_eids and route_ew, route_len bytes (the mixers' regions of
-    // pscratch overlap the MoE block's), then group - 1 unit blocks; the first micro-batch keeps
-    // p_prompt's other regions. A unit's pemb, dead past the n-gram layer, holds its drafter
-    // captures' sum (group_fits). group 1 outside a prompt or when its units have no area; area
-    // NULL outside a prompt or when none was lent.
+    // before any combine) to its combine, x to sd at these offsets in a unit's block of unit_len
+    // bytes (0 for other models). area, lent by the expert cache for the prompt
+    // (magma_experts_lend_area), holds the prompt's p_prompt regions unless p_held, whose last bytes
+    // are the first micro-batch's ed, then the later ones' ed, ed_len bytes each; from unit_base the
+    // routes, every micro-batch's ids and then their weights, eids_len and ew_len bytes each (the
+    // mixers' regions of pscratch overlap the MoE block's), then group - 1 unit blocks; the first
+    // micro-batch keeps p_prompt's other regions. So a group's ids and products lie as one run of
+    // rows (prompt_whole). A unit's pemb, dead past the n-gram layer, holds its drafter captures' sum
+    // (group_fits). group 1 outside a prompt or when its units have no area; area NULL outside a
+    // prompt or when none was lent.
     struct {
-        uint64_t x, h, mix, pemb, inj, eids, ew, ed, sd;
+        uint64_t x, h, mix, pemb, inj, sd;
     } u;
-    uint64_t unit_len, route_eids, route_ew, route_len, unit_base;
+    uint64_t unit_len, eids_len, ew_len, ed_len, unit_base;
     magma_buf *area;
     uint32_t group;
     // With staging slots (a cache that lacks experts): a batched layer's experts and those it
@@ -1236,10 +1238,11 @@ static uint64_t pmask_bytes(const magma_fwd *f, int dense) {
 // MAGMA_FWD_MAX_STEP for a step (magma_fwd's p_prompt and p_step), after fwd_layout has set the
 // mixers' widths; their bytes. A step's head and the MTP cells' chunk take their own rows at either
 // size, a chunk of the indexer's scores at most MAGMA_FWD_ATTN_ROWS rows, and a mixer's bottleneck
-// up to HC_PARTS partial sums of a step's tokens (hc_mix).
+// up to HC_PARTS partial sums of a step's tokens (hc_mix). A prompt's ed ends the regions, where the
+// later micro-batches' follow it, and its grouping takes a whole group's entries (prompt_whole).
 static uint64_t p_layout(const magma_fwd *f, uint64_t ub, uint64_t n_pool_max, fwd_p *p) {
     const magma_hparams *hp = &f->m->hp;
-    const int q4 = f->q4;
+    const int q4 = f->q4, prompt = ub == MAGMA_FWD_UBATCH;
     const uint64_t n = hp->n_embd, nu = hp->n_expert_used, idx_n = q4 ? hp->idx_head_dim : 0,
                    chunk = ub < MAGMA_FWD_ATTN_ROWS ? ub : MAGMA_FWD_ATTN_ROWS,
                    lo_rows = ub > HC_PARTS * MAGMA_FWD_MAX_STEP ? ub : HC_PARTS * MAGMA_FWD_MAX_STEP;
@@ -1282,11 +1285,13 @@ static uint64_t p_layout(const magma_fwd *f, uint64_t ub, uint64_t n_pool_max, f
     p->eg = take(&at, ub * nu * hp->n_ff_exp);
     // It also holds the input turned for EXL3's experts, n_embd values: more than the ups of a few experts.
     p->eu = take(&at, ub * (nu * hp->n_ff_exp > n ? nu * hp->n_ff_exp : n));
-    p->ed = take(&at, ub * nu * n);
+    if (!prompt) p->ed = take(&at, ub * nu * n);
     p->sg = take(&at, ub * hp->n_ff_shexp);
     p->su = take(&at, ub * hp->n_ff_shexp);
     p->sd = take(&at, ub * n);
-    p->mm_id = take_bytes(&at, magma_k_matmul_id_scratch_bytes((uint32_t)ub, (uint32_t)nu, hp->n_expert));
+    p->mm_id = take_bytes(&at, magma_k_matmul_id_scratch_bytes((uint32_t)(prompt && q4 ? MAGMA_FWD_GROUP * ub : ub),
+                                                             (uint32_t)nu, hp->n_expert));
+    if (prompt) take(&at, ub * nu * n);  // ed's room
     if (at > p_len) p_len = at;
     at = shared;  // a step's head (magma_fwd_steps)
     p->slog = take(&at, (uint64_t)MAGMA_FWD_MAX_STEP * hp->n_vocab);
@@ -1319,6 +1324,11 @@ static uint64_t p_layout(const magma_fwd *f, uint64_t ub, uint64_t n_pool_max, f
         p->pkey = take(&at, ub * f->res_len);
         p->pval = take(&at, ub * n);
         if (at > p_len) p_len = at;
+    }
+    if (prompt) {
+        uint64_t ed_len = 0;
+        take(&ed_len, ub * nu * n);
+        p->ed = p_len - ed_len;
     }
     return p_len;
 }
@@ -1480,18 +1490,16 @@ static int fwd_layout(magma_fwd *f, const magma_model *m, uint32_t n_ctx, int kv
     if (q4) f->io_ple = take(&io_len, n);
     const uint64_t ub = MAGMA_FWD_UBATCH;
     if (q4) {
-        uint64_t u_len = 0, r_len = 0;
-        f->route_eids = take_bytes(&r_len, ub * nu * sizeof(int32_t));
-        f->route_ew = take(&r_len, ub * nu);
-        f->route_len = r_len;
+        uint64_t u_len = 0;
+        f->eids_len = f->ew_len = f->ed_len = 0;
+        take_bytes(&f->eids_len, ub * nu * sizeof(int32_t));
+        take(&f->ew_len, ub * nu);
+        take(&f->ed_len, ub * nu * n);
         f->u.x = take(&u_len, ub * f->res_len);
         f->u.h = take(&u_len, ub * n);
         f->u.mix = take(&u_len, ub * n);
         f->u.pemb = take(&u_len, ub * n);
         f->u.inj = take(&u_len, ub * hp->hc);
-        f->u.eids = take_bytes(&u_len, ub * nu * sizeof(int32_t));
-        f->u.ew = take(&u_len, ub * nu);
-        f->u.ed = take(&u_len, ub * nu * n);
         f->u.sd = take(&u_len, ub * n);
         f->unit_len = u_len;
     }
@@ -1500,7 +1508,7 @@ static int fwd_layout(magma_fwd *f, const magma_model *m, uint32_t n_ctx, int kv
     // Guard: the steps' and the prompts' regions, and the units placed after the prompt's in the
     // cache's area, start on REGION_ALIGN (take_bytes); off it a step of 8 rows runs 1.5% slower.
     if (!p_aligned(&f->p_prompt) || !p_aligned(&f->p_step) || f->p_prompt_len % REGION_ALIGN ||
-        f->route_len % REGION_ALIGN || f->unit_len % REGION_ALIGN) {
+        (f->eids_len | f->ew_len | f->ed_len | f->unit_len) % REGION_ALIGN) {
         magma_errf(err, err_len, "forward: a scratch region off the %d-byte line take_bytes keeps", REGION_ALIGN);
         return -1;
     }
@@ -4462,22 +4470,24 @@ static int prompt_fused(const magma_fwd *f, uint32_t il) {
 
 // The routed experts' gate, up and down products of the n_tok tokens routed by eids into y,
 // [n_tok][nu][n_embd], each expert read through table, a slot table over n_slot slots of the pools;
-// the rows of an expert the table leaves at -1 stay unwritten, in eg and eu as in y. Where
-// prompt_fused, gate and up read in's f16 copy in eu, which prompt_moe makes once for a micro-batch's
-// passes.
-static int prompt_routed(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t n_tok, magma_arg in, magma_arg eids,
-                         magma_arg table, uint32_t n_slot, magma_arg y, char *err, size_t err_len) {
+// the rows of an expert the table leaves at -1 stay unwritten, in eg and eu as in y. EXL3's experts
+// and, where prompt_fused, gate and up read in's f16 copy in xr (moe_in_f16), made once for the
+// passes over the same tokens. eids NULL: the grouping by expert is still the pass before's.
+static int prompt_routed(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t n_tok, magma_arg in, magma_arg xr,
+                         const magma_arg *eids, magma_arg table, uint32_t n_slot, magma_arg y, char *err,
+                         size_t err_len) {
     const magma_hparams *hp = &f->m->hp;
     const magma_arg eg = p_arg(f, f->p.eg), eu = p_arg(f, f->p.eu);
     // One grouping of the entries by expert serves the three products; gate and up read in and the
     // grouping and write regions of their own, so they form a concurrent group.
-    if (magma_k_matmul_id_map(b, n_tok, hp->n_expert_used, hp->n_expert, eids, p_arg(f, f->p.mm_id), err, err_len))
+    if (eids &&
+        magma_k_matmul_id_map(b, n_tok, hp->n_expert_used, hp->n_expert, *eids, p_arg(f, f->p.mm_id), err, err_len))
         return -1;
     if (is_exl3(f, il)) {
         expert_src s = experts_of(f, il);
         s.table = table, s.n_slot = n_slot;
         const magma_k_exl3 X = exl3_of(f, il, &s);
-        return magma_k_exl3_prompt(b, &X, n_tok, eu, p_arg(f, f->p.mm_id), eg, y, err, err_len);
+        return magma_k_exl3_prompt(b, &X, n_tok, xr, p_arg(f, f->p.mm_id), eg, y, err, err_len);
     }
     // Gate and up with a fused kernel: their products and swiglu in one launch, eg's bytes rounded to
     // f16, which the down product reads; y keeps its bits.
@@ -4488,7 +4498,7 @@ static int prompt_routed(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t n_t
                                         L->expert_bytes[MAGMA_PROJ_GATE], L->expert_bytes[MAGMA_PROJ_UP], n_tok,
                                         hp->n_expert_used, hp->n_expert,
                                         magma_experts_pool(f->x, il, MAGMA_PROJ_GATE),
-                                        magma_experts_pool(f->x, il, MAGMA_PROJ_UP), eu, table, p_arg(f, f->p.mm_id),
+                                        magma_experts_pool(f->x, il, MAGMA_PROJ_UP), xr, table, p_arg(f, f->p.mm_id),
                                         eg, err, err_len) ||
                        magma_k_matmul_id_h(b, td->type, (uint32_t)td->ne[0], (uint32_t)td->ne[1], n_slot,
                                            L->expert_bytes[MAGMA_PROJ_DOWN], n_tok, hp->n_expert_used, hp->n_expert, 0,
@@ -4650,7 +4660,8 @@ typedef struct {
 // prompt's regions.
 static magma_arg unit_at(const magma_fwd *f, uint32_t k, uint64_t p_off, uint64_t u_off) {
     return k == 0 ? p_arg(f, p_off)
-                  : (magma_arg){f->area, f->unit_base + f->route_len + (uint64_t)(k - 1) * f->unit_len + u_off};
+                  : (magma_arg){f->area, f->unit_base + f->group * (f->eids_len + f->ew_len) +
+                                           (uint64_t)(k - 1) * f->unit_len + u_off};
 }
 
 // Unit k of the group, its n_tok tokens at pos: a micro-batch's rows (rows_batch), what it carries
@@ -4664,13 +4675,14 @@ static prompt_unit unit_make(const magma_fwd *f, uint32_t k, uint32_t pos, uint3
                      .r = rows_batch(f, n_tok),
                      .eids = p_arg(f, f->p.eids),
                      .ew = p_arg(f, f->p.ew),
-                     .ed = unit_at(f, k, f->p.ed, f->u.ed),
+                     .ed = p_arg(f, f->p.ed),
                      .sd = unit_at(f, k, f->p.sd, f->u.sd)};
     if (f->group > 1) {  // the later units' mixers would overwrite the first one's routes in its regions
-        u.eids = k == 0 ? (magma_arg){f->area, f->unit_base + f->route_eids} : unit_at(f, k, 0, f->u.eids);
-        u.ew = k == 0 ? (magma_arg){f->area, f->unit_base + f->route_ew} : unit_at(f, k, 0, f->u.ew);
+        u.eids = (magma_arg){f->area, f->unit_base + k * f->eids_len};
+        u.ew = (magma_arg){f->area, f->unit_base + f->group * f->eids_len + k * f->ew_len};
     }
     if (k == 0) return u;
+    u.ed = (magma_arg){f->area, f->unit_base - (uint64_t)(f->group - k) * f->ed_len};
     u.r.x = unit_at(f, k, 0, f->u.x);
     u.r.h = u.r.onorm = u.r.h2 = unit_at(f, k, 0, f->u.h);
     u.r.mix = u.r.ffn = unit_at(f, k, 0, f->u.mix);
@@ -4810,7 +4822,7 @@ static int prompt_stage_rounds(magma_fwd *f, magma_batch *b, uint32_t il, const 
         if (prompt_flush(f, b, err, err_len) || prompt_stage(f, b, il, rest + done, k, 0, &set, err, err_len)) return -1;
         f->stage_busy = k > n_stage ? STAGE_BOTH : 1u << set;
         done += k;
-        if (prompt_routed(f, b, il, u->n_tok, in, u->eids, magma_experts_stage_table(f->x, set),
+        if (prompt_routed(f, b, il, u->n_tok, in, p_arg(f, f->p.eu), &u->eids, magma_experts_stage_table(f->x, set),
                           magma_experts_pool_slots(f->x, il), u->ed, err, err_len))
             return -1;
     }
@@ -4818,19 +4830,48 @@ static int prompt_stage_rounds(magma_fwd *f, magma_batch *b, uint32_t il, const 
 }
 
 // The f16 copy of a micro-batch's MoE input in that the fused expert kernel reads (prompt_routed),
-// into eu, which the unfused products overwrite; turned for EXL3's experts.
-static int moe_in_f16(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t n_tok, magma_arg in, char *err,
+// into xr; turned for EXL3's experts. One micro-batch's xr is eu, which the unfused products overwrite.
+static int moe_in_f16(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t n_tok, magma_arg in, magma_arg xr, char *err,
                       size_t err_len) {
     if (is_exl3(f, il)) {
         expert_src s = experts_of(f, il);
         s.n_slot = magma_experts_pool_slots(f->x, il);  // all of a layer's slots may be lent to its staging
         const magma_k_exl3 X = exl3_of(f, il, &s);
-        return magma_k_exl3_in(b, &X, n_tok, 1, in, p_arg(f, f->p.eu), err, err_len);
+        return magma_k_exl3_in(b, &X, n_tok, 1, in, xr, err, err_len);
     }
     return prompt_fused(f, il) &&
-                   magma_k_to_f16(b, n_tok * f->m->hp.n_embd, in, p_arg(f, f->p.eu), err, err_len)
+                   magma_k_to_f16(b, n_tok * f->m->hp.n_embd, in, xr, err, err_len)
                ? -1
                : 0;
+}
+
+// A group's routed experts as one batch of rows: its n_tok tokens, their f16 inputs in xr and their
+// products in y.
+typedef struct {
+    uint32_t n_tok;
+    magma_arg xr, y;
+} group_rows;
+
+// Whether the n_units micro-batches at u take layer il's routed experts as one batch, *w its rows:
+// their routes and their products lie end to end, every one but the last a whole micro-batch, and
+// the kernels read an f16 input, half the room of an f32 one, and write an f16 gate and up product.
+// So eg and eu hold the group's gate and up products and the first micro-batch's mix and res, which
+// nothing reads between a MoE block's mixer and its combine, the group's inputs. An expert is then
+// decoded once for the group's rows of a tile instead of once a micro-batch.
+static int prompt_whole(const magma_fwd *f, uint32_t il, const prompt_unit *u, uint32_t n_units, group_rows *w) {
+    _Static_assert(MAGMA_FWD_GROUP * sizeof(_Float16) <= 2 * sizeof(float), "two f32 regions hold a group's f16 rows");
+    const uint64_t nu = f->m->hp.n_expert_used, ids = MAGMA_FWD_UBATCH * nu * sizeof(int32_t),
+                   eds = MAGMA_FWD_UBATCH * nu * f->m->hp.n_embd * sizeof(float);
+    if (n_units < 2 || !(is_exl3(f, il) || prompt_fused(f, il))) return 0;
+    *w = (group_rows){.xr = p_arg(f, f->p.mix), .y = u[0].ed};
+    for (uint32_t k = 0; k < n_units; k++) {
+        if ((k + 1 < n_units && u[k].n_tok != MAGMA_FWD_UBATCH) || u[k].eids.buf != u[0].eids.buf ||
+            u[k].eids.offset != u[0].eids.offset + k * ids || u[k].ed.buf != u[0].ed.buf ||
+            u[k].ed.offset != u[0].ed.offset + k * eds)
+            return 0;
+        w->n_tok += u[k].n_tok;
+    }
+    return 1;
 }
 
 // Layer il's n_rest experts of rest for the n_units micro-batches at u, each micro-batch's input
@@ -4839,9 +4880,11 @@ static int moe_in_f16(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t n_tok,
 // expert is read once for the group and each round's reads run while the GPU computes the round
 // before's products, or for the first the group's cached passes (prompt_stage's wait). A row of
 // ed is written by the one pass that holds its expert, as one micro-batch's rounds write it, so
-// the products keep their bits.
+// the products keep their bits. w: the group's rows as one batch, grouped by expert (moe_group_cached),
+// NULL for a micro-batch at a time.
 static int prompt_group_rounds(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_unit *u, uint32_t n_units,
-                               const int32_t *rest, uint32_t n_rest, char *err, size_t err_len) {
+                               const group_rows *w, const int32_t *rest, uint32_t n_rest, char *err, size_t err_len) {
+    const magma_arg eu = p_arg(f, f->p.eu);
     const uint32_t n_stage = magma_experts_set_slots(f->x, il);
     // Guard: with no lent slots no round would advance.
     if (n_stage == 0) {
@@ -4855,10 +4898,15 @@ static int prompt_group_rounds(magma_fwd *f, magma_batch *b, uint32_t il, const 
         if (prompt_flush(f, b, err, err_len) || prompt_stage(f, b, il, rest + done, k, 0, &set, err, err_len)) return -1;
         f->stage_busy = 1u << set;
         done += k;
+        const magma_arg table = magma_experts_stage_table(f->x, set);
+        const uint32_t n_slot = magma_experts_pool_slots(f->x, il);
+        if (w) {
+            if (prompt_routed(f, b, il, w->n_tok, u[0].r.h, w->xr, NULL, table, n_slot, w->y, err, err_len)) return -1;
+            continue;
+        }
         for (uint32_t j = 0; j < n_units; j++)
-            if (moe_in_f16(f, b, il, u[j].n_tok, u[j].r.h, err, err_len) ||
-                prompt_routed(f, b, il, u[j].n_tok, u[j].r.h, u[j].eids, magma_experts_stage_table(f->x, set),
-                              magma_experts_pool_slots(f->x, il), u[j].ed, err, err_len))
+            if (moe_in_f16(f, b, il, u[j].n_tok, u[j].r.h, eu, err, err_len) ||
+                prompt_routed(f, b, il, u[j].n_tok, u[j].r.h, eu, &u[j].eids, table, n_slot, u[j].ed, err, err_len))
                 return -1;
     }
     return 0;
@@ -4910,26 +4958,51 @@ static int prompt_route(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_
                : 0;
 }
 
+// The shared expert's product of micro-batch v's MoE input in, into its sd.
+static int moe_shared(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_unit *v, magma_arg in, char *err,
+                      size_t err_len) {
+    const magma_layer *L = &f->m->layers[il];
+    const ffn_layer *F = &f->ff[il];
+    const magma_arg sg = p_arg(f, f->p.sg), su = p_arg(f, f->p.su);
+    return shared_gate_up(b, L, F, v->n_tok, in, sg, su, err, err_len) ||
+                   magma_k_swiglu(b, v->n_tok * f->m->hp.n_ff_shexp, sg, su, sg, err, err_len) ||
+                   matmul(b, L->shexp[MAGMA_PROJ_DOWN], F->shexp[MAGMA_PROJ_DOWN], v->n_tok, sg, v->sd, err, err_len)
+               ? -1
+               : 0;
+}
+
 // Micro-batch v's MoE block at layer il up to the experts still to read, whose experts E holds
 // (prompt_experts_of), in [n_tok][n_embd]: the cached experts' products, with the ones the layer's
 // guess holds in a staging set, through one slot table, into v's ed, then the shared expert's into
 // its sd.
 static int moe_cached(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_unit *v, magma_arg in,
                       const layer_experts *E, char *err, size_t err_len) {
-    const magma_hparams *hp = &f->m->hp;
-    const magma_layer *L = &f->m->layers[il];
-    const ffn_layer *F = &f->ff[il];
-    const uint32_t n_tok = v->n_tok;
-    const magma_arg sg = p_arg(f, f->p.sg), su = p_arg(f, f->p.su);
+    const magma_arg eu = p_arg(f, f->p.eu);
     // A class that lent all its slots to the staging sets caches no expert, so with no guessed one
     // in a set n_slot stays 0: the staging rounds write every row and the cached pass has none.
-    return moe_in_f16(f, b, il, n_tok, in, err, err_len) ||
-                   (E->n_slot && prompt_routed(f, b, il, n_tok, in, v->eids, E->table, E->n_slot, v->ed, err, err_len)) ||
-                   shared_gate_up(b, L, F, n_tok, in, sg, su, err, err_len) ||
-                   magma_k_swiglu(b, n_tok * hp->n_ff_shexp, sg, su, sg, err, err_len) ||
-                   matmul(b, L->shexp[MAGMA_PROJ_DOWN], F->shexp[MAGMA_PROJ_DOWN], n_tok, sg, v->sd, err, err_len)
+    return moe_in_f16(f, b, il, v->n_tok, in, eu, err, err_len) ||
+                   (E->n_slot && prompt_routed(f, b, il, v->n_tok, in, eu, &v->eids, E->table, E->n_slot, v->ed, err,
+                                               err_len)) ||
+                   moe_shared(f, b, il, v, in, err, err_len)
                ? -1
                : 0;
+}
+
+// moe_cached for the n_units micro-batches at u as one batch w (prompt_whole), their grouping by
+// expert left for the staging rounds.
+static int moe_group_cached(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_unit *u, uint32_t n_units,
+                            const group_rows *w, const layer_experts *E, char *err, size_t err_len) {
+    const magma_hparams *hp = &f->m->hp;
+    const uint64_t row = (uint64_t)MAGMA_FWD_UBATCH * hp->n_embd * sizeof(_Float16);
+    for (uint32_t k = 0; k < n_units; k++)
+        if (moe_in_f16(f, b, il, u[k].n_tok, u[k].r.h, arg_at(w->xr, k * row), err, err_len)) return -1;
+    if (magma_k_matmul_id_map(b, w->n_tok, hp->n_expert_used, hp->n_expert, u[0].eids, p_arg(f, f->p.mm_id), err,
+                              err_len) ||
+        (E->n_slot && prompt_routed(f, b, il, w->n_tok, u[0].r.h, w->xr, NULL, E->table, E->n_slot, w->y, err, err_len)))
+        return -1;
+    for (uint32_t k = 0; k < n_units; k++)
+        if (moe_shared(f, b, il, &u[k], u[k].r.h, err, err_len)) return -1;
+    return 0;
 }
 
 // Micro-batch v's MoE output out from its products (moe_cached and the staging rounds) and its
@@ -5021,9 +5094,17 @@ static int prompt_layer_q4(magma_fwd *f, magma_batch **b_io, uint32_t il, const 
                    ? -1
                    : 0;
     // A group's cached passes, then the experts still to read once for all, then the combines.
-    for (uint32_t k = 0; k < n_units; k++)
-        if (moe_cached(f, *b_io, il, &u[k], u[k].r.h, &E, err, err_len)) return -1;
-    if (E.n_miss && prompt_group_rounds(f, *b_io, il, u, n_units, f->rest, E.n_miss, err, err_len)) return -1;
+    group_rows w;
+    const int whole = prompt_whole(f, il, u, n_units, &w);
+    if (whole) {
+        if (moe_group_cached(f, *b_io, il, u, n_units, &w, &E, err, err_len)) return -1;
+    } else {
+        for (uint32_t k = 0; k < n_units; k++)
+            if (moe_cached(f, *b_io, il, &u[k], u[k].r.h, &E, err, err_len)) return -1;
+    }
+    if (E.n_miss &&
+        prompt_group_rounds(f, *b_io, il, u, n_units, whole ? &w : NULL, f->rest, E.n_miss, err, err_len))
+        return -1;
     for (uint32_t k = 0; k < n_units; k++) {
         const fwd_rows *r = &u[k].r;
         if (moe_combine(f, *b_io, il, &u[k], r->h, r->mix, err, err_len) ||
@@ -5324,7 +5405,8 @@ static int prompt_run(magma_fwd *f, const uint32_t *tokens, uint32_t n, uint32_t
     f->group = 1;
     f->unit_base = own;
     for (;; g = 1) {
-        const uint64_t bytes = own + (g > 1 ? f->route_len + (uint64_t)(g - 1) * f->unit_len : 0);
+        const uint64_t eds = (uint64_t)(g - 1) * f->ed_len,
+                       bytes = own + (g > 1 ? eds + g * (f->eids_len + f->ew_len) + (uint64_t)(g - 1) * f->unit_len : 0);
         if (bytes == 0) break;
         const int rc = magma_experts_lend_area(f->x, bytes, &f->area, err, err_len);
         if (rc < 0) {
@@ -5333,6 +5415,7 @@ static int prompt_run(magma_fwd *f, const uint32_t *tokens, uint32_t n, uint32_t
         }
         if (rc) {
             f->group = g;
+            f->unit_base = own + eds;
             break;
         }
         // Guard: the cache keeps room for the regions (magma_experts_keep_area), so none is a bug.
