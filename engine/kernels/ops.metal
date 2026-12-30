@@ -1442,6 +1442,52 @@ kernel void causal_mask(
     mask[(uint64_t) i.y*n4 + i.x] = v;
 }
 
+// One digit of qsa_list's radix select, its keys counted in histo: the buckets' totals, then the
+// bucket holding the desired-th key from the top. Returns whether it holds just the keys still wanted.
+static inline bool qsa_digit(
+        threadgroup atomic_uint * histo,
+        threadgroup uint * total,
+        threadgroup uint * found,
+        thread uint & prefix,
+        thread uint & desired,
+        int shift, ushort tid, ushort ntg, ushort lane, ushort sg, ushort nsg) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int j = tid; j < 256; j += ntg) {
+        uint c = 0;
+        for (int g = 0; g < (int) nsg; ++g)
+            c += (atomic_load_explicit(&histo[g*128 + (j >> 1)], memory_order_relaxed) >> ((j & 1)*16)) & 0xFFFFu;
+        total[j] = c;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        // From the top bucket down to the one holding the desired-th key: lane l sums buckets
+        // 255 - 8l down to 248 - 8l, and the lane whose sum reaches desired scans its own.
+        uint s = 0;
+        for (int k = 0; k < 8; ++k) s += total[255 - 8*(int) lane - k];
+        uint acc = simd_prefix_exclusive_sum(s);
+        if (acc < desired && acc + s >= desired)
+            for (int k = 0; k < 8; ++k) {
+                const uint j = 255u - 8u*lane - (uint) k, c = total[j];
+                if (acc + c >= desired) {
+                    found[0] = j;
+                    found[1] = acc;
+                    found[2] = c;
+                    break;
+                }
+                acc += c;
+            }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    prefix |= found[0] << (uint) shift;
+    desired -= found[1];
+    const bool whole = found[2] == desired;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return whole;
+}
+
+// The most words of a thread's marks: 32 pools a word, 262,144 pools over 1,024 threads.
+#define QSA_LIVE_WORDS 8
+
 // qsa_list: the cells the token at pos sees, in order, into its index row (n_idx ints, -1 after the
 // last). With n_pool = (pos + 1) / pool whole pools scored, the cells of the n_top best, equal
 // scores taken lowest pool first (as llama.cpp's kernel_top_k_f32_i32, which ranks ties in column
@@ -1453,6 +1499,9 @@ kernel void causal_mask(
 // the count of pools kept before it; the host sizes n_idx for the most cells a row can show.
 // Threadgroups are a multiple of 32 threads, at most 1024. One threadgroup per token t of a batch,
 // at pos + t, its score row args.n_pool floats apart.
+// From 8 * n_top pools on, a floor taken from a pool a thread leaves only the pools at or over it to
+// the select's passes and the list; with fewer than n_top of them every pool is looked at again, so
+// the list never depends on the floor.
 kernel void qsa_list(
         constant magma_kargs_qsa_list & args,
         device const float * score,
@@ -1474,65 +1523,79 @@ kernel void qsa_list(
     const int pos = args.pos + (int) t;
     const int n_pool = (pos + 1)/args.pool;
     const bool all = n_pool <= args.n_top;
-    uint prefix = 0, desired = (uint) args.n_top;
     threadgroup atomic_uint * mine = histo + sg*128;
+    // A thread's run of pools, and the marks of those that may be among the best.
+    const int chunk = (n_pool + ntg - 1)/ntg, lo = min((int) tid*chunk, n_pool), hi = min(lo + chunk, n_pool);
+    const int n_word = (hi - lo + 31)/32;
+    const bool floored = n_pool >= 8*args.n_top && chunk <= 32*QSA_LIVE_WORDS;
+    uint live[QSA_LIVE_WORDS];
+    if (floored) {
+        // The floor, from a pool a thread evenly spaced: the key at the rank the best n_top would have
+        // among them, three deviations further down, its top 16 bits.
+        const float mean = (float) args.n_top*(float) ntg/(float) n_pool;
+        uint below = 0, rank = min((uint) (mean + 3.0f*sqrt(mean) + 2.0f), (uint) ntg);
+        const uint key = qsa_key(score[(uint) tid*(uint) n_pool/(uint) ntg]);
+        for (int shift = 24; shift >= 16; shift -= 8) {
+            for (int i = tid; i < (int) nsg*128; i += ntg) atomic_store_explicit(&histo[i], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (shift == 24 || (key >> 24) == (below >> 24)) {
+                const uint d = (key >> (uint) shift) & 0xFFu;
+                atomic_fetch_add_explicit(&mine[d >> 1], 1u << ((d & 1u)*16u), memory_order_relaxed);
+            }
+            qsa_digit(histo, total, found, below, rank, shift, tid, ntg, lane, sg, nsg);
+        }
+        uint n = 0;
+        for (int w = 0; w < n_word; ++w) {
+            const int at = lo + 32*w, end = min(32, hi - at);
+            uint m = 0;
+            for (int k = 0; k < end; ++k) m |= (qsa_key(score[at + k]) >= below ? 1u : 0u) << (uint) k;
+            live[w] = m;
+            n += popcount(m);
+        }
+        const uint sg_n = simd_sum(n);
+        if (lane == 0) part_kept[sg] = sg_n;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint marked = 0;
+        for (int g = 0; g < (int) nsg; ++g) marked += part_kept[g];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Fewer marked than wanted: the floor was too high, every pool is looked at.
+        if (marked < (uint) args.n_top)
+            for (int w = 0; w < n_word; ++w) live[w] = 0xFFFFFFFFu >> (uint) max(0, 32 - (hi - lo - 32*w));
+    }
+// Runs BODY for each pool i the thread still looks at, in order.
+#define QSA_EACH(BODY) \
+    if (floored) { \
+        for (int w = 0; w < n_word; ++w) \
+            for (uint m = live[w]; m; m &= m - 1u) { const int i = lo + 32*w + (int) ctz(m); BODY } \
+    } else { \
+        for (int i = lo; i < hi; ++i) { BODY } \
+    }
+    uint prefix = 0, desired = (uint) args.n_top;
     for (int shift = 24; !all && shift >= 0; shift -= 8) {
         for (int i = tid; i < (int) nsg*128; i += ntg) atomic_store_explicit(&histo[i], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint hi_mask = shift == 24 ? 0u : 0xFFFFFFFFu << (uint) (shift + 8);
-        for (int i = tid; i < n_pool; i += ntg) {
+        QSA_EACH({
             const uint key = qsa_key(score[i]);
             if ((key & hi_mask) == (prefix & hi_mask)) {
                 const uint d = (key >> (uint) shift) & 0xFFu;
                 atomic_fetch_add_explicit(&mine[d >> 1], 1u << ((d & 1u)*16u), memory_order_relaxed);
             }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int j = tid; j < 256; j += ntg) {
-            uint c = 0;
-            for (int g = 0; g < (int) nsg; ++g)
-                c += (atomic_load_explicit(&histo[g*128 + (j >> 1)], memory_order_relaxed) >> ((j & 1)*16)) & 0xFFFFu;
-            total[j] = c;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {
-            // From the top bucket down to the one holding the desired-th key: lane l sums buckets
-            // 255 - 8l down to 248 - 8l, and the lane whose sum reaches desired scans its own.
-            uint s = 0;
-            for (int k = 0; k < 8; ++k) s += total[255 - 8*(int) lane - k];
-            uint acc = simd_prefix_exclusive_sum(s);
-            if (acc < desired && acc + s >= desired)
-                for (int k = 0; k < 8; ++k) {
-                    const uint j = 255u - 8u*lane - (uint) k, c = total[j];
-                    if (acc + c >= desired) {
-                        found[0] = j;
-                        found[1] = acc;
-                        found[2] = c;
-                        break;
-                    }
-                    acc += c;
-                }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        prefix |= found[0] << (uint) shift;
-        desired -= found[1];
+        })
         // A bucket of just the keys still wanted ends the search: every key from its lowest up is kept,
         // with no tie to rank. n_pool > n_top puts a key below it, so prefix is not 0.
-        const bool whole = found[2] == desired;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (whole) {
+        if (qsa_digit(histo, total, found, prefix, desired, shift, tid, ntg, lane, sg, nsg)) {
             --prefix;
             break;
         }
     }
     const uint thr = prefix;
-    const int chunk = (n_pool + ntg - 1)/ntg, lo = min((int) tid*chunk, n_pool), hi = min(lo + chunk, n_pool);
     uint above = 0, ties = 0;
-    for (int i = lo; i < hi; ++i) {
+    QSA_EACH({
         const uint key = qsa_key(score[i]);
         above += key > thr ? 1u : 0u;
         ties += key == thr ? 1u : 0u;
-    }
+    })
     const uint ties_before_lane = simd_prefix_exclusive_sum(ties);
     const uint sg_above = simd_sum(above), sg_ties = simd_sum(ties);
     if (lane == 0) {
@@ -1549,6 +1612,7 @@ kernel void qsa_list(
     // The run's kept pools: all of them, or those above the threshold and its ties ranked in time.
     const uint kept = all ? (uint) (hi - lo) : above + min(ties, keep_ties - min(rank, keep_ties));
     const uint kept_before_lane = simd_prefix_exclusive_sum(kept), sg_kept = simd_sum(kept);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane == 0) part_kept[sg] = sg_kept;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint kept_all = 0, at = kept_before_lane;
@@ -1556,7 +1620,7 @@ kernel void qsa_list(
         kept_all += part_kept[g];
         if (g < (int) sg) at += part_kept[g];
     }
-    for (int i = lo; i < hi; ++i) {
+    QSA_EACH({
         const uint key = qsa_key(score[i]);
         bool keep = all || key > thr;
         if (!all && key == thr) {
@@ -1567,7 +1631,8 @@ kernel void qsa_list(
             for (int k = 0; k < args.pool; ++k) idx[at*(uint) args.pool + (uint) k] = i*args.pool + k;
             ++at;
         }
-    }
+    })
+#undef QSA_EACH
     const int tail = n_pool*args.pool, listed = (int) kept_all*args.pool;
     for (int c = tail + tid; c <= pos; c += ntg) idx[listed + c - tail] = c;
     for (int j = listed + pos + 1 - tail + tid; j < args.n_idx; j += ntg) idx[j] = -1;

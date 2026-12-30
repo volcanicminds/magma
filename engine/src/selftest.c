@@ -3271,6 +3271,85 @@ static int test_qsa_batch(void) {
     return failed;
 }
 
+// qsa_list on made score rows against the reference's selection, over pool counts around the one its
+// floor starts at and up to 512K tokens, two and three words of marks a thread included. The rows:
+// scattered values, the best pools side by side, all equal, few distinct values, rising, and two that
+// mislead the floor, taken from 1,024 pools evenly spaced: those pools the highest, fewer or more of
+// them than the list keeps, and those pools the lowest.
+static int test_qsa_list(void) {
+    enum { N_TOP = 512, POOL = 4, N_TOK = 2, N_SAMPLE = 1024, N_KIND = 8 };
+    static const char *kind[N_KIND] = {"scattered", "side by side", "all equal", "few values", "rising",
+                                       "100 sampled pools the highest", "every sampled pool the highest",
+                                       "every sampled pool the lowest"};
+    static const uint32_t pools[] = {513, 1024, 4095, 4096, 4097, 10000, 32704, 32769, 65472, 65537, 131071};
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
+    if (!gpu) {
+        printf("FAIL qsa list gpu: %s\n", err);
+        return 1;
+    }
+    uint64_t s = 0x156a;
+    int failed = 0;
+    for (size_t c = 0; !failed && c < sizeof pools / sizeof pools[0]; c++) {
+        // The second token closes one pool more than the first sees.
+        const uint32_t n_pool = pools[c], pos = n_pool * POOL - N_TOK, n_sel = N_TOP * POOL + POOL - 1,
+                       i_row = (uint32_t)(magma_k_flash_attn_idx_bytes(1, n_sel) / 4);
+        magma_buf *sb = magma_buf_new(gpu, (uint64_t)N_TOK * n_pool * sizeof(float)),
+                *ib = magma_buf_new(gpu, magma_k_flash_attn_idx_bytes(N_TOK, n_sel));
+        float *sorted = malloc(n_pool * sizeof(float));
+        uint8_t *vis = malloc((size_t)pos + N_TOK);
+        if (!sb || !ib || !sorted || !vis) {
+            printf("FAIL qsa list: out of memory\n");
+            failed = 1;
+        }
+        for (int k = 0; !failed && k < N_KIND; k++) {
+            float *x = magma_buf_ptr(sb);
+            for (uint32_t t = 0; t < N_TOK; t++, x += n_pool) {
+                const uint32_t np = (pos + t + 1) / POOL;
+                for (uint32_t i = 0; i < n_pool; i++) {
+                    const float r = (float)(mma_rng(&s) % 1000003) / 1000003.0f - 0.5f;
+                    x[i] = k == 1 ? (i - n_pool / 3 < 700 ? 2.0f + r : r)
+                         : k == 2 ? 0.25f
+                         : k == 3 ? (float)(mma_rng(&s) % 5) - 2.5f
+                         : k == 4 ? (float)i - 0.5f * (float)n_pool + 0.25f
+                                  : r;
+                }
+                for (uint32_t j = 0; k >= 5 && j < (k == 5 ? 100 : N_SAMPLE); j++) {
+                    const uint32_t at = k == 5 ? j * 10 : j;
+                    x[(uint64_t)at * np / N_SAMPLE] += k == 7 ? -4.0f : 4.0f;
+                }
+            }
+            const magma_arg a_s = {sb, 0}, a_i = {ib, 0};
+            magma_batch *b = magma_batch_begin(gpu);
+            int rc = !b || magma_k_qsa_list(b, N_TOP, POOL, pos, N_TOK, n_sel, a_s, a_i, err, sizeof err);
+            if (b && magma_batch_end(b, err, sizeof err) != 0) rc = 1;
+            if (rc) {
+                printf("FAIL qsa list, %u pools, %s: %s\n", n_pool, kind[k], err);
+                failed = 1;
+            }
+            for (uint32_t t = 0; !failed && t < N_TOK; t++) {
+                const int32_t *got = (const int32_t *)magma_buf_ptr(ib) + (uint64_t)t * i_row;
+                magma_ref_qsa_select((const float *)magma_buf_ptr(sb) + (uint64_t)t * n_pool, N_TOP, POOL, pos + t,
+                                     sorted, vis);
+                uint32_t j = 0;
+                for (uint32_t i = 0; !failed && i <= pos + t; i++)
+                    if (vis[i]) failed = j >= i_row || got[j++] != (int32_t)i;
+                for (; !failed && j < i_row; j++) failed = got[j] != -1;
+                if (failed)
+                    printf("FAIL qsa list, %u pools, %s: token %u differs from the selection at entry %u\n", n_pool,
+                           kind[k], t, j ? j - 1 : 0);
+            }
+        }
+        if (!failed) printf("ok qsa list: %u pools, %d kinds of scores, the selection's cells in order\n", n_pool, N_KIND);
+        free(sorted);
+        free(vis);
+        magma_buf_free(sb);
+        magma_buf_free(ib);
+    }
+    magma_gpu_close(gpu);
+    return failed;
+}
+
 // The DeltaNet launchers refuse what their kernels would read or write past: heads other than
 // 128, no heads, a window under 2, an argument 16 bytes short; Ornith's shapes are accepted.
 static int test_guards(void) {
@@ -6403,6 +6482,7 @@ int magma_selftest(void) {
     failed |= test_mv_id_rows();
     failed |= test_mm_id_h();
     failed |= test_qsa_batch();
+    failed |= test_qsa_list();
     failed |= test_guards();
     printf("selftest: %s\n", failed ? "FAILED" : "passed");
     return failed;
