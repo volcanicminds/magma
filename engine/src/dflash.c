@@ -906,6 +906,10 @@ int magma_dflash_text(magma_dflash *d, const uint32_t *before, uint32_t n, uint3
     return magma_draft_text_set(&d->text, d->hp.n_vocab, before, n, anchor, err, err_len);
 }
 
+uint32_t magma_dflash_copy(const magma_dflash *d, uint32_t near, uint32_t need, uint32_t most, uint32_t *out) {
+    return magma_draft_copy(&d->text, near, need, most, out);
+}
+
 void magma_dflash_draw(magma_dflash *d, const magma_df_draw *w) {
     if (d->drawn != (w != NULL)) {
         memcpy(d->theta, DF_PRIOR, sizeof d->theta);

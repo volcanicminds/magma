@@ -519,13 +519,15 @@ static int cmd_ref(const char *path, int trace, int like_cpu, int mtp, const mag
 // The draft driver's counts since the last engine_finish: drafts run, drafted tokens checked in a
 // step and accepted there, MTP drafts under the floor with two or more tokens left, plain forwards,
 // and the drafts' wall time. The MTP driver checks one token a step, so its steps are checked plus
-// plain; the DFlash driver checks a draft's tokens in one step, so its steps are drafts plus plain.
+// plain; the DFlash driver checks a draft's tokens in one step, so its steps are drafts plus copies
+// plus plain.
 // DFlash only: rank[k], a step's first rejected proposal where the target's pick was the drafter's
 // candidate k by logit (MAGMA_DF_TOP: none of them), turned, accepted proposals the selector's
 // edge chose over the top logit, and vocab[s], drafts over the drafter's subset s (narrowest first,
 // magma_dflash_vocab), the last over the whole vocabulary.
 typedef struct {
     uint32_t drafts, checked, accepted, floor, plain;
+    uint32_t copies, copied;  // DFlash: steps of tokens copied from the text (DF_COPY_MATCH), those accepted
     uint32_t rank[MAGMA_DF_TOP + 1], turned, vocab[4];
     uint32_t rows[MAGMA_DF_BLOCK + 1];  // DFlash: cycles by their step's rows, 1 a draft left unchecked
     double t;
@@ -621,6 +623,7 @@ typedef struct {
     // doubling to DF_ALONE_MOST while it stays below; df_skipped counts them.
     double df_yield_tok, df_yield_ms;
     uint32_t df_k, df_yields, df_alone, df_shift, df_skipped;
+    int df_copied;  // the pending step's tokens are a copy's (DF_COPY_MATCH), not a draft's
     // The queue (engine_step_queued), on when queue: queue_b the batch of the next
     // position's forward, encoded before its token is known, or NULL; held the last step's batch,
     // its head already read, ended by the next step or engine_settle.
@@ -1276,10 +1279,6 @@ static int engine_dflash(engine *e, const uint32_t *before, uint32_t anchor, uin
         return -1;
     }
     const double t1 = now();
-    if (magma_dflash_text(e->df, before, pos, anchor, err, sizeof err) != 0) {
-        fprintf(stderr, "%s\n", err);
-        return -1;
-    }
     uint32_t p[MAGMA_DF_BLOCK - 1];
     float c[MAGMA_DF_BLOCK - 1];
     const uint32_t m = magma_dflash_propose(e->df, p, est ? c : NULL), k = n < m ? n : m;
@@ -1833,10 +1832,23 @@ static void df_observe(engine *e, uint32_t r, uint32_t token) {
     }
 }
 
+// Where the text's last DF_COPY_MATCH tokens stood before, a step checks what followed them there and
+// the draft is left out: text that repeats its context (a file rewritten, a command run again) goes on
+// for 7.0 to 7.5 tokens of 8 after 32 equal ones, more a ms than a draft and its step on most text, but
+// for 5.7 after 16 to 31, less. The place is the latest that shares DF_COPY_NEAR tokens: when that one
+// shares fewer than DF_COPY_MATCH the text has gone on in two ways, and a copy from an older one gives
+// about 4 tokens.
+#define DF_COPY_NEAR 16
+#define DF_COPY_MATCH 32
+
 static int engine_advance_dflash(engine *e, const uint32_t *before, uint32_t token, uint32_t pos, uint32_t left) {
     char err[512];
     if (e->df_sweep) {
         if (left > 1) {
+            if (magma_dflash_text(e->df, before, pos, token, err, sizeof err) != 0) {
+                fprintf(stderr, "%s\n", err);
+                return -1;
+            }
             if (engine_dflash(e, before, token, pos, left - 1, e->df_tok + 1, NULL) < 0) return -1;
             magma_df_candidates c;
             magma_dflash_candidates(e->df, &c);
@@ -1856,14 +1868,15 @@ static int engine_advance_dflash(engine *e, const uint32_t *before, uint32_t tok
         if (r + 1 < e->df_rows) {
             const uint32_t *top = magma_dflash_top(e->df, r);
             if (token == e->df_tok[r + 1]) {
-                e->st.turned += token != top[0];
+                if (e->df_copied) e->st.copied++;
+                else e->st.turned += token != top[0];
                 e->st.accepted++;
                 e->row = (int)r + 1;
                 return 0;
             }
             uint32_t k = 0;
             while (k < MAGMA_DF_TOP && top[k] != token) k++;
-            e->st.rank[k]++;
+            if (!e->df_copied) e->st.rank[k]++;
         }
         df_observe(e, r, token);
         e->pending = 0;
@@ -1873,6 +1886,27 @@ static int engine_advance_dflash(engine *e, const uint32_t *before, uint32_t tok
         }
     }
     df_observe(e, 0, token);  // a cycle that checked none: the target's pick at its anchor
+    e->df_copied = 0;
+    if (left > 1 && magma_dflash_text(e->df, before, pos, token, err, sizeof err) != 0) {
+        fprintf(stderr, "%s\n", err);
+        return -1;
+    }
+    if (left > 1 && e->df_warm && !e->df_cap) {
+        const uint32_t n = left - 1 < MAGMA_DF_BLOCK - 1 ? left - 1 : MAGMA_DF_BLOCK - 1;
+        if (magma_dflash_copy(e->df, DF_COPY_NEAR, DF_COPY_MATCH, n, e->df_tok + 1) == n) {
+            const double t0 = now();
+            e->df_tok[0] = token;
+            e->df_rows = n + 1;
+            if (engine_steps(e, e->df_tok, n + 1, pos) != 0) return -1;
+            cost_add(&e->df_cost[n + 1], &e->df_seen[n + 1], 1e3 * (now() - t0));
+            e->st.copies++;
+            e->st.checked += n;
+            e->df_copied = 1;
+            e->pending = 1;
+            e->row = 0;
+            return 0;
+        }
+    }
     if (e->df_alone) {  // the draft skipped while it loses (df_observe)
         e->df_alone--;
         e->df_skipped++;
@@ -2955,7 +2989,7 @@ static int cmd_generate(const char *path, uint32_t ctx, uint32_t n_gen, uint32_t
     mtp_stats st = {0};
     if (ok && (mtp || e.df)) {
         ok = engine_finish(&e, &st) == 0;
-        n_steps = (mtp ? st.checked : st.drafts) + st.plain;
+        n_steps = (mtp ? st.checked : st.drafts + st.copies) + st.plain;
         n_drafted = st.checked;
         n_accepted = st.accepted;
     }
@@ -2975,6 +3009,7 @@ static int cmd_generate(const char *path, uint32_t ctx, uint32_t n_gen, uint32_t
                    "vocabulary: %u narrow, %u listed, %u wide, %u whole\n",
                    st.drafts, st.t, st.drafts ? 1e3 * st.t / st.drafts : 0,
                    st.drafts ? 1e3 * st.t_host / st.drafts : 0, st.vocab[0], st.vocab[1], st.vocab[2], st.vocab[3]);
+            printf("%u steps of tokens copied from the text, %u of them accepted\n", st.copies, st.copied);
             uint32_t misses = 0, deep = 0;
             for (uint32_t k = 0; k <= MAGMA_DF_TOP; k++) misses += st.rank[k];
             for (uint32_t k = 4; k < MAGMA_DF_TOP; k++) deep += st.rank[k];
@@ -6202,9 +6237,9 @@ static int serve_finish(void *ctx) {
     // Scripts may read these lines: keep the wording.
     if (st.drafts && ((const engine *)ctx)->df)
         fprintf(stderr, "chat: %u DFlash drafts in %.2f s, %u checked, %u accepted (%.1f%%), %u plain forwards; "
-                "vocabulary: %u narrow, %u listed, %u wide, %u whole\n",
+                "vocabulary: %u narrow, %u listed, %u wide, %u whole; %u steps copied from the text\n",
                 st.drafts, st.t, st.checked, st.accepted, st.checked ? 100.0 * st.accepted / st.checked : 0, st.plain,
-                st.vocab[0], st.vocab[1], st.vocab[2], st.vocab[3]);
+                st.vocab[0], st.vocab[1], st.vocab[2], st.vocab[3], st.copies);
     else if (st.drafts)
         fprintf(stderr, "chat: %u MTP drafts in %.2f s, %u checked, %u accepted (%.1f%%), %u under the floor, %u plain "
                 "forwards\n", st.drafts, st.t, st.checked, st.accepted, st.checked ? 100.0 * st.accepted / st.checked : 0,

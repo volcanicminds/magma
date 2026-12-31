@@ -105,6 +105,8 @@ int magma_dflash_draft(magma_dflash *d, magma_batch *b, uint32_t anchor, uint32_
 // what followed the same tokens earlier in it (magma_dflash_chain); its part shared with the text given
 // last is kept, so a token more costs its own work and a comparison of the rest. 0, or -1.
 int magma_dflash_text(magma_dflash *d, const uint32_t *before, uint32_t n, uint32_t anchor, char *err, size_t err_len);
+// What that text's own past goes on with, in place of a draft (magma_draft_copy).
+uint32_t magma_dflash_copy(const magma_dflash *d, uint32_t near, uint32_t need, uint32_t most, uint32_t *out);
 // The draft's proposals, the selector's chain from the anchor (magma_dflash_draw): MAGMA_DF_BLOCK - 1 tokens,
 // out[i] for position pos + 1 + i, and when est is not NULL est[i] the chance the target takes
 // out[0..i] by the acceptance model (magma_dflash_model). Returns how many it wrote.

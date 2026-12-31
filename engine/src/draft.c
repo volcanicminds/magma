@@ -100,3 +100,16 @@ void magma_draft_votes(const magma_draft_text *t, const uint32_t *more, uint32_t
         }
     }
 }
+
+uint32_t magma_draft_copy(const magma_draft_text *t, uint32_t near, uint32_t need, uint32_t most, uint32_t *out) {
+    if (!near || near > need || t->n <= need) return 0;
+    const uint32_t *end = t->tok + t->n;
+    for (uint32_t i = t->before[t->n - 1]; i != UINT32_MAX && i + 1 >= need; i = t->before[i]) {
+        const uint32_t *at = t->tok + i + 1;
+        if (memcmp(at - near, end - near, near * sizeof *end) != 0) continue;
+        if (memcmp(at - need, end - need, need * sizeof *end) != 0) return 0;
+        for (uint32_t k = 0; k < most; k++) out[k] = i + 1 + k < t->n ? t->tok[i + 1 + k] : out[i + 1 + k - t->n];
+        return most;
+    }
+    return 0;
+}

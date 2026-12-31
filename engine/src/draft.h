@@ -35,4 +35,9 @@ extern const uint32_t MAGMA_DRAFT_LENGTH[MAGMA_DRAFT_LENGTHS];
 void magma_draft_votes(const magma_draft_text *t, const uint32_t *more, uint32_t m, const uint32_t *id, uint32_t n_id,
                        uint32_t (*votes)[MAGMA_DRAFT_LENGTHS], uint32_t *all);
 
+// The tokens a copy of the text's own past writes next: the most after the latest earlier place that
+// ends in the text's last near tokens, when it ends in the last need of them too (near <= need), a run
+// shorter than most repeated (a period). Returns how many it wrote to out: most, or 0 for no copy.
+uint32_t magma_draft_copy(const magma_draft_text *t, uint32_t near, uint32_t need, uint32_t most, uint32_t *out);
+
 #endif

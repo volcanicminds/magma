@@ -4901,6 +4901,23 @@ static int test_draft(void) {
     static const uint32_t h6[] = {1, 2, 3, 4, 5, 6, 2, 9, 4};
     failed |= report(magma_draft_ngram(h6, 9, 4, 2, 3, out) == 0, "draft: no n-gram of 2 to 4 recurs, no draft");
     failed |= report(magma_draft_ngram(h1, 9, 4, 0, 3, out) == 0, "draft: n-grams of 0 tokens refused");
+    static const uint32_t h7[] = {8, 1, 2, 3, 4, 5, 6, 9, 2, 3, 7, 1, 2};
+    magma_draft_text t = {0};
+    char err[256];
+    int set = magma_draft_text_set(&t, 16, h7, 13, 3, err, sizeof err) == 0;
+    failed |= report(set && magma_draft_copy(&t, 3, 3, 4, out) == 4 && out[0] == 4 && out[1] == 5 && out[2] == 6 && out[3] == 9,
+                     "draft: a copy goes on from the latest place that shares its last 3 tokens");
+    failed |= report(magma_draft_copy(&t, 2, 2, 2, out) == 2 && out[0] == 7 && out[1] == 1, "draft: a copy at 2 tokens, a later place");
+    failed |= report(magma_draft_copy(&t, 4, 4, 4, out) == 0 && magma_draft_copy(&t, 0, 4, 4, out) == 0 &&
+                         magma_draft_copy(&t, 3, 14, 4, out) == 0,
+                     "draft: no copy where no place shares enough tokens");
+    failed |= report(magma_draft_copy(&t, 2, 3, 4, out) == 0,
+                     "draft: no copy from an older place when the latest shares too few tokens");
+    static const uint32_t h8[] = {1, 2, 3, 1, 2, 3, 1, 2};
+    set = magma_draft_text_set(&t, 16, h8, 8, 3, err, sizeof err) == 0;
+    failed |= report(set && magma_draft_copy(&t, 2, 4, 4, out) == 4 && out[0] == 1 && out[1] == 2 && out[2] == 3 && out[3] == 1,
+                     "draft: a copy repeats a period shorter than itself");
+    magma_draft_text_free(&t);
     return failed | test_draft_text();
 }
 
