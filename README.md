@@ -132,7 +132,7 @@ Qwen4 thinks before it answers; `"chat_template_kwargs": {"enable_thinking": fal
 | Option | Effect |
 | --- | --- |
 | `--port <port>` | the port, by default 8080 |
-| `-c <positions>` | the context, by default 32,768 |
+| `-c <positions>` | the context, by default 65,536; its memory is taken as the conversation grows |
 | `--memory <GiB>` | the most the engine holds; by default it follows the free memory |
 | `--state-dir <dir>` | keeps prompt states on disk, so a resumed conversation skips its prompt; `setup` proposes `~/.magma/states`. Keep the folder private |
 | `--no-draft` | turns the drafter off |
@@ -236,10 +236,10 @@ In Open WebUI's admin settings, under Connections, add an OpenAI-compatible one 
 
 ## Claude Code
 
-Claude Code needs a context of at least 65,536 tokens. Start the server in a terminal of its own, then Claude Code in another:
+Claude Code needs a context of at least 65,536 tokens, the default. Start the server in a terminal of its own, then Claude Code in another:
 
 ```sh
-magma serve --port 8080 -c 65536
+magma serve
 ```
 
 ```sh
