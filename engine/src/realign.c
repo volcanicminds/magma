@@ -140,11 +140,11 @@ static int mix_block(source *s, unsigned long il, char *err, size_t err_len) {
             return -1;
         }
         // An EXL3 block's scales are tensors of its own, which are read from EXL3's files alone.
-        if (t->type == MAGMA_T_EXL3) {
+        if (magma_exl3_bits(t->type)) {
             magma_errf(err, err_len, "%s is already EXL3's in the second file: name EXL3's own folder", name);
             return -1;
         }
-        n_exl3 += own->type == MAGMA_T_EXL3;
+        n_exl3 += magma_exl3_bits(own->type) != 0;
         if (own->n_dims != t->n_dims || memcmp(own->ne, t->ne, sizeof own->ne)) {
             magma_errf(err, err_len, "%s has another shape in the second file", name);
             return -1;
@@ -175,7 +175,7 @@ static int mix_block(source *s, unsigned long il, char *err, size_t err_len) {
     return 0;
 }
 
-// Block il's experts from EXL3's files, their scales as tensors of their own.
+// Block il's experts from EXL3's files, their scales as tensors of their own, over the block's if it has them.
 static int exl3_block(source *s, uint32_t il, char *err, size_t err_len) {
     const magma_tensor *own[MAGMA_EXL3_N] = {0};
     made *m = &s->made[s->n_made];
@@ -183,9 +183,8 @@ static int exl3_block(source *s, uint32_t il, char *err, size_t err_len) {
     for (int k = 0; k < MAGMA_EXL3_N; k++) {
         snprintf(m[k].name, sizeof m[k].name, "blk.%u.%s", il, magma_exl3_suffix[k]);
         own[k] = magma_gguf_tensor(&s->g, m[k].name);
-        const int codes = k <= MAGMA_EXL3_DOWN;
-        if (codes != (own[k] != NULL)) {
-            magma_errf(err, err_len, "%s is %s the first file", m[k].name, codes ? "not in" : "already in");
+        if (k <= MAGMA_EXL3_SU ? k < MAGMA_EXL3_SU && !own[k] : !own[k] != !own[MAGMA_EXL3_SU]) {
+            magma_errf(err, err_len, "%s is not in the first file, or without the block's others", m[k].name);
             return -1;
         }
     }
@@ -196,12 +195,13 @@ static int exl3_block(source *s, uint32_t il, char *err, size_t err_len) {
         return -1;
     }
     const magma_exl3_dims dims = {(uint32_t)ne[0], (uint32_t)ne[1], (uint32_t)ne[2]};
-    if (magma_exl3_check(s->exl3, il, &dims, err, err_len)) return -1;
+    const int bits = magma_exl3_check(s->exl3, il, &dims, err, err_len);
+    if (bits < 0) return -1;
     for (int k = 0; k < MAGMA_EXL3_N; k++) {
         magma_tensor *t = &m[k].t;
         uint32_t block, bytes;
         t->n_dims = magma_exl3_shape(&dims, k, t->ne);
-        t->type = k <= MAGMA_EXL3_DOWN ? MAGMA_T_EXL3 : MAGMA_T_F16;
+        t->type = k <= MAGMA_EXL3_DOWN ? magma_exl3_type((uint32_t)bits) : MAGMA_T_F16;
         if (own[k] && (own[k]->n_dims != t->n_dims || memcmp(own[k]->ne, t->ne, sizeof t->ne))) {
             magma_errf(err, err_len, "%s is not of the gate's shape", m[k].name);
             return -1;

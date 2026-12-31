@@ -408,6 +408,7 @@ int magma_k_had128(magma_batch *b, uint32_t n, uint32_t n_vec, magma_arg x, magm
 // multiples of 128, the pools' slots of expert_bytes each, one slot table for the three; scale holds
 // the F16 tensors from MAGMA_EXL3_SU on, by expert, not by slot.
 typedef struct {
+    uint32_t bits;  // of a weight, 2 or 3
     uint32_t n_embd, n_ff, n_expert, n_used, n_slot;
     uint64_t expert_bytes;
     magma_arg gate, up, down, slots;

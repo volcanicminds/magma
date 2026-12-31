@@ -108,7 +108,7 @@ int magma_ref_matvec(uint32_t type, const uint8_t *data, uint64_t row_bytes, uin
 }
 
 int magma_ref_tensor_ok(const magma_tensor *t) {
-    return (magma_dequant_ok(t->type) || t->type == MAGMA_T_EXL3) && t->ne[0] <= MAGMA_REF_MAX_ROW;
+    return (magma_dequant_ok(t->type) || magma_exl3_bits(t->type)) && t->ne[0] <= MAGMA_REF_MAX_ROW;
 }
 
 // y[0..rows) = W[first_row + i] . x, W's rows of length ne[0].
@@ -128,14 +128,15 @@ static void matvec(const magma_ref *r, const magma_tensor *t, uint64_t first_row
 static void expert_matvec(const magma_ref *r, const magma_layer *W, int p, uint32_t e, const float *x, float *y) {
     const magma_tensor *t = W->exps[p];
     const uint32_t ncols = (uint32_t)t->ne[0], nrows = (uint32_t)t->ne[1];
-    if (t->type != MAGMA_T_EXL3) {
+    const uint32_t bits = magma_exl3_bits(t->type);
+    if (!bits) {
         matvec(r, t, (uint64_t)e * nrows, nrows, x, y);
         return;
     }
     static const int su[] = {MAGMA_EXL3_SU, MAGMA_EXL3_SU, MAGMA_EXL3_SU_DOWN},
                      sv[] = {MAGMA_EXL3_SV_GATE, MAGMA_EXL3_SV_UP, MAGMA_EXL3_SV_DOWN};
     const uint64_t in = p == MAGMA_PROJ_DOWN ? 2ull * e * ncols : 0;
-    if (magma_exl3_matvec(magma_tensor_data(r->m, t) + e * W->expert_bytes[p],
+    if (magma_exl3_matvec(magma_tensor_data(r->m, t) + e * W->expert_bytes[p], bits,
                           magma_tensor_data(r->m, W->exl3[su[p]]) + in,
                           magma_tensor_data(r->m, W->exl3[sv[p]]) + 2ull * e * nrows, ncols, nrows, x, y) != 0)
         abort();  // out of memory

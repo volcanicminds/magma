@@ -1,17 +1,28 @@
-// The routed experts from EXL3's own 2-bit codes, for a decode step and for the prompt. A matrix is
+// The routed experts from EXL3's own codes at B = 2 or 3 bits, for a decode step and for the prompt. A matrix is
 // W = suh H What H svh, H the 128-point Hadamard on each block of 128: the input is scaled and
 // turned once for all of a layer's gates and ups, whose input scales are one, and a threadgroup
 // computes 128 rows of What, a whole block, so it turns their sums back in its own memory.
 //
-// Tiles are 16 inputs by 16 outputs, [outputs / 16][inputs / 16][16 words]: a circular stream of 512
-// bits, the most significant bit of a word first. Words 2c and 2c + 1 hold outputs c and c + 8 over
-// the tile's inputs in the order r, r + 1, r + 8, r + 9 for r = 0, 2, 4, 6, 2 bits each, and a
-// weight's state is the 16 bits that end with its own two: the 8 weights of 4 inputs and 2 outputs
-// all end in the low half of one 32-bit window, a shift each.
+// Tiles are 16 inputs by 16 outputs, [outputs / 16][inputs / 16][8B words]: a circular stream of 256B
+// bits, the most significant bit of a word first. Words Bc to Bc + B - 1 hold outputs c and c + 8 over
+// the tile's inputs in the order r, r + 1, r + 8, r + 9 for r = 0, 2, 4, 6, B bits each, and a weight's
+// state is the 16 bits that end with its own B: at 2 bits the 8 weights of 4 inputs and 2 outputs all
+// end in the low half of one 32-bit window, a shift each; at 3 bits the 4 of one output do.
 
+template <short B>
 static inline half moe_exl3_value(uint win, short o, short k) {
-    return exl3_mcg(extract_bits(win, (uint)(14 - 8*o - 2*k), 16u));
+    return exl3_mcg(extract_bits(win, (uint)(B == 2 ? 14 - 8*o - 2*k : 9 - 3*k), 16u));
 }
+// The window of inputs g and output o of a pair: h[0] is the word before its B.
+template <short B>
+static inline uint moe_exl3_window(thread const ushort2 * h, short g, short o) {
+    if (B == 2) return g & 1 ? as_type<uint>(h[g/2 + 1]) : as_type<uint>(ushort2(h[g/2 + 1].y, h[g/2].x));
+    const short end = 24*g + 12*o + 12, i = end >> 5, s = end & 31;
+    return s ? as_type<uint>(h[i]) << s | as_type<uint>(h[i + 1]) >> (32 - s) : as_type<uint>(h[i]);
+}
+// The word before pair c's in a tile.
+template <short B>
+static inline short moe_exl3_before(short c) { return B == 2 ? (2*c + 15) & 15 : c ? B*c - 1 : 8*B - 1; }
 
 static inline float moe_exl3_silu(float a) { return a/(1.0f + exp(-a)); }
 
@@ -60,7 +71,7 @@ static inline moe_exl3_job<NQ> moe_exl3_take(constant magma_kargs_exl3_id & args
 // apart. Each lane sums OL outputs, c and c + 8 for OL / 2 word pairs c; the S lanes of one group
 // share the tiles between them, 8 sums an output whatever OL, in passes where S is less, so that a
 // step's rows equal one token's bit for bit.
-template <short NQ, short OL>
+template <short B, short NQ, short OL>
 static inline void moe_exl3_sums(device const uint * tr, int nt, device const float * const thread (& xs)[NQ],
                                  threadgroup float * park, ushort tiisg) {
     constexpr short NP = OL/2, S = 32/(8/NP);
@@ -69,10 +80,10 @@ static inline void moe_exl3_sums(device const uint * tr, int nt, device const fl
         float acc[NP][2][NQ];
         FOR_UNROLL (short p = 0; p < NP; p++) FOR_UNROLL (short q = 0; q < NQ; q++) acc[p][0][q] = acc[p][1][q] = 0.f;
         for (int t = from; t < nt; t += 8) {
-            device const uint * v = tr + 16*t;
-            ushort2 h[2*NP + 1];  // x: the low half
-            h[0] = as_type<ushort2>(v[(2*c0 + 15) & 15]);
-            FOR_UNROLL (short p = 0; p < 2*NP; p++) h[p + 1] = as_type<ushort2>(v[2*c0 + p]);
+            device const uint * v = tr + 8*B*t;
+            ushort2 h[B*NP + 1];  // x: the low half
+            h[0] = as_type<ushort2>(v[moe_exl3_before<B>(c0)]);
+            FOR_UNROLL (short p = 0; p < B*NP; p++) h[p + 1] = as_type<ushort2>(v[B*c0 + p]);
             FOR_UNROLL (short g = 0; g < 4; g++) {
                 float4 xv[NQ];
                 FOR_UNROLL (short q = 0; q < NQ; q++) {
@@ -80,11 +91,10 @@ static inline void moe_exl3_sums(device const uint * tr, int nt, device const fl
                     xv[q] = float4(float2(*(device const packed_float2 *) xx), float2(*(device const packed_float2 *) (xx + 8)));
                 }
                 FOR_UNROLL (short p = 0; p < NP; p++) {
-                    const ushort2 b = h[2*p + g/2 + 1];
-                    const uint win = g & 1 ? as_type<uint>(b) : as_type<uint>(ushort2(b.y, h[2*p + g/2].x));
                     FOR_UNROLL (short o = 0; o < 2; o++) {
+                        const uint win = moe_exl3_window<B>(h + B*p, g, o);
                         half4 w;
-                        FOR_UNROLL (short k = 0; k < 4; k++) w[k] = moe_exl3_value(win, o, k);
+                        FOR_UNROLL (short k = 0; k < 4; k++) w[k] = moe_exl3_value<B>(win, o, k);
                         FOR_UNROLL (short q = 0; q < NQ; q++) FOR_UNROLL (short k = 0; k < 4; k++)
                             acc[p][o][q] = fma((float) w[k], xv[q][k], acc[p][o][q]);
                     }
@@ -102,7 +112,7 @@ static inline void moe_exl3_sums(device const uint * tr, int nt, device const fl
 // Grid: 128 rows, runs; 8 simdgroups. silu(gate) times up of a run's expert by its tokens' turned
 // inputs x [n_tok][ncols], scaled and turned for the down product into y [n_tok][n_used][nrows];
 // zeros for an expert with no slot.
-template <short NQ, short OL, bool LIST>
+template <short B, short NQ, short OL, bool LIST>
 kernel void moe_exl3_gu(constant magma_kargs_exl3_id & args [[buffer(0)]],
                         device const uint * wg  [[buffer(1)]],
                         device const uint * wu  [[buffer(2)]],
@@ -119,11 +129,11 @@ kernel void moe_exl3_gu(constant magma_kargs_exl3_id & args [[buffer(0)]],
                         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
     const moe_exl3_job<NQ> j = moe_exl3_take<NQ, LIST>(args, ids, runs, slots, tg.y);
     if (j.slot >= 0) {
-        const uint64_t at = (uint64_t) j.slot*args.words + (uint64_t) (tg.x*8 + sgitg)*args.ncols;
+        const uint64_t at = (uint64_t) j.slot*args.words + (uint64_t) (tg.x*8 + sgitg)*(args.ncols*B/2);
         device const float * xs[NQ];
         FOR_UNROLL (short q = 0; q < NQ; q++) xs[q] = x + (uint64_t) (j.at[q]/args.n_used)*args.ncols;
-        moe_exl3_sums<NQ, OL>(wg + at, args.ncols/16, xs, park + 16*sgitg, tiisg);
-        moe_exl3_sums<NQ, OL>(wu + at, args.ncols/16, xs, park + 128*NQ + 16*sgitg, tiisg);
+        moe_exl3_sums<B, NQ, OL>(wg + at, args.ncols/16, xs, park + 16*sgitg, tiisg);
+        moe_exl3_sums<B, NQ, OL>(wu + at, args.ncols/16, xs, park + 128*NQ + 16*sgitg, tiisg);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sgitg >= j.n) return;
@@ -145,7 +155,7 @@ kernel void moe_exl3_gu(constant magma_kargs_exl3_id & args [[buffer(0)]],
 
 // Grid: 128 rows, runs; 8 simdgroups. The down product of moe_exl3_gu's y, x [n_tok][n_used][ncols],
 // into y [n_tok][n_used][nrows]; zeros for an expert with no slot.
-template <short NQ, short OL, bool LIST>
+template <short B, short NQ, short OL, bool LIST>
 kernel void moe_exl3_down(constant magma_kargs_exl3_id & args [[buffer(0)]],
                           device const uint * w   [[buffer(1)]],
                           device const half * svd [[buffer(2)]],
@@ -159,10 +169,10 @@ kernel void moe_exl3_down(constant magma_kargs_exl3_id & args [[buffer(0)]],
                           ushort sgitg [[simdgroup_index_in_threadgroup]]) {
     const moe_exl3_job<NQ> j = moe_exl3_take<NQ, LIST>(args, ids, runs, slots, tg.y);
     if (j.slot >= 0) {
-        device const uint * tr = w + (uint64_t) j.slot*args.words + (uint64_t) (tg.x*8 + sgitg)*args.ncols;
+        device const uint * tr = w + (uint64_t) j.slot*args.words + (uint64_t) (tg.x*8 + sgitg)*(args.ncols*B/2);
         device const float * xs[NQ];
         FOR_UNROLL (short q = 0; q < NQ; q++) xs[q] = x + (uint64_t) j.at[q]*args.ncols;
-        moe_exl3_sums<NQ, OL>(tr, args.ncols/16, xs, park + 16*sgitg, tiisg);
+        moe_exl3_sums<B, NQ, OL>(tr, args.ncols/16, xs, park + 16*sgitg, tiisg);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sgitg >= j.n) return;
@@ -179,11 +189,13 @@ kernel void moe_exl3_down(constant magma_kargs_exl3_id & args [[buffer(0)]],
 
 // By run length, the outputs a lane sums set by what its registers hold (measured on the M1 Pro):
 // _1 for one token's ids, _r1 to _r8 for the list's classes.
-typedef decltype(moe_exl3_gu<1, 4, false>) moe_exl3_gu_t;
-typedef decltype(moe_exl3_down<1, 4, false>) moe_exl3_down_t;
-#define MOE_EXL3(name, nq, ol, list)                                                              \
-    template [[host_name("moe_exl3_gu_" name)]] kernel moe_exl3_gu_t moe_exl3_gu<nq, ol, list>;   \
-    template [[host_name("moe_exl3_down_" name)]] kernel moe_exl3_down_t moe_exl3_down<nq, ol, list>;
+typedef decltype(moe_exl3_gu<2, 1, 4, false>) moe_exl3_gu_t;
+typedef decltype(moe_exl3_down<2, 1, 4, false>) moe_exl3_down_t;
+#define MOE_EXL3(name, nq, ol, list)                                                                    \
+    template [[host_name("moe_exl3_gu_" name)]] kernel moe_exl3_gu_t moe_exl3_gu<2, nq, ol, list>;      \
+    template [[host_name("moe_exl3_down_" name)]] kernel moe_exl3_down_t moe_exl3_down<2, nq, ol, list>; \
+    template [[host_name("moe_exl3_gu3_" name)]] kernel moe_exl3_gu_t moe_exl3_gu<3, nq, ol, list>;     \
+    template [[host_name("moe_exl3_down3_" name)]] kernel moe_exl3_down_t moe_exl3_down<3, nq, ol, list>;
 MOE_EXL3("1", 1, 4, false)
 MOE_EXL3("r1", 1, 4, true)
 MOE_EXL3("r2", 2, 4, true)
@@ -194,18 +206,23 @@ MOE_EXL3("r8", 8, 2, true)
 
 // ---- the prompt, over kernel_mul_mm_id_map0's grouping, with mm_h_sums' products
 
-// A lane's word pair of a step, 16 inputs by outputs c and c + 8: v[input + 16 o].
-static inline void moe_exl3_decode(uint prev, uint a, uint b, thread half * v) {
-    const ushort2 h0 = as_type<ushort2>(prev), h1 = as_type<ushort2>(a), h2 = as_type<ushort2>(b);
-    const uint win[4] = {as_type<uint>(ushort2(h1.y, h0.x)), a, as_type<uint>(ushort2(h2.y, h1.x)), b};
-    FOR_UNROLL (short g = 0; g < 4; g++) FOR_UNROLL (short o = 0; o < 2; o++) FOR_UNROLL (short k = 0; k < 4; k++) {
-        v[2*g + (k & 1) + 8*(k >> 1) + 16*o] = moe_exl3_value(win[g], o, k);
+// A lane's words of a step, 16 inputs by outputs c and c + 8: v[input + 16 o].
+template <short B>
+static inline void moe_exl3_decode(thread const ushort2 * h, thread half * v) {
+    FOR_UNROLL (short g = 0; g < 4; g++) FOR_UNROLL (short o = 0; o < 2; o++) {
+        const uint win = moe_exl3_window<B>(h, g, o);
+        FOR_UNROLL (short k = 0; k < 4; k++) v[2*g + (k & 1) + 8*(k >> 1) + 16*o] = moe_exl3_value<B>(win, o, k);
     }
+}
+template <short B>
+static inline void moe_exl3_load(device const uint * v, short c, thread ushort2 * h) {
+    h[0] = as_type<ushort2>(v[moe_exl3_before<B>(c)]);
+    FOR_UNROLL (short p = 0; p < B; p++) h[p + 1] = as_type<ushort2>(v[B*c + p]);
 }
 
 // mm_h_sums for EXL3: a simdgroup's 32 rows are two tile rows and a step's 32 inputs two tiles,
-// each lane decoding a word pair of one of the four. tr is the first tile of the lane's tile row.
-template <short FM>
+// each lane decoding a pair's words of one of the four. tr is the first tile of the lane's tile row.
+template <short B, short FM>
 static inline void moe_exl3_mm_sums(constant ggml_metal_kargs_mul_mm_id & args, device const uint * tr, device const char * src1,
                                     device const int32_t * ent, short nr1, threadgroup half * stage, thread mm_h_acc<FM> & acc,
                                     ushort tiisg) {
@@ -218,14 +235,15 @@ static inline void moe_exl3_mm_sums(constant ggml_metal_kargs_mul_mm_id & args, 
     }
     FOR_UNROLL (short r = 0; r < FM; r++) FOR_UNROLL (short i = 0; i < 4; i++) acc.m[r][i] = make_filled_simdgroup_matrix<float, 8>(0.f);
     const int n_step = args.ne00/32;
-    device const uint * v = tr + 16*tc;
-    uint p0 = v[(2*c + 15) & 15], p1 = v[2*c], p2 = v[2*c + 1];
+    device const uint * v = tr + 8*B*tc;
+    ushort2 h[B + 1];
+    moe_exl3_load<B>(v, c, h);
     for (int k0 = 0, step = 0; step < n_step; k0 += 32, step++) {
         half w[32];
-        moe_exl3_decode(p0, p1, p2, w);
+        moe_exl3_decode<B>(h, w);
         if (step + 1 < n_step) {
-            v += 32;
-            p0 = v[(2*c + 15) & 15], p1 = v[2*c], p2 = v[2*c + 1];  // in flight during the products
+            v += 16*B;
+            moe_exl3_load<B>(v, c, h);  // in flight during the products
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);  // the last step's loads are done
         FOR_UNROLL (short i = 0; i < 16; i++) {
@@ -248,12 +266,12 @@ static inline void moe_exl3_mm_sums(constant ggml_metal_kargs_mul_mm_id & args, 
 }
 
 // A simdgroup's sums into its 32 columns of the threadgroup's park [entries][128].
-template <short FM, typename T>
+template <short B, short FM, typename T>
 static inline void moe_exl3_mm_park(constant ggml_metal_kargs_mul_mm_id & args, device const uint * tr, device const char * src1,
                                     device const int32_t * ent, short nr1, threadgroup half * stage, threadgroup T * park,
                                     ushort tiisg) {
     mm_h_acc<FM> acc;
-    moe_exl3_mm_sums<FM>(args, tr, src1, ent, nr1, stage, acc, tiisg);
+    moe_exl3_mm_sums<B, FM>(args, tr, src1, ent, nr1, stage, acc, tiisg);
     const ushort fm = mm_h_fm(tiisg), fn = mm_h_fn(tiisg);
     threadgroup_barrier(mem_flags::mem_threadgroup);  // every stage read: the park covers them
     FOR_UNROLL (short r = 0; r < FM; r++) FOR_UNROLL (short i = 0; i < 4; i++) {
@@ -261,15 +279,15 @@ static inline void moe_exl3_mm_park(constant ggml_metal_kargs_mul_mm_id & args, 
         p[0] = (T) acc.m[r][i].thread_elements()[0], p[1] = (T) acc.m[r][i].thread_elements()[1];
     }
 }
-template <typename T>
+template <short B, typename T>
 static inline void moe_exl3_mm(constant ggml_metal_kargs_mul_mm_id & args, device const uint * tr, device const char * src1,
                                device const int32_t * ent, short nr1, threadgroup half * stage, threadgroup T * park,
                                ushort tiisg) {
     switch ((nr1 + 7)/8) {
-        case 1:  moe_exl3_mm_park<1>(args, tr, src1, ent, nr1, stage, park, tiisg); break;
-        case 2:  moe_exl3_mm_park<2>(args, tr, src1, ent, nr1, stage, park, tiisg); break;
-        case 3:  moe_exl3_mm_park<3>(args, tr, src1, ent, nr1, stage, park, tiisg); break;
-        default: moe_exl3_mm_park<4>(args, tr, src1, ent, nr1, stage, park, tiisg); break;
+        case 1:  moe_exl3_mm_park<B, 1>(args, tr, src1, ent, nr1, stage, park, tiisg); break;
+        case 2:  moe_exl3_mm_park<B, 2>(args, tr, src1, ent, nr1, stage, park, tiisg); break;
+        case 3:  moe_exl3_mm_park<B, 3>(args, tr, src1, ent, nr1, stage, park, tiisg); break;
+        default: moe_exl3_mm_park<B, 4>(args, tr, src1, ent, nr1, stage, park, tiisg); break;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
@@ -287,6 +305,7 @@ static inline bool moe_exl3_tile_at(constant ggml_metal_kargs_mul_mm_id & args, 
 
 // Grid: tiles, 128 rows; 8 simdgroups, 4 for the gate's rows and 4 for the up's. moe_exl3_gu over the
 // turned half input, into half.
+template <short B>
 kernel void moe_exl3_mm_gu(constant ggml_metal_kargs_mul_mm_id & args [[buffer(0)]],
                            device const uint * wg  [[buffer(1)]],
                            device const uint * wu  [[buffer(2)]],
@@ -305,9 +324,9 @@ kernel void moe_exl3_mm_gu(constant ggml_metal_kargs_mul_mm_id & args [[buffer(0
     if (!moe_exl3_tile_at(args, tpe, slots, tg.x, t)) return;
     const short q = sgitg/2, up = sgitg & 1;
     const int r0 = tg.y*128;
-    device const uint * tr = (up ? wu : wg) + (uint64_t) t.slot*(args.nb02/4) + (uint64_t) (r0/16 + 2*q + (tiisg >> 4))*args.ne00;
+    device const uint * tr = (up ? wu : wg) + (uint64_t) t.slot*(args.nb02/4) + (uint64_t) (r0/16 + 2*q + (tiisg >> 4))*(args.ne00*B/2);
     device const int32_t * ent = hids + t.idb;
-    moe_exl3_mm(args, tr, src1, ent, t.nr1, shmem + sgitg*32*MM_GU_LD, shmem + up*32*128 + 32*q, tiisg);
+    moe_exl3_mm<B>(args, tr, src1, ent, t.nr1, shmem + sgitg*32*MM_GU_LD, shmem + up*32*128 + 32*q, tiisg);
     const int s = t.im*args.ne0 + r0 + 4*tiisg;
     const half4 sg = *(device const half4 *) (svg + s), su = *(device const half4 *) (svu + s), sd = *(device const half4 *) (sud + s);
     for (short e = sgitg; e < t.nr1; e += 8) {
@@ -322,6 +341,7 @@ kernel void moe_exl3_mm_gu(constant ggml_metal_kargs_mul_mm_id & args [[buffer(0
 }
 
 // Grid: tiles, 128 rows; 4 simdgroups. The down product of moe_exl3_mm_gu's output, into float.
+template <short B>
 kernel void moe_exl3_mm_down(constant ggml_metal_kargs_mul_mm_id & args [[buffer(0)]],
                              device const uint * w   [[buffer(1)]],
                              device const half * svd [[buffer(2)]],
@@ -336,9 +356,9 @@ kernel void moe_exl3_mm_down(constant ggml_metal_kargs_mul_mm_id & args [[buffer
     moe_exl3_tile t;
     if (!moe_exl3_tile_at(args, tpe, slots, tg.x, t)) return;
     const int r0 = tg.y*128;
-    device const uint * tr = w + (uint64_t) t.slot*(args.nb02/4) + (uint64_t) (r0/16 + 2*sgitg + (tiisg >> 4))*args.ne00;
+    device const uint * tr = w + (uint64_t) t.slot*(args.nb02/4) + (uint64_t) (r0/16 + 2*sgitg + (tiisg >> 4))*(args.ne00*B/2);
     device const int32_t * ent = hids + t.idb;
-    moe_exl3_mm(args, tr, src1, ent, t.nr1, (threadgroup half *) park + sgitg*32*MM_GU_LD, park + 32*sgitg, tiisg);
+    moe_exl3_mm<B>(args, tr, src1, ent, t.nr1, (threadgroup half *) park + sgitg*32*MM_GU_LD, park + 32*sgitg, tiisg);
     const half4 sv = *(device const half4 *) (svd + t.im*args.ne0 + r0 + 4*tiisg);
     for (short e = sgitg; e < t.nr1; e += 4) {
         float v[4];
@@ -347,3 +367,10 @@ kernel void moe_exl3_mm_down(constant ggml_metal_kargs_mul_mm_id & args [[buffer
         *(device float4 *) (dst + (uint64_t) ent[e]*args.ne0 + r0 + 4*tiisg) = float4(v[0], v[1], v[2], v[3])*float4(sv);
     }
 }
+
+typedef decltype(moe_exl3_mm_gu<2>) moe_exl3_mm_gu_t;
+typedef decltype(moe_exl3_mm_down<2>) moe_exl3_mm_down_t;
+template [[host_name("moe_exl3_mm_gu")]]    kernel moe_exl3_mm_gu_t moe_exl3_mm_gu<2>;
+template [[host_name("moe_exl3_mm_gu3")]]   kernel moe_exl3_mm_gu_t moe_exl3_mm_gu<3>;
+template [[host_name("moe_exl3_mm_down")]]  kernel moe_exl3_mm_down_t moe_exl3_mm_down<2>;
+template [[host_name("moe_exl3_mm_down3")]] kernel moe_exl3_mm_down_t moe_exl3_mm_down<3>;

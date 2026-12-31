@@ -13,7 +13,7 @@
 #include "safetensors.h"
 
 #define TILE 16u
-#define TILE_BYTES 64u
+#define TILE_BYTES(bits) (32u * (bits))
 #define MCG 0xCBAC1FEDu  // the codebook's multiplier, stored with every matrix
 #define MAX_FILES 256u
 
@@ -27,6 +27,9 @@ const char *const magma_exl3_suffix[MAGMA_EXL3_N] = {
     [MAGMA_EXL3_SU_DOWN] = "ffn_exl3_down_in.weight",
     [MAGMA_EXL3_SV_DOWN] = "ffn_exl3_down_out.weight",
 };
+
+uint32_t magma_exl3_bits(uint32_t type) { return type == MAGMA_T_EXL3 ? 2 : type == MAGMA_T_EXL3_3 ? 3 : 0; }
+uint32_t magma_exl3_type(uint32_t bits) { return bits == 3 ? MAGMA_T_EXL3_3 : MAGMA_T_EXL3; }
 
 uint32_t magma_exl3_shape(const magma_exl3_dims *d, int k, uint64_t ne[4]) {
     const int wide = k == MAGMA_EXL3_GATE || k == MAGMA_EXL3_UP || k == MAGMA_EXL3_SU || k == MAGMA_EXL3_SV_DOWN;
@@ -111,6 +114,7 @@ int magma_exl3_check(const magma_exl3 *x, uint32_t il, const magma_exl3_dims *d,
         return -1;
     }
     const magma_st_tensor *su0 = NULL;
+    uint32_t bits = 0;  // of the first matrix, and so of all
     for (uint32_t e = 0; e < d->n_expert; e++)
         for (int p = MAGMA_EXL3_GATE; p <= MAGMA_EXL3_DOWN; p++) {
             const uint32_t in = p == MAGMA_EXL3_DOWN ? d->n_ff : d->n_embd, out = p == MAGMA_EXL3_DOWN ? d->n_embd : d->n_ff;
@@ -129,11 +133,12 @@ int magma_exl3_check(const magma_exl3 *x, uint32_t il, const magma_exl3_dims *d,
                 magma_errf(err, err_len, "layer %u, expert %u, %s: not of the mcg codebook, the only one read", il, e, proj);
                 return -1;
             }
+            if (!bits) bits = tr->n_dims == 3 && tr->shape[2] == TILE_BYTES(3) / 2 ? 3 : 2;
             if (strcmp(tr->dtype, "I16") || tr->n_dims != 3 || tr->shape[0] != in / TILE || tr->shape[1] != out / TILE ||
-                tr->shape[2] != TILE_BYTES / 2 || strcmp(su->dtype, "F16") || su->size != 2ull * in ||
+                tr->shape[2] != TILE_BYTES(bits) / 2 || strcmp(su->dtype, "F16") || su->size != 2ull * in ||
                 strcmp(sv->dtype, "F16") || sv->size != 2ull * out) {
-                magma_errf(err, err_len, "layer %u, expert %u, %s: not %u by %u at 2 bits with F16 scales", il, e, proj, in,
-                           out);
+                magma_errf(err, err_len, "layer %u, expert %u, %s: not %u by %u at %s with F16 scales", il, e, proj, in, out,
+                           e || p ? "the bits of the layer's first" : "2 or 3 bits");
                 return -1;
             }
             if (p == MAGMA_EXL3_DOWN) continue;
@@ -143,7 +148,7 @@ int magma_exl3_check(const magma_exl3 *x, uint32_t il, const magma_exl3_dims *d,
                 return -1;
             }
         }
-    return 0;
+    return (int)bits;
 }
 
 int magma_exl3_read(const magma_exl3 *x, uint32_t il, const magma_exl3_dims *d, int k, uint64_t off, uint64_t n,
@@ -160,8 +165,9 @@ int magma_exl3_read(const magma_exl3 *x, uint32_t il, const magma_exl3_dims *d, 
     uint64_t ne[4];
     magma_exl3_shape(d, k, ne);
     const int codes = k <= MAGMA_EXL3_DOWN;
-    const uint64_t each = codes ? ne[0] * ne[1] / 4 : 2 * ne[0];  // an expert's bytes
+    const uint64_t each = part(x, il, 0, from[k].proj, from[k].what)->size;  // an expert's bytes
     const uint32_t cols = (uint32_t)(ne[0] / TILE), rows = (uint32_t)(ne[1] / TILE);
+    const size_t tile = codes ? each / cols / rows : 0;
     uint8_t *tiles = codes ? malloc(each) : NULL;
     if (codes && !tiles) return -1;
     for (uint64_t e = off / each; n > 0; e++) {
@@ -169,8 +175,7 @@ int magma_exl3_read(const magma_exl3 *x, uint32_t il, const magma_exl3_dims *d, 
         if (codes) {  // the file's tiles lie by inputs, then by outputs
             for (uint32_t i = 0; i < cols; i++)
                 for (uint32_t o = 0; o < rows; o++)
-                    memcpy(tiles + ((uint64_t)o * cols + i) * TILE_BYTES, src + ((uint64_t)i * rows + o) * TILE_BYTES,
-                           TILE_BYTES);
+                    memcpy(tiles + ((uint64_t)o * cols + i) * tile, src + ((uint64_t)i * rows + o) * tile, tile);
             src = tiles;
         }
         const uint64_t at = off - e * each, take = each - at < n ? each - at : n;
@@ -198,12 +203,13 @@ static void rotate(float *v, uint32_t n) {
 
 // The 256 values of a tile, v[output][input]. Of a stream's 8 weights in a row, 4 inputs r, r + 1, r + 8
 // and r + 9 of output c, then the same of c + 8; r goes by 2 to 6, then c by one.
-static void tile_values(const uint8_t *tile, float v[TILE][TILE]) {
-    uint32_t w[TILE];
-    memcpy(w, tile, sizeof w);
+static void tile_values(const uint8_t *tile, uint32_t bits_w, float v[TILE][TILE]) {
+    uint32_t w[TILE_BYTES(3) / 4];
+    const uint32_t n = TILE_BYTES(bits_w) / 4;
+    memcpy(w, tile, 4 * n);
     for (uint32_t t = 0; t < TILE * TILE; t++) {
-        const uint32_t end = 2 * t + 2 + 512, a = end - 16;
-        const uint64_t two = (uint64_t)w[a / 32 % TILE] << 32 | w[(a / 32 + 1) % TILE];
+        const uint32_t end = bits_w * (t + 1) + 32 * n, a = end - 16;
+        const uint64_t two = (uint64_t)w[a / 32 % n] << 32 | w[(a / 32 + 1) % n];
         const uint32_t bits = (((uint32_t)(two >> (48 - a % 32)) & 0xffff) * MCG & 0x8fff8fffu) ^ 0x3b603b60u;
         _Float16 half[2];
         memcpy(half, &bits, sizeof half);
@@ -212,17 +218,17 @@ static void tile_values(const uint8_t *tile, float v[TILE][TILE]) {
     }
 }
 
-int magma_exl3_matvec(const uint8_t *codes, const uint8_t *su, const uint8_t *sv, uint32_t ncols, uint32_t nrows,
-                      const float *x, float *y) {
+int magma_exl3_matvec(const uint8_t *codes, uint32_t bits, const uint8_t *su, const uint8_t *sv, uint32_t ncols,
+                      uint32_t nrows, const float *x, float *y) {
     float *in = malloc(ncols * sizeof *in);
     if (!in) return -1;
     for (uint32_t i = 0; i < ncols; i++) in[i] = x[i] * magma_f16(su + 2 * i);
     rotate(in, ncols);
     for (uint32_t o = 0; o < nrows; o += TILE) {
         double sum[TILE] = {0};
-        for (uint32_t i = 0; i < ncols; i += TILE, codes += TILE_BYTES) {
+        for (uint32_t i = 0; i < ncols; i += TILE, codes += TILE_BYTES(bits)) {
             float v[TILE][TILE];
-            tile_values(codes, v);
+            tile_values(codes, bits, v);
             for (uint32_t r = 0; r < TILE; r++)
                 for (uint32_t c = 0; c < TILE; c++) sum[r] += (double)v[r][c] * in[i + c];
         }

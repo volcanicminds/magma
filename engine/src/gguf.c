@@ -33,6 +33,7 @@ const char *magma_type_name(uint32_t type) {
         [35] = "TQ2_0", [39] = "MXFP4",
     };
     if (type == MAGMA_T_EXL3) return "EXL3";
+    if (type == MAGMA_T_EXL3_3) return "EXL3 at 3 bits";
     return type < sizeof names / sizeof names[0] ? names[type] : NULL;
 }
 
@@ -58,6 +59,7 @@ int magma_type_block(uint32_t type, uint32_t *block, uint32_t *bytes) {
     case MAGMA_T_IQ4_XS: *block = 256; *bytes = 136; return 1;
     case MAGMA_T_BF16: *block = 1; *bytes = 2; return 1;
     case MAGMA_T_EXL3: *block = 128; *bytes = 32; return 1;
+    case MAGMA_T_EXL3_3: *block = 128; *bytes = 48; return 1;
     default: return 0;
     }
 }

@@ -90,8 +90,8 @@ double magma_rel_err(const float *got, const float *ref, size_t n) {
 }
 
 // ms: commit to completion of the first run; warm, when >= 0, of a second run of the same step.
-static void report(kc *c, const char *what, double rel, double ms, double warm, int must_fail) {
-    const int ok = must_fail ? rel >= TOL : rel < TOL;
+static void report_within(kc *c, const char *what, double rel, double tol, double ms, double warm, int must_fail) {
+    const int ok = must_fail ? rel >= tol : rel < tol;
     c->checks++;
     c->failed += !ok;
     printf("%-4s %-58s rel %.1e", ok ? "ok" : "FAIL", what, rel);
@@ -99,6 +99,10 @@ static void report(kc *c, const char *what, double rel, double ms, double warm, 
     if (ms >= 0) printf("  %.2f ms", ms);
     if (warm >= 0) printf(", warm %.2f ms", warm);
     printf("\n");
+}
+
+static void report(kc *c, const char *what, double rel, double ms, double warm, int must_fail) {
+    report_within(c, what, rel, TOL, ms, warm, must_fail);
 }
 
 static void fail(kc *c, const char *what) {
@@ -299,7 +303,9 @@ static int head_mats(const magma_model *m, const magma_tensor **out) {
 }
 
 // A weight type's bit in a mask: ggml's, all below 31 (magma_weight_type_ok), or EXL3's.
-static uint32_t type_bit(uint32_t type) { return 1u << (type == MAGMA_T_EXL3 ? 31 : type); }
+static uint32_t type_bit(uint32_t type) {
+    return 1u << (type == MAGMA_T_EXL3 ? 31 : type == MAGMA_T_EXL3_3 ? 28 : type);  // no weight is F64, ggml's 28
+}
 
 // Layer 0, then each layer with a projection of routed experts in a type that projection has not
 // had in the layers before (Ornith's IQ2_XS down experts after layer 0's IQ3_XXS ones, Qwen4's
@@ -2236,7 +2242,9 @@ static void check_exl3(kc *c, uint32_t il, uint32_t n_tok, int prompt, int contr
     const uint64_t eb = L->expert_bytes[MAGMA_PROJ_GATE], n_ent = (uint64_t)n_tok * nu, n_out = n_ent * n;
     const uint32_t vsize = prompt ? 2 : 4;
     char what[128];
-    snprintf(what, sizeof what, "exl3 %s blk.%u, %u of %u experts by %u", prompt ? "prompt" : "step", il, nu, ne, n_tok);
+    const uint32_t bits = magma_exl3_bits(L->exps[0]->type);
+    snprintf(what, sizeof what, "exl3 %s blk.%u at %u bits, %u of %u experts by %u", prompt ? "prompt" : "step", il, bits,
+             nu, ne, n_tok);
     uint32_t n_draw = 0;
     for (uint32_t s = 0; s < nu; s++) n_draw += prompt && s == 0 ? 1 : (n_tok + s) / (s + 1);
     if (prompt) n_draw = 3 * nu;
@@ -2292,7 +2300,7 @@ static void check_exl3(kc *c, uint32_t il, uint32_t n_tok, int prompt, int contr
             memcpy((uint8_t *)magma_buf_ptr(buf[POOL + p]) + slot_of[k] * eb,
                    (const uint8_t *)magma_tensor_data(c->m, L->exps[p]) + perm[k] * eb, eb);
     }
-    magma_k_exl3 m = {.n_embd = n, .n_ff = ff, .n_expert = ne, .n_used = nu, .n_slot = n_draw, .expert_bytes = eb,
+    magma_k_exl3 m = {.bits = bits, .n_embd = n, .n_ff = ff, .n_expert = ne, .n_used = nu, .n_slot = n_draw, .expert_bytes = eb,
                       .gate = at(buf[POOL + MAGMA_PROJ_GATE], 0), .up = at(buf[POOL + MAGMA_PROJ_UP], 0),
                       .down = at(buf[POOL + MAGMA_PROJ_DOWN], 0), .slots = at(buf[TABLE], 0)};
     magma_arg *const scale[] = {&m.su, &m.sv_gate, &m.sv_up, &m.su_down, &m.sv_down};
@@ -2341,9 +2349,9 @@ static void check_exl3(kc *c, uint32_t il, uint32_t n_tok, int prompt, int contr
                     ct_had_ref(n, 1, turned, ones, in);
                     su = (const uint8_t *)ones;
                 }
-                rc = magma_exl3_matvec((const uint8_t *)magma_tensor_data(c->m, L->exps[MAGMA_PROJ_GATE]) + at, su,
+                rc = magma_exl3_matvec((const uint8_t *)magma_tensor_data(c->m, L->exps[MAGMA_PROJ_GATE]) + at, bits, su,
                                        (const uint8_t *)(sc[MAGMA_EXL3_SV_GATE] + (uint64_t)e * ff), n, ff, in, gate) ||
-                     magma_exl3_matvec((const uint8_t *)magma_tensor_data(c->m, L->exps[MAGMA_PROJ_UP]) + at, su,
+                     magma_exl3_matvec((const uint8_t *)magma_tensor_data(c->m, L->exps[MAGMA_PROJ_UP]) + at, bits, su,
                                        (const uint8_t *)(sc[MAGMA_EXL3_SV_UP] + (uint64_t)e * ff), n, ff, in, up);
                 magma_ref_swiglu(gate, up, ff, gate);
                 su = (const uint8_t *)(sc[MAGMA_EXL3_SU_DOWN] + (uint64_t)e * ff);
@@ -2353,7 +2361,7 @@ static void check_exl3(kc *c, uint32_t il, uint32_t n_tok, int prompt, int contr
                     ct_had_ref(ff, 1, turned, ones, gate);
                     su = (const uint8_t *)ones;
                 }
-                if (rc || magma_exl3_matvec((const uint8_t *)magma_tensor_data(c->m, L->exps[MAGMA_PROJ_DOWN]) + at, su,
+                if (rc || magma_exl3_matvec((const uint8_t *)magma_tensor_data(c->m, L->exps[MAGMA_PROJ_DOWN]) + at, bits, su,
                                             (const uint8_t *)(sc[MAGMA_EXL3_SV_DOWN] + (uint64_t)e * n), ff, n, gate, r0)) {
                     snprintf(c->err, sizeof c->err, "out of memory");
                     fail(c, what);
@@ -2363,10 +2371,13 @@ static void check_exl3(kc *c, uint32_t il, uint32_t n_tok, int prompt, int contr
             char name[128];
             if (by_slot || run)
                 snprintf(name, sizeof name, "control: %s, %s", what, run ? "a changed code word" : "scales by slot");
-            report(c, by_slot || run ? name : what, magma_rel_err(y, ref, n_out), by_slot || run ? -1 : ms, -1, by_slot || run);
+            // The prompt's products sum in half: their RMS error is 4e-5 to 7e-5 at 2 bits and at 3, and the worst
+            // of a million values reaches 1.3e-3 on an expert of large outputs. A changed code word gives 1e-2.
+            report_within(c, by_slot || run ? name : what, magma_rel_err(y, ref, n_out), prompt ? 2 * TOL : TOL,
+                          by_slot || run ? -1 : ms, -1, by_slot || run);
         }
     }
-    c->covered |= type_bit(MAGMA_T_EXL3);
+    c->covered |= type_bit(L->exps[0]->type);
 out:
     for (int k = 0; k < N_BUF; k++) magma_buf_free(buf[k]);
     free(ones);
@@ -3421,12 +3432,15 @@ static void run(kc *c) {
             for (uint32_t n = 2; n <= MAGMA_MVTIME_MAX_TOK; n++) check_runs(c, il, n, n == 2 || n == 8);
             break;
         }
-    // EXL3's experts: a DeltaNet layer and an attention layer.
-    uint32_t il_exl3[2] = {UINT32_MAX, UINT32_MAX};
+    // EXL3's experts, at 2 bits and at 3: a DeltaNet layer and an attention layer.
+    uint32_t il_exl3[2][2] = {{UINT32_MAX, UINT32_MAX}, {UINT32_MAX, UINT32_MAX}};
     for (uint32_t il = hp->n_layer; il-- > 0;)
-        if (is_exl3(&m->layers[il])) il_exl3[m->layers[il].kind == MAGMA_LAYER_ATTENTION] = il;
-    for (int k = 0; k < 2; k++)
-        if (il_exl3[k] != UINT32_MAX) check_exl3_layer(c, il_exl3[k], k == 0);
+        if (is_exl3(&m->layers[il]))
+            il_exl3[magma_exl3_bits(m->layers[il].exps[0]->type) - 2][m->layers[il].kind == MAGMA_LAYER_ATTENTION] = il;
+    for (int bits = 0; bits < 2; bits++)
+        for (int k = 0; k < 2; k++)
+            if (il_exl3[bits][k] != UINT32_MAX)
+                check_exl3_layer(c, il_exl3[bits][k], k == 0 || il_exl3[bits][0] == UINT32_MAX);
     // Any type or matrix-vector kernel the forward uses and not met yet: its first matrix in the later
     // layers.
     for (uint32_t il = last; il < hp->n_layer; il++) {
@@ -3457,7 +3471,9 @@ static void run(kc *c) {
     // expert layer the projections that bring their type first.
     int controlled = 0, controlled8 = 0, controlled64 = 0, controlled_rt = 0;
     for (uint32_t type = 0; type < 32; type++) {
-        if (!(want & 1u << type) || 1u << type == type_bit(MAGMA_T_EXL3)) continue;
+        if (!(want & 1u << type) || 1u << type == type_bit(MAGMA_T_EXL3) ||
+            1u << type == type_bit(MAGMA_T_EXL3_3))
+            continue;
         const magma_tensor *t = widest_of_type(c, type, xl, n_xl, 0);
         if (!t) {
             snprintf(c->err, sizeof c->err, "no matrix of this type");
@@ -4218,7 +4234,7 @@ static int mvt_step_from_gguf(const magma_gguf *gf, mvt_step *st, char *err, siz
             snprintf(k, sizeof k, "blk.%u.ffn_%s_exps.weight", il, proj[p]);
             const magma_tensor *t = magma_gguf_tensor(gf, k);
             if (!t) continue;
-            if (t->type == MAGMA_T_EXL3) {
+            if (magma_exl3_bits(t->type)) {
                 magma_errf(err, err_len, "%s is EXL3, which this command does not time", k);
                 return -1;
             }

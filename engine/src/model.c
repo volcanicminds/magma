@@ -81,7 +81,7 @@ static const magma_tensor *need(binder *b, int il, const char *suffix, uint32_t 
     return need_as(b, il, suffix, n_dims, ne0, ne1, ne2, magma_weight_type_ok);
 }
 
-static int is_exl3(uint32_t type) { return type == MAGMA_T_EXL3; }
+static int is_exl3(uint32_t type) { return magma_exl3_bits(type) != 0; }
 static int is_f16(uint32_t type) { return type == MAGMA_T_F16; }
 
 // Layer il's routed experts, whose index is the outermost dimension, so that each is a contiguous slice.
@@ -101,6 +101,11 @@ static void need_experts(binder *b, magma_layer *L, int il, const magma_hparams 
         if (k >= MAGMA_N_PROJ) continue;
         L->exps[k] = t;
         L->expert_bytes[k] = t->size / hp->n_expert;
+    }
+    if (exl3 && (L->exps[0]->type != L->exps[1]->type || L->exps[0]->type != L->exps[2]->type)) {
+        magma_errf(b->err, b->err_len, "blk.%d: EXL3's experts at 2 bits and at 3 in one layer", il);
+        b->failed = 1;
+        return;
     }
     if (exl3 && ((uint32_t)il >= hp->n_layer || hp->n_embd % MAGMA_EXL3_BLOCK || hp->n_ff_exp % MAGMA_EXL3_BLOCK)) {
         magma_errf(b->err, b->err_len, "blk.%d: EXL3's experts in the MTP layer, or of %u by %u", il, hp->n_embd,

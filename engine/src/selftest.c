@@ -4091,54 +4091,60 @@ static int test_mix(void) {
 }
 
 // EXL3's experts (exl3.h): two experts of 128 by 128 in block 1 of a small model, from a folder's one file.
-enum { EX_DIM = 128, EX_CODES = EX_DIM * EX_DIM / 4, EX_EXPERTS = 2 };
+enum { EX_DIM = 128, EX_CODES = EX_DIM * EX_DIM / 4, EX_CODES_3 = EX_DIM * EX_DIM / 8 * 3, EX_EXPERTS = 2 };
 
 static uint8_t ex_byte(int e, int p, int part, int i) {
     return (uint8_t)((uint32_t)(i + 1) * (2654435761u + 2u * (uint32_t)(e * 64 + p * 8 + part)) >> 19);
 }
 
-// The folder's file. The scales are fp16 of 0.5 and up; gate and up have one input scale.
-static size_t make_exl3_file(uint8_t *f, uint32_t mcg, int own_su) {
+// The folder's file, its codes at bits a weight, the last matrix's at last. The scales are fp16 of 0.5 and
+// up; gate and up have one input scale.
+static size_t make_exl3_file(uint8_t *f, uint32_t mcg, int own_su, int bits, int last) {
     static const char *const proj[] = {"gate", "up", "down"}, *const what[] = {"trellis", "suh", "svh", "mcg"};
     static const char *const shape[] = {"[8,8,32]", "[128]", "[128]", "[]"};
-    static const size_t size[] = {EX_CODES, 2 * EX_DIM, 2 * EX_DIM, 4};
+    enum { PARTS = EX_EXPERTS * 3 * 4 };
+    size_t size[PARTS];
+    for (int k = 0; k < PARTS; k++)
+        size[k] = k % 4 == 3 ? 4 : k % 4 ? 2 * EX_DIM : (k == PARTS - 4 ? last : bits) == 3 ? EX_CODES_3 : EX_CODES;
     char *h = (char *)f + 8;
     size_t n = 0, at = 0;
     n += (size_t)sprintf(h, "{\"__metadata__\":{\"format\":\"pt\"}");
-    for (int k = 0; k < EX_EXPERTS * 3 * 4; k++, at += size[(k - 1) % 4])
+    for (int k = 0; k < PARTS; at += size[k++])
         n += (size_t)sprintf(h + n, ",\"model.language_model.layers.1.mlp.experts.%d.%s_proj.%s\":{\"dtype\":\"%s\","
                              "\"shape\":%s,\"data_offsets\":[%zu,%zu]}", k / 12, proj[k / 4 % 3], what[k % 4],
-                             k % 4 == 3 ? "I32" : k % 4 ? "F16" : "I16", shape[k % 4], at, at + size[k % 4]);
+                             k % 4 == 3 ? "I32" : k % 4 ? "F16" : "I16", size[k] == EX_CODES_3 ? "[8,8,48]" : shape[k % 4], at,
+                             at + size[k]);
     h[n++] = '}';
     memcpy(f, &(uint64_t){n}, 8);
     n += 8;
-    for (int k = 0; k < EX_EXPERTS * 3 * 4; k++) {
+    for (int k = 0; k < PARTS; k++) {
         const int e = k / 12, p = k / 4 % 3, part = k % 4;
         if (part == 3) memcpy(f + n, &mcg, 4);
-        for (int i = 0; part == 0 && i < EX_CODES; i++) f[n + (size_t)i] = ex_byte(e, p, 0, i);
+        for (size_t i = 0; part == 0 && i < size[k]; i++) f[n + i] = ex_byte(e, p, 0, (int)i);
         for (int i = 0; part % 3 && i < EX_DIM; i++) {
             const int shared = part == 1 && p < 2 && !own_su;
             const uint16_t v = (uint16_t)(0x3800 | ex_byte(shared ? 0 : e, shared ? 0 : p, part, i));
             memcpy(f + n + 2 * (size_t)i, &v, 2);
         }
-        n += size[part];
+        n += size[k];
     }
     return n;
 }
 
 // y = W x of expert e's matrix p from the format's own words: weight t of a tile by inputs, then by
-// outputs, is the 16 bits of the stream that end with its two, its value rounded to fp16; the rotations as signs, row by row.
-static void ex_expected(int e, int p, const float *x, double *y) {
+// outputs, is the 16 bits of the stream that end with its own, its value rounded to fp16; the rotations as signs, row by row.
+static void ex_expected(int e, int p, int bits, const float *x, double *y) {
     static double c[EX_DIM][EX_DIM];  // [output][input]
     for (int tile = 0; tile < 64; tile++) {
-        uint32_t w[16];
-        uint8_t b[64];
-        for (int i = 0; i < 64; i++) b[i] = ex_byte(e, p, 0, tile * 64 + i);
-        memcpy(w, b, 64);
+        uint32_t w[24];
+        uint8_t b[96];
+        const int n = 32 * bits;
+        for (int i = 0; i < n; i++) b[i] = ex_byte(e, p, 0, tile * n + i);
+        memcpy(w, b, (size_t)n);
         for (int t = 0; t < 256; t++) {
             uint32_t v = 0;
             for (int j = 0; j < 16; j++) {
-                const int bit = (2 * t + 2 - 16 + j + 512) % 512;
+                const int bit = (bits * (t + 1) - 16 + j + 8 * n) % (8 * n);
                 v = v << 1 | (w[bit / 32] >> (31 - bit % 32) & 1);
             }
             v = (v * 0xCBAC1FEDu & 0x8fff8fffu) ^ 0x3b603b60u;
@@ -4213,60 +4219,41 @@ static int same_files(const char *a, const char *b) {
     return same;
 }
 
-// A mix with a folder of EXL3's files: the codes in the kernels' order and the scales as tensors after the
-// model's own, whose products are the format's; every refusal by name.
-static int test_mix_exl3(void) {
-    static uint8_t f[65536], model[4096 + 7 * 131072], donor[4096 + 7 * 18432];
-    int failed = 0;
-    const char *tmp = getenv("TMPDIR");
-    char dir[1024], in[1100], folder[1100], file[1200], beside[1200], out[1100], again[1110], q4[1100], direct[1100], err[1024] = "";
-    snprintf(dir, sizeof dir, "%s/magma-exl3-XXXXXX", tmp && *tmp ? tmp : "/tmp");
-    if (!mkdtemp(dir)) return report(0, "exl3: a temporary directory");
-    snprintf(in, sizeof in, "%s/in.gguf", dir);
-    snprintf(folder, sizeof folder, "%s/exl3", dir);
-    snprintf(file, sizeof file, "%s/model.safetensors", folder);
-    snprintf(beside, sizeof beside, "%s/._model.safetensors", folder);  // as macOS leaves on other disks
-    snprintf(out, sizeof out, "%s/out.gguf", dir);
-    snprintf(again, sizeof again, "%s/again.gguf", dir);
-    snprintf(q4, sizeof q4, "%s/q4.gguf", dir);
-    snprintf(direct, sizeof direct, "%s/direct.gguf", dir);
-    const size_t model_len = make_exl3_model(model, MAGMA_T_F32, 7), donor_len = make_exl3_model(donor, MAGMA_T_Q4_0, 11),
-                 head = model_len - 7 * 131072;
-    const size_t len = make_exl3_file(f, 0xCBAC1FEDu, 0);
-    FILE *null = fopen("/dev/null", "w");
-    int ok = null && mkdir(folder, 0700) == 0 && write_file(in, model, model_len) == 0 &&
-             write_file(file, f, len) == 0 && write_file(beside, f, 100) == 0 &&
-             magma_mix(in, folder, "1", out, null, err, sizeof err) == 0;
+// Whether the model at path has block 1's experts as codes at bits a weight whose products are the format's
+// and a changed bit's are not, and block 0's own, its gate the bytes at own. Its first codes' place in *gate_at.
+static int ex_products(const char *path, const uint8_t *own_gate, int bits, uint64_t *gate_at) {
+    char err[1024] = "";
+    const size_t size = bits == 3 ? EX_CODES_3 : EX_CODES;
+    int ok = 1;
     magma_gguf g;
-    uint64_t gate_at = 0;
-    if (ok && magma_gguf_open(&g, out, NULL, err, sizeof err) == 0) {
+    if (magma_gguf_open(&g, path, NULL, err, sizeof err) == 0) {
         ok = g.n_tensors == 12;
         const magma_tensor *t[MAGMA_EXL3_N];
         for (int k = 0; ok && k < MAGMA_EXL3_N; k++) {
             char name[64];
             snprintf(name, sizeof name, "blk.1.%s", magma_exl3_suffix[k]);
             t[k] = magma_gguf_tensor(&g, name);
-            ok = t[k] && t[k]->type == (k < 3 ? (uint32_t)MAGMA_T_EXL3 : (uint32_t)MAGMA_T_F16) && t[k]->offset % 4096 == 0;
+            ok = t[k] && t[k]->type == (k < 3 ? magma_exl3_type((uint32_t)bits) : (uint32_t)MAGMA_T_F16) && t[k]->offset % 4096 == 0;
         }
         const magma_tensor *own = magma_gguf_tensor(&g, "blk.0.ffn_gate_exps.weight");
-        ok = ok && own && own->type == MAGMA_T_F32 && memcmp(g.base + g.data_start + own->offset, model + head, own->size) == 0;
-        if (ok) gate_at = g.data_start + t[0]->offset;
+        ok = ok && own && own->type == MAGMA_T_F32 && memcmp(g.base + g.data_start + own->offset, own_gate, own->size) == 0;
+        if (ok) *gate_at = g.data_start + t[0]->offset;
         double worst = 0, planted = 0;
         for (int e = 0; ok && e < EX_EXPERTS; e++)
             for (int p = 0; ok && p < 3; p++) {
                 const uint8_t *at = g.base + g.data_start;
-                static uint8_t codes[EX_CODES];
+                static uint8_t codes[EX_CODES_3];
                 float x[EX_DIM], y[EX_DIM], z[EX_DIM];
                 double want[EX_DIM], d = 0, dz = 0, norm = 0;
                 for (int i = 0; i < EX_DIM; i++) x[i] = (float)(ex_byte(e, p, 5, i) - 128) / 64.0f;
-                ex_expected(e, p, x, want);
-                memcpy(codes, at + t[p]->offset + (size_t)e * EX_CODES, EX_CODES);
+                ex_expected(e, p, bits, x, want);
+                memcpy(codes, at + t[p]->offset + (size_t)e * size, size);
                 const uint8_t *su = at + t[p < 2 ? MAGMA_EXL3_SU : MAGMA_EXL3_SU_DOWN]->offset + (p < 2 ? 0 : 2 * EX_DIM * e),
                               *sv = at + t[p == 0 ? MAGMA_EXL3_SV_GATE : p == 1 ? MAGMA_EXL3_SV_UP : MAGMA_EXL3_SV_DOWN]->offset +
                                     2 * EX_DIM * e;
-                ok = magma_exl3_matvec(codes, su, sv, EX_DIM, EX_DIM, x, y) == 0;
+                ok = magma_exl3_matvec(codes, (uint32_t)bits, su, sv, EX_DIM, EX_DIM, x, y) == 0;
                 codes[777] ^= 0x10;
-                ok = ok && magma_exl3_matvec(codes, su, sv, EX_DIM, EX_DIM, x, z) == 0;
+                ok = ok && magma_exl3_matvec(codes, (uint32_t)bits, su, sv, EX_DIM, EX_DIM, x, z) == 0;
                 for (int i = 0; i < EX_DIM; i++) {
                     d += (y[i] - want[i]) * (y[i] - want[i]);
                     dz += (z[i] - want[i]) * (z[i] - want[i]);
@@ -4282,14 +4269,58 @@ static int test_mix_exl3(void) {
         ok = 0;
         printf("  %s\n", err);
     }
+    return ok;
+}
+
+// A mix with a folder of EXL3's files: the codes in the kernels' order and the scales as tensors after the
+// model's own, whose products are the format's; every refusal by name.
+static int test_mix_exl3(void) {
+    static uint8_t f[98304], model[4096 + 7 * 131072], donor[4096 + 7 * 18432];
+    int failed = 0;
+    const char *tmp = getenv("TMPDIR");
+    char dir[1024], in[1100], folder[1100], file[1200], beside[1200], out[1100], again[1110], q4[1100], direct[1100], err[1024] = "";
+    snprintf(dir, sizeof dir, "%s/magma-exl3-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) return report(0, "exl3: a temporary directory");
+    snprintf(in, sizeof in, "%s/in.gguf", dir);
+    snprintf(folder, sizeof folder, "%s/exl3", dir);
+    snprintf(file, sizeof file, "%s/model.safetensors", folder);
+    snprintf(beside, sizeof beside, "%s/._model.safetensors", folder);  // as macOS leaves on other disks
+    snprintf(out, sizeof out, "%s/out.gguf", dir);
+    snprintf(again, sizeof again, "%s/again.gguf", dir);
+    snprintf(q4, sizeof q4, "%s/q4.gguf", dir);
+    snprintf(direct, sizeof direct, "%s/direct.gguf", dir);
+    const size_t model_len = make_exl3_model(model, MAGMA_T_F32, 7), donor_len = make_exl3_model(donor, MAGMA_T_Q4_0, 11),
+                 head = model_len - 7 * 131072;
+    const size_t len = make_exl3_file(f, 0xCBAC1FEDu, 0, 2, 2);
+    FILE *null = fopen("/dev/null", "w");
+    int ok = null && mkdir(folder, 0700) == 0 && write_file(in, model, model_len) == 0 &&
+             write_file(file, f, len) == 0 && write_file(beside, f, 100) == 0 &&
+             magma_mix(in, folder, "1", out, null, err, sizeof err) == 0;
+    uint64_t gate_at = 0;
+    ok = ok && ex_products(out, model + head, 2, &gate_at);
+    if (!ok) printf("  %s\n", err);
     failed |= report(ok, "EXL3's experts into a model: codes and scales give the format's products, a changed bit does not");
 
     ok = null && magma_mix(in, out, "1", again, null, err, sizeof err) != 0 && strstr(err, "in the second file") &&
-         magma_mix(out, folder, "1", again, null, err, sizeof err) != 0 && strstr(err, "already in the first file") &&
          access(again, F_OK) != 0;
     if (!ok) printf("  %s\n", err);
-    failed |= report(ok, "a mix refused: EXL3's from a GGUF, or over EXL3's");
+    failed |= report(ok, "a mix refused: EXL3's from a GGUF");
 
+    // At 3 bits, over the model's own experts and over EXL3's at 2: one file.
+    uint64_t at3 = 0;
+    ok = null && write_file(file, f, make_exl3_file(f, 0xCBAC1FEDu, 0, 3, 3)) == 0 &&
+         magma_mix(in, folder, "1", direct, null, err, sizeof err) == 0 && ex_products(direct, model + head, 3, &at3) &&
+         magma_mix(out, folder, "1", again, null, err, sizeof err) == 0 && same_files(direct, again) &&
+         !same_files(out, again);
+    unlink(direct);
+    unlink(again);
+    ok = ok && write_file(file, f, make_exl3_file(f, 0xCBAC1FEDu, 0, 3, 2)) == 0 &&
+         magma_mix(in, folder, "1", again, null, err, sizeof err) != 0 && strstr(err, "the bits of the layer's first") &&
+         access(again, F_OK) != 0 && write_file(file, f, make_exl3_file(f, 0xCBAC1FEDu, 0, 2, 2)) == 0;
+    if (!ok) printf("  %s\n", err);
+    failed |= report(ok, "EXL3's experts at 3 bits: the format's products, over EXL3's at 2 too; two bits in a layer refused");
+
+    magma_gguf g;
     // A GGUF's experts over EXL3's: the file is the one the model itself gives with them, no scale left.
     ok = null && write_file(q4, donor, donor_len) == 0 && magma_mix(in, q4, "1", direct, null, err, sizeof err) == 0 &&
          magma_mix(out, q4, "1", again, null, err, sizeof err) == 0 && same_files(direct, again) &&
@@ -4318,8 +4349,8 @@ static int test_mix_exl3(void) {
     failed |= report(ok, "EXL3's experts into a model: a changed byte in the copy found");
 
     ok = null && magma_mix(in, folder, "0", out, null, err, sizeof err) != 0 && strstr(err, "none of the folder's files") &&
-         write_file(file, f, make_exl3_file(f, 1, 0)) == 0 && magma_mix(in, folder, "1", out, null, err, sizeof err) != 0 &&
-         strstr(err, "mcg codebook") && write_file(file, f, make_exl3_file(f, 0xCBAC1FEDu, 1)) == 0 &&
+         write_file(file, f, make_exl3_file(f, 1, 0, 2, 2)) == 0 && magma_mix(in, folder, "1", out, null, err, sizeof err) != 0 &&
+         strstr(err, "mcg codebook") && write_file(file, f, make_exl3_file(f, 0xCBAC1FEDu, 1, 2, 2)) == 0 &&
          magma_mix(in, folder, "1", out, null, err, sizeof err) != 0 && strstr(err, "input scales") &&
          write_file(file, f, len - 1) == 0 && magma_mix(in, folder, "1", out, null, err, sizeof err) != 0 &&
          unlink(file) == 0 && magma_mix(in, folder, "1", out, null, err, sizeof err) != 0 && strstr(err, "no safetensors file") &&

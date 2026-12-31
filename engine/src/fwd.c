@@ -3407,6 +3407,7 @@ static magma_k_exl3 exl3_of(const magma_fwd *f, uint32_t il, const expert_src *s
     const magma_hparams *hp = &f->m->hp;
     const magma_arg *scale = f->ff[il].exl3;
     return (magma_k_exl3){
+        .bits = magma_exl3_bits(magma_layer_at(f->m, il)->exps[MAGMA_PROJ_GATE]->type),
         .n_embd = hp->n_embd,
         .n_ff = hp->n_ff_exp,
         .n_expert = hp->n_expert,
