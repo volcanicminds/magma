@@ -484,6 +484,26 @@ static int goes(magma_models *m, magma_entry *e, unsigned bit) {
     return !others && access(file, F_OK) == 0;
 }
 
+int magma_models_default_cmd(const char *path, const char *name, FILE *out) {
+    char err[1024];
+    magma_models m;
+    int rc = 1;
+    if (magma_models_load(&m, path, err, sizeof err) != 0) {
+        fprintf(stderr, "%s\n", err);
+        return 1;
+    }
+    if (!magma_models_find(&m, name)) {
+        fprintf(stderr, "%s: no model of that name (magma ls)\n", name);
+    } else {
+        snprintf(m.def, sizeof m.def, "%s", name);
+        rc = magma_models_save(&m, path, err, sizeof err) != 0;
+        if (rc) fprintf(stderr, "%s\n", err);
+        else fprintf(out, "the default is %s\n", m.def);
+    }
+    magma_models_free(&m);
+    return rc;
+}
+
 int magma_models_rm_cmd(const char *path, const char *name, FILE *in, FILE *out) {
     char err[1024], gone[3][PATH_MAX];
     int n_gone = 0;

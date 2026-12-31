@@ -161,7 +161,8 @@ const magma_opt_def magma_opts[MAGMA_OPT_COUNT] = {
     // server and then with 127.0.0.1 (DNS rebinding), so the name is trusted only when asked for.
     [MAGMA_OPT_DOCKER] = {"--docker", NULL, MAGMA_T_FLAG, 0, SERVED, 0, 0, 0, 0, NULL, NULL, MAGMA_OPT_CURRENT, NULL,
                           "also answers requests naming host.docker.internal, the Mac as a Docker Desktop container "
-                          "sees it (Open WebUI)", NULL},
+                          "sees it (Open WebUI)",
+                          "Will a program in Docker on this Mac, such as Open WebUI, use the server"},
     [MAGMA_OPT_STATE_DIR] = {"--state-dir", NULL, MAGMA_T_TEXT, 0, SERVED, 0, 0, MAGMA_OF_PATH, 0, NULL, NULL,
                              MAGMA_OPT_CURRENT, "<dir>",
                              "keeps conversations' prompt states on disk there, so a conversation that comes back "
@@ -365,6 +366,8 @@ const magma_cmd_def magma_cmds[MAGMA_CMD_COUNT] = {
     [MAGMA_CMD_RM] = {"rm", "<name>",
                       "removes a model and the files magma made for it; a GGUF magma downloaded only after asking",
                       1, 1, 0},
+    [MAGMA_CMD_DEFAULT] = {"default", "<name>",
+                           "makes a model the default: the one serve and benchmark take when given none", 1, 1, 0},
     [MAGMA_CMD_REALIGN] = {"realign", "<gguf> <out gguf>",
                            "a copy of a model aligned to 4 KiB, checked against it: less CPU work while decoding", 2, 2, 0},
     [MAGMA_CMD_MIX] = {"mix", "<gguf> <second gguf or EXL3 folder> <layers> <out gguf>",
@@ -748,6 +751,7 @@ static const help_section help_sections[] = {
      {{MAGMA_CMD_SETUP, "[<model>]", "prepare a model, or change its answers"},
       {MAGMA_CMD_LS, "", "list the models (also: list)"},
       {MAGMA_CMD_ADD, "<gguf> [<name>]", "add a model file as it is"},
+      {MAGMA_CMD_DEFAULT, "<name>", "make a model the one serve starts with no name"},
       {MAGMA_CMD_RM, "<name>", "remove a model and the files made for it"}}},
     {0, "Use",
      {{MAGMA_CMD_SERVE, "[<model>]", "start the OpenAI-compatible server"},

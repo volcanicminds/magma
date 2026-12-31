@@ -77,6 +77,7 @@ int magma_models_apply(magma_models *m, const char *path, magma_args *a, char *e
 // The commands on the map at path; each returns the exit code.
 int magma_models_ls(const char *path, FILE *out);
 int magma_models_add_cmd(const char *path, const magma_args *a, FILE *out);
+int magma_models_default_cmd(const char *path, const char *name, FILE *out);
 // Removes the entry and the files magma made for it that no other entry names; a GGUF magma downloaded
 // goes only after a yes.
 int magma_models_rm_cmd(const char *path, const char *name, FILE *in, FILE *out);

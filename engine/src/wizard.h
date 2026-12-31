@@ -42,10 +42,10 @@ typedef struct {
     magma_args a;
 } magma_server;
 
-// Asks the memory, the KV cache, the experts a token, the context, the port and the prompt states of
-// `magma serve <model>`, prev's values (NULL for none) as the defaults, its other options carried but the
-// diagnostic ones; with drafter set the model has a drafter's file, so its MTP layer is not offered. 0,
-// with s->a to free; 1 on a failure, printed; 2 when the answers end.
+// Asks the memory, the KV cache, the experts a token, the context, the port, Docker's way in and
+// the prompt states of `magma serve <model>`, prev's values (NULL for none) as the defaults, its other
+// options carried but the diagnostic ones; with drafter set the model has a drafter's file, so its MTP
+// layer is not offered. 0, with s->a to free; 1 on a failure, printed; 2 when the answers end.
 int magma_ask_server(magma_ask_io *io, const char *model, const char *profile_path, const magma_args *prev, int drafter,
                      const char *argv0, magma_server *s);
 

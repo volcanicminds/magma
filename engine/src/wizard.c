@@ -39,8 +39,9 @@ static const uint32_t ctx_offer[] = {8192, 16384, 32768, 65536, 131072, 262144};
 // The options the questions set; the file's others are carried as they are.
 static const magma_opt asked[] = {MAGMA_OPT_MEMORY,   MAGMA_OPT_KEEP_FREE,   MAGMA_OPT_CACHE,    MAGMA_OPT_KV_Q8,
                                   MAGMA_OPT_KV_F16,   MAGMA_OPT_EXPERTS,     MAGMA_OPT_CTX,      MAGMA_OPT_MTP,
-                                  MAGMA_OPT_PORT,     MAGMA_OPT_STATE_DIR,   MAGMA_OPT_STATE_CONVS,
-                                  MAGMA_OPT_STATE_GB, MAGMA_OPT_STATE_IDLE,  MAGMA_OPT_PRINT_SETTINGS};
+                                  MAGMA_OPT_PORT,     MAGMA_OPT_DOCKER,      MAGMA_OPT_STATE_DIR,
+                                  MAGMA_OPT_STATE_CONVS, MAGMA_OPT_STATE_GB, MAGMA_OPT_STATE_IDLE,
+                                  MAGMA_OPT_PRINT_SETTINGS};
 
 // Option o's value in prev, else its default, as text ("" with neither).
 static void opt_text(const magma_args *prev, magma_opt o, char *buf, size_t len) {
@@ -377,6 +378,13 @@ int magma_ask_server(magma_ask_io *io, const char *model_path, const char *profi
         rc = 2;
         goto done;
     }
+    const int docker =
+        magma_ask_yes(io, magma_opts[MAGMA_OPT_DOCKER].question, prev && magma_args_has(prev, MAGMA_OPT_DOCKER));
+    if (docker < 0) {
+        rc = 2;
+        goto done;
+    }
+    if (docker) fprintf(out, "Its address from there: http://host.docker.internal:%s/v1, with any API key.\n", port);
     char *const state_dir = s_out->state_dir, *const convs = s_out->convs, *const gb = s_out->gb,
                 *const idle = s_out->idle;
     opt_text(prev, MAGMA_OPT_STATE_DIR, def, sizeof def);
@@ -426,6 +434,7 @@ int magma_ask_server(magma_ask_io *io, const char *model_path, const char *profi
     full |= push(after, &n_after, ctx);
     full |= push(after, &n_after, magma_opts[MAGMA_OPT_PORT].name);
     full |= push(after, &n_after, port);
+    if (docker) full |= push(after, &n_after, magma_opts[MAGMA_OPT_DOCKER].name);
     if (mtp) full |= push(after, &n_after, magma_opts[MAGMA_OPT_MTP].name);
     if (*state_dir) {
         static const magma_opt so[] = {MAGMA_OPT_STATE_DIR, MAGMA_OPT_STATE_CONVS, MAGMA_OPT_STATE_GB,

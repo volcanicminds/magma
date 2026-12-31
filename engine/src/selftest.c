@@ -4568,14 +4568,23 @@ static int test_models(void) {
         for (int o = 0; o < MAGMA_OPT_COUNT; o++)
             same = same && !a->opt[o] == !b->opt[o] && (!a->opt[o] || strcmp(a->opt[o], b->opt[o]) == 0) &&
                    !q.v[1].opt[o];
-        // The default removed: the first left takes its place.
+        // The default changed on the map's file, but not to a name it lacks; then removed: the first left
+        // takes its place.
+        FILE *quiet = fopen("/dev/null", "w");
+        magma_models r = {0};
+        same = same && quiet && magma_models_default_cmd(path, "ornith", quiet) == 0 &&
+               magma_models_load(&r, path, err, sizeof err) == 0 && r.n == 2 && strcmp(r.def, "ornith") == 0 &&
+               magma_models_default_cmd(path, "qwen4", quiet) == 0;
+        magma_models_free(&r);
+        if (quiet) fclose(quiet);
         magma_models_remove(&q, &q.v[0]);
         same = same && q.n == 1 && strcmp(q.def, "ornith") == 0;
         magma_models_free(&q);
     }
     int failed = report(names, "models: short names from file names, a taken one numbered, those that read as a path or "
                                "an option refused");
-    failed |= report(same, "models: a map written reads back the same; the default removed, the next takes its place");
+    failed |= report(same, "models: a map written reads back the same; the default changed by name, and removed, the "
+                           "next takes its place");
 
     // Command lines: the kept options yield to the typed ones and to what those exclude.
     magma_args a;

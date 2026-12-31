@@ -75,7 +75,7 @@ cd magma
 make -C engine
 ```
 
-`setup` asks which model to use, one already on the Mac or a download, and where to put it. The first download is [our file of Qwen4-35B-A3B](https://huggingface.co/volcanicminds/Qwen4-35B-A3B-IQ2_S-EXL3-magma), 23.1 GB; the others are the same model at plain IQ2_S, 24.5 GB, and Ornith-1.5-35B-A3B, 11.5 GB. It then takes every step that makes the model faster, about 5 minutes after the download: it aligns the file, adds the drafter, measures the Mac, fits the read-ahead's matrices and sizes the expert cache. It ends with the server's memory, context, port and prompt states, which keep the last conversations on disk, 4 GB at most, so that one that comes back does not wait for its prompt. Enter takes the answer in brackets, and `setup --yes` takes them all.
+`setup` asks which model to use, one already on the Mac or a download, and where to put it. The first download is [our file of Qwen4-35B-A3B](https://huggingface.co/volcanicminds/Qwen4-35B-A3B-IQ2_S-EXL3-magma), 23.1 GB; the others are the same model at plain IQ2_S, 24.5 GB, and Ornith-1.5-35B-A3B, 11.5 GB. It then takes every step that makes the model faster, about 5 minutes after the download: it aligns the file, adds the drafter, measures the Mac, fits the read-ahead's matrices and sizes the expert cache. It ends with the server's memory, context, port, access from Docker and prompt states, which keep the last conversations on disk, 4 GB at most, so that one that comes back does not wait for its prompt. The first time, it then offers to measure the model's speed with `magma benchmark`. Enter takes the answer in brackets, and `setup --yes` takes them all but skips the benchmark.
 
 Run `setup` again to change an answer, to prepare another model or to go on after an interruption: what is done is not done again.
 
@@ -107,6 +107,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 | `magma ls` | lists the models and marks the default one |
 | `magma setup <name or gguf>` | prepares a model, or changes one's answers |
 | `magma add <gguf> [<name>] [options]` | adds a model as it is, with the server options given |
+| `magma default <name>` | makes a model the default, the one `magma serve` starts when given no name |
 | `magma rm <name>` | removes a model and the files made for it |
 | `magma benchmark [<name or gguf>]` | measures a model on this Mac with its options |
 | `magma serve [<name or gguf>] [options]` | starts the server on a model with its options; those given here win |
@@ -122,7 +123,7 @@ The server listens only on a loopback address and checks no API key. Control tag
 | `GET /v1/models`, `GET /health` | the model being served, readiness |
 | `POST /tokenize`, `POST /detokenize` | text to token ids and back |
 
-Qwen4 thinks before it answers; `"chat_template_kwargs": {"enable_thinking": false}` turns that off. A request that names no sampling values gets the ones Qwen recommends: temperature 1.0 and top-p 0.95 with thinking, 0.7 and 0.8 without, top-k 20 in both. Values in the request win, then those given to `magma serve`. A request can also carry llama.cpp's three penalties, `repeat_penalty` (or `repetition_penalty`), `frequency_penalty` and `presence_penalty`, counted over the last 64 tokens or over `repeat_last_n`. None is applied unless asked for: Qwen suggests a presence penalty of 1.5 without thinking, which here made replies about 5% slower with the drafter and did not lower repetition on replies of 500 tokens. OpenAI clients take `http://127.0.0.1:8080/v1` as base URL. For Open WebUI in Docker Desktop, start the server with `--docker` and use `http://host.docker.internal:8080/v1`.
+Qwen4 thinks before it answers; `"chat_template_kwargs": {"enable_thinking": false}` turns that off. A request that names no sampling values gets the ones Qwen recommends: temperature 1.0 and top-p 0.95 with thinking, 0.7 and 0.8 without, top-k 20 in both. Values in the request win, then those given to `magma serve`. A request can also carry llama.cpp's three penalties, `repeat_penalty` (or `repetition_penalty`), `frequency_penalty` and `presence_penalty`, counted over the last 64 tokens or over `repeat_last_n`. None is applied unless asked for: Qwen suggests a presence penalty of 1.5 without thinking, which here made replies about 5% slower with the drafter and did not lower repetition on replies of 500 tokens. OpenAI clients take `http://127.0.0.1:8080/v1` as base URL.
 
 ## Main server options
 
@@ -221,6 +222,17 @@ A GGUF named after one quantization usually holds several, one for each kind of 
 More bits keep more of the original model and take more reads from the SSD. The default model has EXL3 at 2 bits in 35 layers and at 3 bits in the five where it helps most, 8.6 GB of experts in all. EXL3 is read for the experts only, at 2 or 3 bits, the same for a whole layer. At 2 bits its experts stay closer to the original than those of the plain IQ2_S file, which take a quarter more space, and they are quicker to unpack when several tokens are checked together.
 
 The other tensors, which stay in GPU memory, can be in any of the GGUF formats above, or in Q5_K (5.5 bits), Q6_K (6.56), Q8_0 (8.5), BF16 (16) and F32 (32). F16 and IQ4_NL are read where Qwen4 has them, in its n-gram part. Q3_K, Q4_1, Q5_0, Q5_1 and the ternary formats are not read: `magma` names the first tensor it cannot use and stops.
+
+## Open WebUI
+
+In Open WebUI's admin settings, under Connections, add an OpenAI-compatible one with the address below. The API key can stay empty. The model you serve then appears in the list of models.
+
+| Open WebUI | Server | Address |
+| --- | --- | --- |
+| in Docker Desktop | `magma serve --docker` | `http://host.docker.internal:8080/v1` |
+| installed with `pip` or `uvx` | `magma serve --port 8081` | `http://127.0.0.1:8081/v1` |
+
+`--docker` lets the server answer programs in containers on this Mac. `setup` asks about it: after a yes, `magma serve` is enough. The second row changes the port because Open WebUI takes 8080 for itself.
 
 ## Claude Code
 

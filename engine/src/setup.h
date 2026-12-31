@@ -1,7 +1,7 @@
 // magma setup: from nothing to a model that magma serve <name> starts at its fastest, by questions whose
 // defaults do everything: the model found on the Mac or downloaded, its copy aligned to 4 KiB, this
 // Mac's hardware profile, the drafter, the read-ahead's matrices, the expert cache's size and the
-// server's options, all kept in the map of models (models.h). What is done already is skipped, so
+// server's options, all kept in the map of models (models.h), and at last, the first time, a benchmark. What is done already is skipped, so
 // the command goes on where it was stopped and changes one answer when run again.
 //
 // It starts by asking GitHub for magma's latest release, and says so when that is newer than this one.
@@ -13,7 +13,7 @@
 // map is the map of models' path; given a name of the map, a GGUF's path or NULL to ask; yes takes
 // every default without asking. The user's own files are never changed: what is made for a model goes to
 // magma's folder. The long steps run as children of this binary (magma profile, ahead, tokenize,
-// replay, recommend) and of curl. 0; 1 on a failure, with the reason; 2 when the answers end.
+// replay, recommend, benchmark) and of curl. 0; 1 on a failure, with the reason; 2 when the answers end.
 int magma_setup(const char *map, const char *profile_path, const char *given, int yes, const char *argv0, FILE *in,
                 FILE *out);
 

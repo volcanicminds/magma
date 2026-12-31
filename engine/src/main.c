@@ -6461,6 +6461,7 @@ static int run_command(const magma_args *a, const char *argv0) {
     case MAGMA_CMD_UNINSTALL:
     case MAGMA_CMD_LS:
     case MAGMA_CMD_ADD:
+    case MAGMA_CMD_DEFAULT:
     case MAGMA_CMD_RM: {
         char err[512], map[PATH_MAX];
         if (magma_models_path(map, err, sizeof err) != 0) {
@@ -6472,6 +6473,7 @@ static int run_command(const magma_args *a, const char *argv0) {
                : a->cmd == MAGMA_CMD_UNINSTALL ? magma_uninstall(map, yes, stdin, stdout)
                : a->cmd == MAGMA_CMD_LS        ? magma_models_ls(map, stdout)
                : a->cmd == MAGMA_CMD_ADD       ? magma_models_add_cmd(map, a, stdout)
+               : a->cmd == MAGMA_CMD_DEFAULT   ? magma_models_default_cmd(map, P[0], stdout)
                                                : magma_models_rm_cmd(map, P[0], stdin, stdout);
     }
     case MAGMA_CMD_RUN:

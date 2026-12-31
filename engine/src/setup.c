@@ -171,12 +171,12 @@ static void say_newer(setup *s) {
                             : "git pull in magma's folder, then make -C engine");
 }
 
-// Runs a program with this terminal's output and no input; its exit code, -1 when it did not start or
-// was stopped by a signal, with the reason in err.
-static int run(setup *s, char *const argv[]) {
+// Runs a program with this terminal's output, and its input too when asks is set; its exit code, -1 when
+// it did not start or was stopped by a signal, with the reason in err.
+static int run(setup *s, char *const argv[], int asks) {
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (!asks) posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     fflush(NULL);  // this process's lines first, then the child's
     pid_t pid;
     const int e = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
@@ -220,14 +220,15 @@ static int run_self(setup *s, magma_cmd c, const char *const args[5], const char
     for (int k = 0; k < 5 && args[k]; k++) argv[n++] = (char *)args[k];
     argv[n] = NULL;
     uint64_t wired;
-    const int known = magma_wired_bytes(&wired, NULL, 0) == 0, code = run(s, argv);
+    const int known = magma_wired_bytes(&wired, NULL, 0) == 0,
+              code = run(s, argv, c == MAGMA_CMD_BENCHMARK);
     if (known) magma_memory_settle(wired);
     if (code == 0) return 0;
     char why[sizeof s->err];
     snprintf(why, sizeof why, "%s", s->err);
-    // Without the cache's sizing alone setup goes on (size_cache).
+    // Setup goes on without the cache's sizing (size_cache) and without the benchmark, its last step.
     magma_errf(s->err, sizeof s->err, "magma %s failed (%s)%s", magma_cmds[c].name, why,
-               c == MAGMA_CMD_RECOMMEND ? "" : "; run magma setup again to go on from here");
+               c == MAGMA_CMD_RECOMMEND || c == MAGMA_CMD_BENCHMARK ? "" : "; run magma setup again to go on from here");
     return fail(s);
 }
 
@@ -275,7 +276,7 @@ static int download(setup *s, const remote *r, const char *path) {
                 need / 1e9);
         char *argv[] = {"/usr/bin/curl", "--fail", "--location", "--proto", "=https", "--retry", "5", "--progress-bar",
                         "--continue-at", "-", "--output", (char *)path, (char *)r->url, NULL};
-        if (run(s, argv) != 0) {
+        if (run(s, argv, 0) != 0) {
             fprintf(s->out, "The part downloaded stays in %s: run magma setup again to go on.\n", path);
             return fail(s);
         }
@@ -701,6 +702,14 @@ static int size_cache(setup *s, int again) {
     return rc;
 }
 
+// Whether the server's questions were never answered for the model.
+static int unasked(setup *s) {
+    const magma_entry *e = entry(s);
+    for (int o = 1; o < MAGMA_OPT_COUNT; o++)
+        if (e->opt[o]) return 0;
+    return 1;
+}
+
 // The server's options, asked with those kept for the model as the defaults.
 static int server(setup *s) {
     magma_entry *e = entry(s);
@@ -708,12 +717,11 @@ static int server(setup *s) {
     magma_args prev;
     magma_models kept = {0};
     static magma_server answers;
-    int rc = magma_args_read(3, argv, &prev), first = 1;
+    int rc = magma_args_read(3, argv, &prev);
     if (!rc && magma_models_apply(&kept, s->map, &prev, s->err, sizeof s->err) != 0) rc = fail(s);
     // The first time the prompt states are offered on; later a model without them was given "none".
     char states[PATH_MAX];
-    for (int o = 1; o < MAGMA_OPT_COUNT; o++) first &= !e->opt[o];
-    if (!rc && first) {
+    if (!rc && unasked(s)) {
         rc = home_path(s, states, "states", "", "");
         if (!rc) states[strlen(states) - 1] = '\0';  // home_path's '/' before the file
         if (!rc) rc = magma_args_put(&prev, MAGMA_OPT_STATE_DIR, states) ? 1 : 0;
@@ -740,6 +748,18 @@ static int measured(setup *s) {
            (*e->ahead ? access(e->ahead, F_OK) == 0 : beside(e->gguf, ".ahead"));
 }
 
+// The model's speed, measured once as the server will run it. The model is ready whatever comes of this,
+// so nothing here fails setup, and --yes, whose user may not be there, skips it.
+static void speed(setup *s) {
+    if (s->io.defaults) return;
+    fprintf(s->out, "\nmagma benchmark measures how fast this model runs here, in a minute or two; nothing is sent "
+                    "unless you say so after its report.\n");
+    if (magma_ask_yes(&s->io, "Run it now", 1) != 1) return;
+    const char *const args[5] = {s->name};
+    if (run_self(s, MAGMA_CMD_BENCHMARK, args, NULL) != 0)
+        fprintf(s->out, "%s is ready all the same; magma benchmark %s measures it again.\n", s->name, s->name);
+}
+
 int magma_setup(const char *map, const char *profile_path, const char *given, int yes, const char *argv0, FILE *in,
                 FILE *out) {
     static setup s;
@@ -763,6 +783,7 @@ int magma_setup(const char *map, const char *profile_path, const char *given, in
     if (!rc) rc = drafter(&s);
     if (!rc) rc = ahead(&s, again);
     if (!rc) rc = size_cache(&s, again);
+    const int first = !rc && unasked(&s);
     if (!rc) rc = server(&s);
     if (!rc && s.m.n > 1 && strcmp(s.m.def, s.name) != 0) {
         const int d = magma_ask_yes(&s.io, "Make it the model magma serve starts with no name", 0);
@@ -772,6 +793,7 @@ int magma_setup(const char *map, const char *profile_path, const char *given, in
         }
     }
     if (!rc) fprintf(out, "\n%s is ready: magma serve %s\n", s.name, s.name);
+    if (first && !rc) speed(&s);
     if (rc == 2) fprintf(out, "Stopped: what is done stays, and magma setup goes on from there.\n");
     magma_models_free(&s.m);
     return rc;
