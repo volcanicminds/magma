@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "quant.h"
+#include "version.h"
 
 const char *const magma_arch_names[] = { "qwen35moe", "qwen4exp", NULL };
 
@@ -66,8 +67,8 @@ static const magma_tensor *need_as(binder *b, int il, const char *suffix, uint32
     }
     if (!type_ok(t->type)) {
         const char *tn = magma_type_name(t->type);
-        magma_errf(b->err, b->err_len, "tensor %s has type %s, which the engine has no kernel for", name,
-                 tn ? tn : "unknown");
+        magma_errf(b->err, b->err_len, "tensor %s has type %s, " MAGMA_TYPE_UNREAD, name,
+                   tn ? tn : "unknown");
         return NULL;
     }
     b->failed = 0;

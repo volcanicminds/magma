@@ -55,6 +55,7 @@
 #include "fwd.h"
 #include "sampler.h"
 #include "server.h"
+#include "setup.h"
 #include "states.h"
 #include "syscheck.h"
 #include "paths.h"
@@ -289,7 +290,9 @@ static int test_gguf(void) {
         int rc = magma_gguf_parse(&g, b.data, b.len, NULL, err, sizeof err);
         char what[256];
         snprintf(what, sizeof what, "refused %s: %s", bad[i].what, rc ? err : "accepted");
-        failed |= report(rc != 0 && err[0] != '\0', what);
+        // A type is refused with the version that refused it and where a newer one is; a broken file is not.
+        const int points = strstr(err, "magma " MAGMA_VERSION " cannot read") && strstr(err, MAGMA_REPO "/releases");
+        failed |= report(rc != 0 && err[0] != '\0' && points == (i < 2), what);
         if (rc == 0) magma_gguf_close(&g);
     }
 
@@ -4497,6 +4500,26 @@ static int test_benchmark(void) {
 }
 
 // The map of the user's models (models.h) and the command lines it completes.
+// The latest release's address against this version: what setup tells the user, and what it never prints.
+static int test_release(void) {
+#define TAG "https://" MAGMA_REPO "/releases/tag/"
+    static const struct { const char *url, *ours, *want; } v[] = {
+        {TAG "v0.2.6", "0.2.5", "0.2.6"},      {TAG "v0.2.6", "0.2.6-dev", "0.2.6"}, {TAG "v0.10.0", "0.9.9", "0.10.0"},
+        {TAG "v1.0.0", "0.2.5", "1.0.0"},      {TAG "v0.2.5", "0.2.5", NULL},        {TAG "v0.2.5", "0.2.6-dev", NULL},
+        {TAG "v0.2.9", "0.10.0", NULL},        {TAG "v0.9.9", "1.0.0", NULL},        {"", "0.2.5", NULL},
+        {TAG "v9.9", "0.2.5", NULL},           {TAG "v9.9.9-rc1", "0.2.5", NULL},    {TAG "9.9.9", "0.2.5", NULL},
+        {TAG "v99999.0.0", "0.2.5", NULL},     {TAG "v9.9.9\033[2J", "0.2.5", NULL}, {TAG, "0.2.5", NULL},
+        {"https://" MAGMA_REPO "/releases", "0.2.5", NULL}};
+#undef TAG
+    int ok = 1;
+    for (size_t k = 0; k < sizeof v / sizeof *v; k++) {
+        char got[32] = "";
+        const int newer = magma_release_newer(v[k].url, v[k].ours, got);
+        ok = ok && newer == (v[k].want != NULL) && strcmp(got, newer ? v[k].want : "") == 0;
+    }
+    return report(ok, "release: a newer one told by its numbers, a -dev older than its release, any other address refused");
+}
+
 static int test_models(void) {
     const char *tmp = getenv("TMPDIR");
     char dir[1024], path[1100], err[1024] = "";
@@ -6642,6 +6665,7 @@ int magma_selftest(void) {
     failed |= test_ask();
     failed |= test_models();
     failed |= test_benchmark();
+    failed |= test_release();
     failed |= test_budget();
     failed |= test_draft();
     failed |= test_top_scan();

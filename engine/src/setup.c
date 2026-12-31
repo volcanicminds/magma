@@ -1,6 +1,7 @@
 #include "setup.h"
 
 #include <CommonCrypto/CommonDigest.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -27,6 +28,7 @@
 #include "profile.h"
 #include "realign.h"
 #include "server.h"
+#include "version.h"
 #include "wizard.h"
 
 extern char **environ;
@@ -120,6 +122,53 @@ static int beside(const char *gguf, const char *suffix) {
 static const char *base_name(const char *path) {
     const char *slash = strrchr(path, '/');
     return slash ? slash + 1 : path;
+}
+
+// This program's real path, and in it where /Cellar/ starts, when Homebrew installed it, else NULL; an
+// empty path when it is not known.
+static char *cellar_in(char real[PATH_MAX]) {
+    char exe[PATH_MAX];
+    uint32_t size = sizeof exe;
+    if (_NSGetExecutablePath(exe, &size) != 0 || !realpath(exe, real)) *real = '\0';
+    return strstr(real, "/Cellar/");
+}
+
+// X.Y.Z at s, of at most 4 digits each, into v; what follows it, or NULL when it is not one.
+static const char *version_at(const char *s, unsigned v[3]) {
+    for (int k = 0; k < 3; k++) {
+        int digits = 0;
+        for (v[k] = 0; isdigit((unsigned char)*s) && digits < 5; digits++) v[k] = 10 * v[k] + (unsigned)(*s++ - '0');
+        if (digits < 1 || digits > 4 || (k < 2 && *s++ != '.')) return NULL;
+    }
+    return s;
+}
+
+int magma_release_newer(const char *url, const char *ours, char out[32]) {
+    unsigned a[3], b[3];
+    const char *tag = strrchr(url, '/');
+    if (!tag || tag[1] != 'v') return 0;
+    const char *a_end = version_at(tag + 2, a), *b_end = version_at(ours, b);
+    if (!a_end || *a_end || !b_end) return 0;
+    int newer = *b_end == '-';  // of the same numbers, the release comes after its -dev
+    for (int k = 2; k >= 0; k--)
+        if (a[k] != b[k]) newer = a[k] > b[k];
+    if (newer) snprintf(out, 32, "%u.%u.%u", a[0], a[1], a[2]);
+    return newer;
+}
+
+// Prints a line when GitHub has a newer release. Its page of the latest one answers with the address of
+// that release's own, which is all that is read; no answer in 3 seconds, or none at all, prints nothing.
+static void say_newer(setup *s) {
+    char url[256] = "", newer[32], real[PATH_MAX];
+    fflush(NULL);
+    FILE *p = popen("/usr/bin/curl --silent --proto =https --max-time 3 --output /dev/null "
+                    "--write-out '%{redirect_url}' https://" MAGMA_REPO "/releases/latest 2>/dev/null </dev/null", "r");
+    if (!p) return;
+    if (!fgets(url, sizeof url, p)) *url = '\0';
+    if (pclose(p) != 0 || !magma_release_newer(url, MAGMA_VERSION, newer)) return;
+    fprintf(s->out, "magma %s is out, this is " MAGMA_VERSION ". To update: %s\n\n", newer,
+            cellar_in(real) ? "brew update, then brew upgrade volcanicminds/magma/magma"
+                            : "git pull in magma's folder, then make -C engine");
 }
 
 // Runs a program with this terminal's output and no input; its exit code, -1 when it did not start or
@@ -703,6 +752,7 @@ int magma_setup(const char *map, const char *profile_path, const char *given, in
     s.argv0 = argv0;
     if (magma_home_make(NULL, s.err, sizeof s.err) != 0 || magma_models_load(&s.m, map, s.err, sizeof s.err) != 0)
         return fail(&s);
+    say_newer(&s);
     int rc = choose(&s, given), again = 0;
     if (!rc) rc = align(&s);
     if (!rc && measured(&s)) {
@@ -834,10 +884,9 @@ int magma_uninstall(const char *map, int yes, FILE *in, FILE *out) {
     else if (errno == ENOTEMPTY) fprintf(out, "%s stays: it holds models or files that are not magma's\n", home);
 
 program:;
-    char exe[PATH_MAX], real[PATH_MAX];
-    uint32_t size = sizeof exe;
-    if (_NSGetExecutablePath(exe, &size) != 0 || !realpath(exe, real)) return rc;
-    char *cellar = strstr(real, "/Cellar/");
+    char real[PATH_MAX];
+    char *cellar = cellar_in(real);
+    if (!*real) return rc;
     if (!cellar) {
         fprintf(out, "The program is %s: delete it, or the folder it was built in\n", real);
         return rc;

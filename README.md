@@ -18,7 +18,7 @@ You need a Mac with Apple silicon, macOS 15 or later, the Xcode Command Line Too
 - OpenAI-compatible and Anthropic-compatible chat APIs, with streaming.
 - Tool calls held to the declared tools and their parameters while the model writes them.
 - A limit on thinking, 8,192 tokens unless `--reasoning-budget` says otherwise.
-- Local by design: the server answers only on the Mac's loopback address, and the network is used only by `setup`, to download the model and its drafter, and by `benchmark`, if you say ok to sharing its report.
+- Local by design: the server answers only on the Mac's loopback address, and the network is used only by `setup`, to download the model and its drafter and to ask GitHub whether a newer magma is out, and by `benchmark`, if you say ok to sharing its report.
 
 The server handles one request at a time and reads text only. Images, `response_format` other than text, stop strings and a `tool_choice` other than `auto` are refused with an error, and so is a request sent while the Mac is too hot.
 
@@ -65,7 +65,7 @@ magma setup
 magma serve
 ```
 
-To update it later, run `brew update`, then `brew upgrade volcanicminds/magma/magma`; the models already set up stay as they are.
+To update it later, run `brew update`, then `brew upgrade volcanicminds/magma/magma`; the models already set up stay as they are. `setup` says when a newer version is out.
 
 Or build it from source, and write `engine/build/magma` wherever this page says `magma`:
 

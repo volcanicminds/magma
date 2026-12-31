@@ -272,7 +272,7 @@ static int put_encoded(magma_bytes *b, const char *s, size_t n) {
 }
 
 int magma_benchmark_url(magma_bytes *b, const char *title, const char *text, size_t len) {
-    return magma_bytes_puts(b, "https://" MAGMA_BENCHMARK_REPO "/issues/new?title=") ||
+    return magma_bytes_puts(b, "https://" MAGMA_REPO "/issues/new?title=") ||
                    put_encoded(b, title, strlen(title)) || magma_bytes_puts(b, "&body=") || put_encoded(b, text, len)
                ? -1
                : 0;
@@ -283,7 +283,7 @@ int magma_benchmark_share(magma_ask_io *io, const magma_benchmark_facts *f, cons
     char title[256];
     snprintf(title, sizeof title, "Benchmark: %s on %s, %.0f GB, magma " MAGMA_VERSION, f->arch, f->chip,
              f->ram_bytes / 1073741824.0);
-    fprintf(io->out, "Share it? The report above, and nothing else, becomes a public issue on " MAGMA_BENCHMARK_REPO
+    fprintf(io->out, "Share it? The report above, and nothing else, becomes a public issue on " MAGMA_REPO
             ",\nunder your GitHub name, titled \"%s\".\n", title);
     const char *s = magma_ask(io, "Type ok to publish it, or Enter to keep it here", "");
     if (!s || (strcasecmp(s, "ok") != 0 && strcasecmp(s, "yes") != 0 && strcasecmp(s, "y") != 0)) {
@@ -304,7 +304,7 @@ static void publish_issue(void *ctx, const char *title, const char *url, const c
     char err[256];
     magma_bytes b = {0};
     char *const status[] = {"gh", "auth", "status", "--hostname", "github.com", NULL};
-    char *const create[] = {"gh", "issue", "create", "--repo", MAGMA_BENCHMARK_REPO, "--title", (char *)title,
+    char *const create[] = {"gh", "issue", "create", "--repo", MAGMA_REPO, "--title", (char *)title,
                             "--body-file", (char *)path, NULL};
     if (run(status, &b, err, sizeof err) == 0) {
         b.n = 0;
@@ -323,7 +323,7 @@ static void publish_issue(void *ctx, const char *title, const char *url, const c
         fprintf(out, "The issue is in your browser, already written: press its button to publish it.\n");
     else
         fprintf(out, "Nothing was sent: the browser did not open. To publish it yourself, paste %s into\n"
-                "https://" MAGMA_BENCHMARK_REPO "/issues/new\n", path);
+                "https://" MAGMA_REPO "/issues/new\n", path);
     magma_bytes_free(&b);
 }
 

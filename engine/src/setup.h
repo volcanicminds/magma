@@ -4,6 +4,8 @@
 // server's options, all kept in the map of models (models.h). What is done already is skipped, so
 // the command goes on where it was stopped and changes one answer when run again.
 //
+// It starts by asking GitHub for magma's latest release, and says so when that is newer than this one.
+//
 // magma uninstall: what setup and the other commands made in magma's folder, deleted.
 #pragma once
 #include <stdio.h>
@@ -14,6 +16,11 @@
 // replay, recommend) and of curl. 0; 1 on a failure, with the reason; 2 when the answers end.
 int magma_setup(const char *map, const char *profile_path, const char *given, int yes, const char *argv0, FILE *in,
                 FILE *out);
+
+// Whether url, the address of a release's page, ends in /vX.Y.Z with a version newer than ours, an X.Y.Z
+// that -dev makes older than its release: 1 and X.Y.Z in out, else 0. An address of any other form is 0,
+// so nothing of a server's answer is printed but three numbers.
+int magma_release_newer(const char *url, const char *ours, char out[32]);
 
 // Deletes the files magma made in its folder and, only after a yes that yes does not give, the models it
 // downloaded; a file magma does not know keeps the folder. Then, for a program Homebrew installed, asks

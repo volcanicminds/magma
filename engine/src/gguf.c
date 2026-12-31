@@ -10,6 +10,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "version.h"
+
 // Guard: bounds against a corrupt header asking for huge allocations (Ornith has 49 keys, 753 tensors).
 #define MAX_KV 65536u
 #define MAX_TENSORS 1048576u
@@ -144,8 +146,8 @@ static int size_tensor(magma_tensor *t, char *err, size_t err_len) {
     uint32_t block, bytes;
     if (!magma_type_block(t->type, &block, &bytes)) {
         const char *name = magma_type_name(t->type);
-        magma_errf(err, err_len, "tensor %.*s has type %s (id %u), which this engine cannot read", (int)t->name.len,
-                 t->name.ptr, name ? name : "unknown", t->type);
+        magma_errf(err, err_len, "tensor %.*s has type %s (id %u), " MAGMA_TYPE_UNREAD, (int)t->name.len,
+                   t->name.ptr, name ? name : "unknown", t->type);
         return -1;
     }
     if (t->ne[0] % block != 0) {

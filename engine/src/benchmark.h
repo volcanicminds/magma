@@ -42,10 +42,7 @@ void magma_benchmark_model(const char *path, const char *const *words, int n, ch
 // and the options' numbers: no path, user or machine name. 0, or -1 when out of memory.
 int magma_benchmark_report(magma_bytes *b, const magma_benchmark_facts *f);
 
-// Where a report is published: an issue of this public repository.
-#define MAGMA_BENCHMARK_REPO "github.com/volcanicminds/magma"
-
-// The address of a new issue of MAGMA_BENCHMARK_REPO with its title and text already written, for a
+// The address of a new issue of magma's public repository (MAGMA_REPO) with its title and text already written, for a
 // browser. 0, or -1 when out of memory.
 int magma_benchmark_url(magma_bytes *b, const char *title, const char *text, size_t len);
 
