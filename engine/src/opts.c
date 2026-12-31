@@ -137,7 +137,7 @@ const magma_opt_def magma_opts[MAGMA_OPT_COUNT] = {
     [MAGMA_OPT_ROUTES] = {"--routes", NULL, MAGMA_T_TEXT, 0, B(AHEAD), 0, 0, 0, 0, NULL, NULL, MAGMA_OPT_CURRENT,
                           "<file>", "also writes the experts every token of the text used, the route trace recommend "
                           "and cachesim read", NULL},
-    [MAGMA_OPT_CTX] = {"--ctx", "-c", MAGMA_T_UINT, 0, SERVED, 16, 1 << 20, DEF, 65536, NULL, NULL,
+    [MAGMA_OPT_CTX] = {"--ctx", "-c", MAGMA_T_UINT, 0, SERVED, 16, 1 << 20, DEF, 32768, NULL, NULL,
                        MAGMA_OPT_CURRENT, "<positions>", "the context every conversation shares",
                        "Context: the positions a conversation holds"},
     [MAGMA_OPT_MTP] = {"--mtp", NULL, MAGMA_T_FLAG, 0, SERVED | B(GENERATE) | B(BENCHMARK), 0, 0, 0, 0, NULL, NULL,
