@@ -872,6 +872,24 @@ static const char *mm64_kernel(const char *mm) {
     return NULL;
 }
 
+// A kernel_mul_mm64 launch of args.
+static int mm64_add(magma_batch *b, const char *kernel, const ggml_metal_kargs_mul_mm *args, magma_arg w, magma_arg x,
+                    magma_arg y, char *err, size_t err_len) {
+    const uint32_t nrows = (uint32_t)args->ne0, n_tok = (uint32_t)args->ne1;
+    const magma_arg bufs[] = {w, x, y};
+    const magma_dispatch d = {
+        .kernel = kernel,
+        .consts = args,
+        .consts_len = sizeof *args,
+        .args = bufs,
+        .n_args = 3,
+        .grid = {(n_tok + MM64_NR1 - 1) / MM64_NR1, (nrows + MM_NR0 - 1) / MM_NR0, 1},
+        .group = {32, MM_NSG, 1},
+        .shmem = nrows % MM_NR0 != 0 || n_tok % MM64_NR1 != 0 ? MM64_SHMEM_BC : MM64_SHMEM,
+    };
+    return magma_batch_add(b, &d, err, err_len);
+}
+
 // magma_k_matmul through the kernel named kernel, or type's own when NULL; tile64 lets it take the
 // kernel's kernel_mul_mm64 twin from MM64_MIN_TOK vectors on.
 static int matmul_with(magma_batch *b, uint32_t type, const char *kernel, int tile64, uint32_t ncols, uint32_t nrows,
@@ -881,20 +899,7 @@ static int matmul_with(magma_batch *b, uint32_t type, const char *kernel, int ti
     if (mm_prepare(type, ncols, nrows, n_tok, w, x, y, &t, &args, err, err_len) != 0) return -1;
     const char *mm = kernel ? kernel : t->kernel_mm;
     const char *mm64 = tile64 && n_tok >= MM64_MIN_TOK ? mm64_kernel(mm) : NULL;
-    if (mm64) {
-        const magma_arg bufs[] = {w, x, y};
-        const magma_dispatch d = {
-            .kernel = mm64,
-            .consts = &args,
-            .consts_len = sizeof args,
-            .args = bufs,
-            .n_args = 3,
-            .grid = {(n_tok + MM64_NR1 - 1) / MM64_NR1, (nrows + MM_NR0 - 1) / MM_NR0, 1},
-            .group = {32, MM_NSG, 1},
-            .shmem = nrows % MM_NR0 != 0 || n_tok % MM64_NR1 != 0 ? MM64_SHMEM_BC : MM64_SHMEM,
-        };
-        return magma_batch_add(b, &d, err, err_len);
-    }
+    if (mm64) return mm64_add(b, mm64, &args, w, x, y, err, err_len);
     const int bc_out = nrows % MM_NR0 != 0 || n_tok % MM_NR1 != 0;
     const magma_fc fc[] = {
         {FC_MUL_MM + 0, MAGMA_FC_BOOL, 0},  // bc_inp: rows a multiple of 32
@@ -928,6 +933,108 @@ int magma_k_matmul(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows
 int magma_k_matmul32(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_tok, magma_arg w,
                      magma_arg x, magma_arg y, char *err, size_t err_len) {
     return matmul_with(b, type, NULL, 0, ncols, nrows, n_tok, w, x, y, err, err_len);
+}
+
+// The kernel that decodes a matrix of this type to halves (ggml_mm.metal), NULL for a type without one.
+static const char *mm_unpack_kernel(uint32_t type) {
+    switch (type) {
+    case MAGMA_T_Q4_K: return "mm_unpack_q4_K";
+    case MAGMA_T_Q5_K: return "mm_unpack_q5_K";
+    case MAGMA_T_Q6_K: return "mm_unpack_q6_K";
+    default: return NULL;
+    }
+}
+
+int magma_k_matmul_halves_has(uint32_t type) { return mm_unpack_kernel(type) != NULL; }
+
+#define MM_PIECE_ALIGN 128
+
+// Takes bytes of the spare room from *at on: 1 with their argument in *piece, or 0 without room.
+static int mm_piece(magma_arg spare, uint64_t spare_len, uint64_t bytes, uint64_t *at, magma_arg *piece) {
+    if (*at > spare_len || bytes > spare_len - *at) return 0;
+    *piece = (magma_arg){spare.buf, spare.offset + *at};
+    *at += (bytes + MM_PIECE_ALIGN - 1) / MM_PIECE_ALIGN * MM_PIECE_ALIGN;
+    return 1;
+}
+
+// One of the passes to halves, over grid_x by grid_y threads.
+static int mm_half_pass(magma_batch *b, const char *kernel, const ggml_metal_kargs_mul_mm *args, uint32_t grid_x,
+                        uint32_t grid_y, magma_arg from, magma_arg to, char *err, size_t err_len) {
+    const magma_arg bufs[] = {from, to};
+    const magma_dispatch d = {
+        .kernel = kernel,
+        .consts = args,
+        .consts_len = sizeof *args,
+        .args = bufs,
+        .n_args = 2,
+        .grid = {grid_x, grid_y, 1},
+        .group = {32, 4, 1},
+        .per_thread = 1,
+    };
+    return magma_batch_add(b, &d, err, err_len);
+}
+
+int magma_k_matmul_group(magma_batch *b, const magma_k_mm *p, uint32_t n, magma_arg spare, uint64_t spare_len, char *err,
+                         size_t err_len) {
+    ggml_metal_kargs_mul_mm args[MAGMA_K_MM_GROUP];
+    magma_arg w[MAGMA_K_MM_GROUP], x[MAGMA_K_MM_GROUP];  // the halves, buf NULL for none
+    if (n == 0 || n > MAGMA_K_MM_GROUP || magma_batch_in_group(b)) {
+        snprintf(err, err_len, "matmul_group: %u products, 1 to %d, out of a concurrent group", n, MAGMA_K_MM_GROUP);
+        return -1;
+    }
+    if (spare_len && !fits(spare, spare_len, "matmul_group spare room", err, err_len)) return -1;
+    memset(w, 0, sizeof w);
+    memset(x, 0, sizeof x);
+    uint64_t at = 0;
+    int rc = 0;
+    magma_batch_concurrent(b, 1);
+    for (uint32_t i = 0; i < n && !rc; i++) {
+        const magma_k_mm *q = &p[i];
+        const mv_type *t;
+        const char *unpack = mm_unpack_kernel(q->type);
+        if (mm_prepare(q->type, q->ncols, q->nrows, q->n_tok, q->w, q->x, q->y, &t, &args[i], err, err_len) != 0) {
+            rc = -1;
+            break;
+        }
+        const uint64_t in = (uint64_t)q->ncols * q->n_tok;
+        if (overlaps(spare, spare_len, q->w, args[i].nb02) || overlaps(spare, spare_len, q->x, in * sizeof(float)) ||
+            overlaps(spare, spare_len, q->y, (uint64_t)q->nrows * q->n_tok * sizeof(float))) {
+            snprintf(err, err_len, "matmul_group: the spare room overlaps product %u", i);
+            rc = -1;
+            break;
+        }
+        if (!unpack || q->n_tok < MAGMA_K_MM_HALF_TOK ||
+            !mm_piece(spare, spare_len, (uint64_t)q->nrows * q->ncols * sizeof(uint16_t), &at, &w[i]))
+            continue;
+        rc = mm_half_pass(b, unpack, &args[i], q->nrows, q->ncols / 16, q->w, w[i], err, err_len);
+        for (uint32_t j = 0; j < i && !x[i].buf; j++)
+            if (x[j].buf && p[j].x.buf == q->x.buf && p[j].x.offset == q->x.offset && p[j].ncols == q->ncols &&
+                p[j].n_tok >= q->n_tok)
+                x[i] = x[j];
+        if (!rc && !x[i].buf && q->nrows >= MAGMA_K_MM_HALF_ROWS &&
+            mm_piece(spare, spare_len, in * sizeof(uint16_t), &at, &x[i]))
+            rc = mm_half_pass(b, "mm_halve", &args[i], q->ncols / 8, q->n_tok, q->x, x[i], err, err_len);
+    }
+    magma_batch_concurrent(b, 0);
+    magma_batch_concurrent(b, 1);
+    for (uint32_t i = 0; i < n && !rc; i++) {
+        const magma_k_mm *q = &p[i];
+        if (!w[i].buf) {
+            rc = magma_k_matmul(b, q->type, q->ncols, q->nrows, q->n_tok, q->w, q->x, q->y, err, err_len);
+            continue;
+        }
+        args[i].nb01 = (uint64_t)q->ncols * sizeof(uint16_t);
+        args[i].nb02 = args[i].nb03 = args[i].nb01 * q->nrows;
+        if (x[i].buf) {
+            args[i].nb10 = sizeof(uint16_t);
+            args[i].nb11 = (uint64_t)q->ncols * sizeof(uint16_t);
+            args[i].nb12 = args[i].nb13 = args[i].nb11 * q->n_tok;
+        }
+        rc = mm64_add(b, x[i].buf ? "kernel_mul_mm64_f16_f16" : "kernel_mul_mm64_f16_f32", &args[i], w[i],
+                      x[i].buf ? x[i] : q->x, q->y, err, err_len);
+    }
+    magma_batch_concurrent(b, 0);
+    return rc ? -1 : 0;
 }
 
 int magma_k_matmul64_has(uint32_t type) {
@@ -3259,11 +3366,15 @@ static const char *mm64_hc_mixed_kernel(uint32_t type) {
     return type == MAGMA_T_Q8_0 ? "kernel_mul_mm64_hc_mixed_q8_0_f32" : NULL;
 }
 
+int magma_k_matmul_hc_mixed_fused(uint32_t type, uint32_t n, uint32_t hc, uint32_t n_tok) {
+    return mm64_hc_mixed_kernel(type) && hc == MM64_HC && n % MM64_HC_CH == 0 && n_tok >= MM64_MIN_TOK;
+}
+
 int magma_k_matmul_hc_mixed(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t n, uint32_t hc, uint32_t n_tok,
                             magma_arg w, magma_arg x, magma_arg xn, magma_arg g, magma_arg y, char *err,
                             size_t err_len) {
     const char *k = mm64_hc_mixed_kernel(type);
-    if (!k || hc != MM64_HC || n % MM64_HC_CH != 0 || n_tok < MM64_MIN_TOK)
+    if (!magma_k_matmul_hc_mixed_fused(type, n, hc, n_tok))
         return magma_k_matmul(b, type, ncols, hc * n, n_tok, w, x, g, err, err_len) ||
                        magma_k_hc_mixed(b, n, hc, n_tok, xn, g, y, err, err_len)
                    ? -1

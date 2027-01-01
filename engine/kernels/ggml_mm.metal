@@ -2183,6 +2183,45 @@ template [[host_name("kernel_mul_mm64_iq4_xs_f32")]]  kernel mul_mm64_t kernel_m
 template [[host_name("kernel_mul_mm64_bf16_f32")]]    kernel mul_mm64_t kernel_mul_mm64<bfloat, bfloat4x4, simdgroup_bfloat8x8, bfloat, bfloat2x4, simdgroup_bfloat8x8, bfloat4x4,     1,     dequantize_bf16,    bfloat, bfloat4x4, float, float2x4>;
 template [[host_name("kernel_mul_mm64_bf16_f32_as_f32")]] kernel mul_mm64_t kernel_mul_mm64<half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, bfloat4x4,  1,     dequantize_bf16,    bfloat, bfloat4x4, float, float2x4>;
 
+// magma: a K-quant matrix decoded once ahead of its product: every value a tile stages is a half of
+// the matrix, which the kernels above decode once for every 64 vectors. mm_unpack writes those halves
+// row by row, a thread 16 values (args.ne00 values a row, args.nb01 the source row's bytes), mm_halve
+// the vectors' halves, a thread 8 values of vector pos.y, and the two products take them with the same
+// stages and sums, so every result is bit for bit the quantized matrix's.
+template <typename type4x4>
+void mm_half_f16(device const half4x4 * src, short il, thread type4x4 & reg) {
+    reg = (type4x4)(*src);
+}
+
+template [[host_name("kernel_mul_mm64_f16_f32")]]     kernel mul_mm64_t kernel_mul_mm64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   half4x4,       1,     mm_half_f16,        half,   half4x4,   float, float2x4>;
+template [[host_name("kernel_mul_mm64_f16_f16")]]     kernel mul_mm64_t kernel_mul_mm64<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   half4x4,       1,     mm_half_f16,        half,   half4x4,   half,  half2x4>;
+
+template <typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &)>
+kernel void mm_unpack(
+        constant ggml_metal_kargs_mul_mm & args [[buffer(0)]],
+        device const char * src [[buffer(1)]],
+        device       half * dst [[buffer(2)]],
+        uint2 pos [[thread_position_in_grid]]) {
+    half4x4 t;
+    dequantize_func((device const block_q *)(src + args.nb01*pos.x) + pos.y/nl, short(pos.y%nl), t);
+    *((device half4x4 *)(dst + (ulong)pos.x*args.ne00) + pos.y) = t;
+}
+
+typedef decltype(mm_unpack<block_q4_K, QK_NL, dequantize_q4_K>) mm_unpack_t;
+
+template [[host_name("mm_unpack_q4_K")]] kernel mm_unpack_t mm_unpack<block_q4_K, QK_NL, dequantize_q4_K>;
+template [[host_name("mm_unpack_q5_K")]] kernel mm_unpack_t mm_unpack<block_q5_K, QK_NL, dequantize_q5_K>;
+template [[host_name("mm_unpack_q6_K")]] kernel mm_unpack_t mm_unpack<block_q6_K, QK_NL, dequantize_q6_K>;
+
+kernel void mm_halve(
+        constant ggml_metal_kargs_mul_mm & args [[buffer(0)]],
+        device const float * src [[buffer(1)]],
+        device       half  * dst [[buffer(2)]],
+        uint2 pos [[thread_position_in_grid]]) {
+    const ulong row = (ulong)pos.y*args.ne00;
+    *((device half2x4 *)(dst + row) + pos.x) = half2x4(*((device const float2x4 *)(src + row) + pos.x));
+}
+
 //
 // indirect matrix-matrix multiplication
 //

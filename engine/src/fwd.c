@@ -223,7 +223,7 @@ typedef struct {
     uint64_t pemb, inj;
     uint64_t qkv, conv, z, beta, alpha, core;
     uint64_t qfull, k, v, attn;
-    uint64_t ik, iq, imean, iscore;
+    uint64_t ik, iq, imean, aspare, iscore;  // aspare: a prompt's Q, K and V products' halves, to the regions' end
     uint64_t logits, eids, ew, eg, eu, ed, sg, su, sd, mm_id;
     uint64_t xn, lo, bot, hgate, pkey, pval;
 } fwd_p;
@@ -1276,6 +1276,9 @@ static uint64_t p_layout(const magma_fwd *f, uint64_t ub, uint64_t n_pool_max, f
         p->iq = take(&at, ub * hp->idx_n_head * idx_n);
         p->imean = take(&at, ((ub + hp->idx_pool - 1) / hp->idx_pool + 1) * idx_n);  // the pools a batch completes
         p->iscore = take(&at, chunk * (n_pool_max ? n_pool_max : 1));
+        p->aspare = p->iscore;  // scored after the products
+    } else {
+        p->aspare = at;
     }
     if (at > p_len) p_len = at;
     at = shared;  // the MoE block's
@@ -2661,6 +2664,26 @@ static int matmul(magma_batch *b, const magma_tensor *t, magma_arg w, uint32_t n
     return magma_k_matmul(b, t->type, (uint32_t)t->ne[0], (uint32_t)t->ne[1], n_tok, w, x, y, err, err_len);
 }
 
+static magma_arg p_arg(const magma_fwd *f, uint64_t offset) { return (magma_arg){f->pcur, offset}; }
+
+// Product of rows first_row to first_row + rows - 1 of t, for magma_k_matmul_group.
+static magma_k_mm mm_rows(const magma_tensor *t, magma_arg w, uint64_t first_row, uint32_t rows, uint32_t n_tok, magma_arg x,
+                        magma_arg y) {
+    w.offset += first_row * magma_tensor_row_bytes(t);
+    return (magma_k_mm){t->type, (uint32_t)t->ne[0], rows, n_tok, w, x, y};
+}
+
+static magma_k_mm mm_all(const magma_tensor *t, magma_arg w, uint32_t n_tok, magma_arg x, magma_arg y) {
+    return mm_rows(t, w, 0, (uint32_t)t->ne[1], n_tok, x, y);
+}
+
+// The n products at p of a batched prompt, their halves in pscratch's regions from offset `from` to
+// offset `to` (fwd_p's), which hold nothing by then.
+static int mm_group(const magma_fwd *f, magma_batch *b, const magma_k_mm *p, uint32_t n, uint64_t from, uint64_t to,
+                    char *err, size_t err_len) {
+    return magma_k_matmul_group(b, p, n, p_arg(f, from), to - from, err, err_len);
+}
+
 // The batched prompt's router product. A BF16 copy goes through the kernel that stages it as half,
 // as the F32 kernel stages the file's values: the BF16 kernel stages its inputs as bfloat (8 bits
 // of mantissa against half's 11), which moves routes.
@@ -2823,7 +2846,8 @@ static fwd_rows rows_mtp(const magma_fwd *f, uint32_t n) {
 // [n][hc][n_embd]: the grouped norm into xn; the bottleneck into lo, as up to HC_PARTS partial
 // sums (dense_parts), then bot and the injections into inj when down has their rows; the gate into
 // hgate (a batched prompt's mixer may skip it, magma_k_matmul_hc_mixed); the mixed streams into
-// out, [n][n_embd]. A non-NULL pending is a block's output whose
+// out, [n][n_embd]. A batched prompt's products take their halves where the gate goes later, then
+// in the n-gram block's keys. A non-NULL pending is a block's output whose
 // combine (hc_combine, with the injections inj still holds) the norm takes first, in one launch.
 static int hc_mix(magma_fwd *f, magma_batch *b, const fwd_rows *r, const magma_arg *pending, magma_arg norm,
                   const magma_tensor *down, magma_arg down_w, const magma_tensor *up, magma_arg up_w, magma_arg res,
@@ -2831,16 +2855,22 @@ static int hc_mix(magma_fwd *f, magma_batch *b, const fwd_rows *r, const magma_a
     const magma_hparams *hp = &f->m->hp;
     const uint32_t nt = r->n, rows = (uint32_t)down->ne[1], parts = r->mm ? 1 : dense_parts(f, down);
     const float eps = (float)hp->rms_eps;
+    const fwd_p *P = &f->p;
+    const magma_k_mm mm_down = mm_all(down, down_w, nt, r->xn, r->lo), mm_up = mm_all(up, up_w, nt, r->bot, r->hgate);
+    const int fused = magma_k_matmul_hc_mixed_fused(up->type, hp->n_embd, hp->hc, nt);
     return (pending ? magma_k_hc_combine_norm(b, hp->n_embd, hp->hc, nt, eps, *pending, r->inj, res, norm, r->xn,
                                               err, err_len)
                     : magma_k_rms_norm_rows(b, hp->n_embd, hp->hc * nt, hp->hc, eps, res, norm, r->xn, err,
                                             err_len)) ||
-                   (r->mm ? matmul(b, down, down_w, nt, r->xn, r->lo, err, err_len)
+                   (r->mm ? mm_group(f, b, &mm_down, 1, P->hgate, P->lo, err, err_len)
                           : dense_n(f, b, down, rows, nt, parts, down_w, r->xn, r->lo, err, err_len)) ||
                    magma_k_hc_bottleneck(b, hp->hc, hp->hc_rank, rows, nt, parts, r->lo, r->bot, r->inj, err,
                                        err_len) ||
-                   (r->mm ? magma_k_matmul_hc_mixed(b, up->type, (uint32_t)up->ne[0], hp->n_embd, hp->hc, nt, up_w,
-                                                    r->bot, r->xn, r->hgate, out, err, err_len)
+                   (r->mm && !fused
+                        ? mm_group(f, b, &mm_up, 1, P->pkey, P->pval, err, err_len) ||
+                              magma_k_hc_mixed(b, hp->n_embd, hp->hc, nt, r->xn, r->hgate, out, err, err_len)
+                    : r->mm ? magma_k_matmul_hc_mixed(b, up->type, (uint32_t)up->ne[0], hp->n_embd, hp->hc, nt, up_w,
+                                                      r->bot, r->xn, r->hgate, out, err, err_len)
                     // dense_n's register tile in fast mode, its matrix-vector kernels otherwise
                     : f->fast && magma_k_matmul_rt_has(up->type)
                         ? magma_k_matmul_rt_hc_mixed(b, up->type, (uint32_t)up->ne[0], hp->n_embd, hp->hc, nt, up_w,
@@ -3099,8 +3129,6 @@ int magma_fwd_deltanet(magma_fwd *f, magma_batch *b, uint32_t il, magma_arg in, 
     const fwd_rows r = rows_one(f);
     return deltanet(f, b, il, &r, in, out, err, err_len);
 }
-
-static magma_arg p_arg(const magma_fwd *f, uint64_t offset) { return (magma_arg){f->pcur, offset}; }
 
 static int index_keys(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uint32_t n_tok, int mm, magma_arg in,
                       magma_arg ik, magma_arg imean, char *err, size_t err_len);
@@ -4273,13 +4301,6 @@ int magma_fwd_step_keep(magma_fwd *f, uint32_t k, char *err, size_t err_len) {
     return 0;
 }
 
-// As matmul over rows first_row to first_row + rows - 1 of t (rows_matvec's split).
-static int rows_matmul(magma_batch *b, const magma_tensor *t, magma_arg w, uint64_t first_row, uint32_t rows,
-                       uint32_t n_tok, magma_arg x, magma_arg y, char *err, size_t err_len) {
-    w.offset += first_row * magma_tensor_row_bytes(t);
-    return magma_k_matmul(b, t->type, (uint32_t)t->ne[0], rows, n_tok, w, x, y, err, err_len);
-}
-
 // As magma_fwd_deltanet for n_tok tokens in order, in and out [n_tok][n_embd]: the products over the
 // batch, the convolution and the delta rule through its tokens one after the other.
 static int prompt_deltanet(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t n_tok, magma_arg in, magma_arg out, char *err,
@@ -4294,25 +4315,24 @@ static int prompt_deltanet(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t n
                   beta = p_arg(f, f->p.beta), alpha = p_arg(f, f->p.alpha), core = p_arg(f, f->p.core);
     // Token t's query, key and value heads lie in its convolution row, conv_dim values apart.
     const magma_arg q = conv, k = p_arg(f, f->p.conv + key_bytes), v = p_arg(f, f->p.conv + 2 * key_bytes);
-    // The four products read in and write regions of their own: one concurrent group.
-    magma_batch_concurrent(b, 1);
-    const int proj =
-        f->q4 ? rows_matmul(b, L->wqkvz, D->wqkvz, 0, f->conv_dim, n_tok, in, qkv, err, err_len) ||
-                    rows_matmul(b, L->wqkvz, D->wqkvz, f->conv_dim, f->value_dim, n_tok, in, z, err, err_len) ||
-                    rows_matmul(b, L->ssm_ba, D->ba, 0, nv, n_tok, in, beta, err, err_len) ||
-                    rows_matmul(b, L->ssm_ba, D->ba, nv, nv, n_tok, in, alpha, err, err_len)
-              : matmul(b, L->wqkv, D->wqkv, n_tok, in, qkv, err, err_len) ||
-                    matmul(b, L->wqkv_gate, D->wqkv_gate, n_tok, in, z, err, err_len) ||
-                    matmul(b, L->ssm_beta, D->beta, n_tok, in, beta, err, err_len) ||
-                    matmul(b, L->ssm_alpha, D->alpha, n_tok, in, alpha, err, err_len);
-    magma_batch_concurrent(b, 0);
-    return proj ||
+    // The four products read in and write regions of their own; their halves go where the
+    // convolution's rows do later, the output product's where its input was.
+    const fwd_p *P = &f->p;
+    const magma_k_mm proj[] = {
+        f->q4 ? mm_rows(L->wqkvz, D->wqkvz, 0, f->conv_dim, n_tok, in, qkv) : mm_all(L->wqkv, D->wqkv, n_tok, in, qkv),
+        f->q4 ? mm_rows(L->wqkvz, D->wqkvz, f->conv_dim, f->value_dim, n_tok, in, z)
+              : mm_all(L->wqkv_gate, D->wqkv_gate, n_tok, in, z),
+        f->q4 ? mm_rows(L->ssm_ba, D->ba, 0, nv, n_tok, in, beta) : mm_all(L->ssm_beta, D->beta, n_tok, in, beta),
+        f->q4 ? mm_rows(L->ssm_ba, D->ba, nv, nv, n_tok, in, alpha) : mm_all(L->ssm_alpha, D->alpha, n_tok, in, alpha),
+    };
+    const magma_k_mm last = mm_all(L->ssm_out, D->out, n_tok, core, out);
+    return mm_group(f, b, proj, 4, P->conv, P->z, err, err_len) ||
                    magma_k_conv_l2(b, f->conv_dim, hd, 2 * nk, hp->ssm_d_conv, n_tok, eps, qkv, D->conv1d,
                                    D->conv_state, D->conv_state, conv, err, err_len) ||
                    magma_k_gated_delta_net_prompt(b, hd, nk, nv, n_tok, f->conv_dim, q, k, v, alpha, beta, D->dt_bias,
                                                 D->a, D->state, D->state, core, err, err_len) ||
                    magma_k_rms_norm_gate(b, hd, nv * n_tok, eps, !f->q4, core, D->norm, z, core, err, err_len) ||
-                   matmul(b, L->ssm_out, D->out, n_tok, core, out, err, err_len)
+                   mm_group(f, b, &last, 1, P->qkv, P->conv, err, err_len)
                ? -1
                : 0;
 }
@@ -4430,14 +4450,11 @@ static int prompt_attention(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t 
     // Two concurrent groups: the Q, K and V products of in, each into its own region; then the
     // query's norm and rotary in place, the key's into the cache and the value's into the cache
     // (kv_norm). With the 8-bit cache a third, the cache's writes from the normed keys (kv_store).
+    const magma_k_mm qkv[] = {mm_all(L->wk, A->wk, n_tok, in, k), mm_all(L->wv, A->wv, n_tok, in, v),
+                            mm_all(L->wq, A->wq, nq, arg_at(in, skip), qfull)};
+    if (mm_group(f, b, qkv, nq ? 3 : 2, f->p.aspare, f->p_prompt_len, err, err_len)) return -1;
     magma_batch_concurrent(b, 1);
-    int rc = (nq && matmul(b, L->wq, A->wq, nq, arg_at(in, skip), qfull, err, err_len)) ||
-             matmul(b, L->wk, A->wk, n_tok, in, k, err, err_len) ||
-             matmul(b, L->wv, A->wv, n_tok, in, v, err, err_len);
-    magma_batch_concurrent(b, 0);
-    if (rc) return -1;
-    magma_batch_concurrent(b, 1);
-    rc = (nq && magma_k_head_norm_rope(b, hd, nh, nq, 2 * hd, 2 * hd, n_rot, pos_q, base, eps, 0, qfull, A->q_norm, qfull,
+    int rc = (nq && magma_k_head_norm_rope(b, hd, nh, nq, 2 * hd, 2 * hd, n_rot, pos_q, base, eps, 0, qfull, A->q_norm, qfull,
                                        err, err_len)) ||
          kv_norm(f, b, A, pos, n_tok, k, v, err, err_len);
     magma_batch_concurrent(b, 0);
@@ -4482,8 +4499,9 @@ static int prompt_attention(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t 
         if (rc || segment(f, b, MAGMA_SEG_FLASH, 1, err, err_len)) return -1;
         row += rows;
     }
+    const magma_k_mm last = mm_all(L->wo, A->wo, nq, attn, arg_at(out, skip));  // the queries have been read
     return (!gated && magma_k_sigmoid_mul(b, hd, nq * nh, 2 * hd, attn, gate, attn, err, err_len)) ||
-                   matmul(b, L->wo, A->wo, nq, attn, arg_at(out, skip), err, err_len)
+                   mm_group(f, b, &last, 1, f->p.qfull, f->p.k, err, err_len)
                ? -1
                : 0;
 }

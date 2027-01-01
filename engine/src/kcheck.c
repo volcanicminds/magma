@@ -24,7 +24,7 @@
 #define MAX_COPIES 96        // tensors the weights do not map, checked as plain matrices: routed experts, routers, the MTP layer's
 #define MAX_KERNELS 64       // distinct matrix-vector kernels a model's plain products launch
 // The batched prompt's products.
-#define BX_LEN (512u * 4096u)  // floats per batch input: 512 vectors of 4096
+#define BX_LEN (520u * 4096u)  // floats per batch input: 520 vectors of 4096
 #define BY_LEN (1u << 22)      // floats per batch result: 200 tokens x 8 experts x 2048 rows, and a canary
 #define BATCH_IDS 4096         // expert ids per batch: 512 tokens x 8
 #define CANARY 64              // floats after a batch result that the kernel must leave alone
@@ -181,6 +181,8 @@ static void report_exact(kc *c, const char *what, uint64_t n_diff, uint64_t n, i
     printf("%-4s %-58s %llu of %llu values differ%s\n", ok ? "ok" : "FAIL", what, (unsigned long long)n_diff,
            (unsigned long long)n, must_fail ? "  (must fail)" : "");
 }
+
+static uint64_t align256(uint64_t x) { return (x + 255) & ~(uint64_t)255; }
 
 static uint64_t count_diff(const float *a, const float *b, uint64_t n) {
     uint64_t d = 0;
@@ -1038,6 +1040,85 @@ static void check_matmul64(kc *c, const magma_tensor *t, uint32_t n_tok, uint32_
     if (control && n_tok > 33)
         report_exact(c, "control: matmul64 vector 33 against matmul vector 1",
                      count_diff(y + nrows, y + second + 33 * (size_t)nrows, nrows), nrows, 1);
+}
+
+// The products over halves (magma_k_matmul_group): two slices of t that share their vectors, rows 0 to
+// rows[0] - 1 and then rows[1] of them, against the 32-vector tile's, bit for bit. Enough vectors for the
+// halves: the matrix's, which the spare room must show written, and with MAGMA_K_MM_HALF_ROWS rows the
+// vectors'. The room is the products' own to the byte, with a canary after it; with room for the first
+// slice's matrix alone the second goes through magma_k_matmul. With control, vector 33's results are
+// also compared with vector 1's, which must differ.
+static void check_matmul_halves(kc *c, const magma_tensor *t, uint32_t n_tok, uint32_t rows0, uint32_t rows1, int full,
+                                int control) {
+    char what[128];
+    const uint32_t ncols = (uint32_t)t->ne[0], rows[2] = {rows0, rows1};
+    const uint64_t avail = t->ne[1] * t->ne[2] * t->ne[3], row = magma_tensor_row_bytes(t);
+    const size_t out = (size_t)n_tok * (rows0 + rows1), second = (out + CANARY + 3) & ~(size_t)3,
+                 in = (size_t)n_tok * ncols;
+    snprintf(what, sizeof what, "matmul over halves %-5s %ux%u by %u%s", magma_type_name(t->type), rows0 + rows1, ncols,
+             n_tok, full ? "" : ", room for one");
+    if (rows0 + rows1 > avail || in > BX_LEN || second + out + CANARY > BY_LEN) {
+        snprintf(c->err, sizeof c->err, "larger than the matrix or the check's buffers");
+        fail(c, what);
+        return;
+    }
+    const int halve_x = full && rows0 >= MAGMA_K_MM_HALF_ROWS;
+    const uint64_t w0 = align256((uint64_t)rows0 * ncols * 2), x0 = halve_x ? align256(in * 2) : 0,
+                   room = full ? w0 + x0 + align256((uint64_t)rows1 * ncols * 2) : w0;
+    magma_arg w;
+    magma_buf *spare = magma_buf_new(c->gpu, room + CANARY * sizeof(float));
+    if (!spare || tensor_arg(c, t, &w) != 0) {
+        if (!spare) snprintf(c->err, sizeof c->err, "out of memory");
+        fail(c, what);
+        magma_buf_free(spare);
+        return;
+    }
+    float *y = magma_buf_ptr(c->by);
+    uint8_t *s = magma_buf_ptr(spare);
+    memset(s, 0xff, room);  // NaN in halves, which no product may leave there
+    for (int i = 0; i < CANARY; i++) ((float *)(s + room))[i] = CANARY_VALUE;
+    fill(magma_buf_ptr(c->bx), in, 1.0f);
+    batch_prime(y, out);
+    batch_prime(y + second, out);
+    memset(y + second, 0x7f, out * sizeof(float));  // finite, unlike the first result's NaN
+    double ms;
+    magma_k_mm p[2];
+    magma_batch *b = begin(c);
+    int rc = b ? 0 : -1;
+    uint64_t r0 = 0;
+    for (int i = 0; i < 2; i++) {
+        const magma_arg wi = {w.buf, w.offset + r0 * row};
+        p[i] = (magma_k_mm){t->type, ncols, rows[i], n_tok, wi, at(c->bx, 0), at(c->by, (second + r0 * n_tok) * sizeof(float))};
+        if (!rc)
+            rc = magma_k_matmul32(b, t->type, ncols, rows[i], n_tok, wi, at(c->bx, 0), at(c->by, r0 * n_tok * sizeof(float)),
+                                  c->err, sizeof c->err);
+        r0 += rows[i];
+    }
+    if (!rc) rc = magma_k_matmul_group(b, p, 2, at(spare, 0), room, c->err, sizeof c->err);
+    if (!b || finish(c, b, rc, &ms) != 0) {
+        fail(c, what);
+        magma_buf_free(spare);
+        return;
+    }
+    uint64_t unwritten = 0;
+    const uint16_t *h = (const uint16_t *)s;
+    for (uint64_t i = 0; i < (uint64_t)rows0 * ncols; i++) unwritten += h[i] == 0xffff;
+    for (uint64_t i = 0; halve_x && i < in; i++) unwritten += h[w0 / 2 + i] == 0xffff;
+    int past = 0;
+    for (int i = 0; i < CANARY; i++)
+        past |= y[out + i] != CANARY_VALUE || y[second + out + i] != CANARY_VALUE ||
+                ((const float *)(s + room))[i] != CANARY_VALUE;
+    magma_buf_free(spare);
+    if (past || unwritten) {
+        snprintf(c->err, sizeof c->err, past ? "wrote past its result or its room" : "%llu halves not written",
+                 (unsigned long long)unwritten);
+        fail(c, what);
+        return;
+    }
+    report_exact(c, what, count_diff(y, y + second, out), out, 0);
+    if (control)
+        report_exact(c, "control: halves' vector 33 against matmul vector 1",
+                     count_diff(y + rows0, y + second + 33 * (size_t)rows0, rows0), rows0, 1);
 }
 
 // The register tile: n_tok vectors uniform in [-1, 1) through magma_k_matmul_rt
@@ -1994,8 +2075,6 @@ static void check_head_norm_rope(kc *c, uint32_t il, uint32_t pos, int control) 
     snprintf(what, sizeof what, "control: reference rotating adjacent pairs, position %u", pos);
     report(c, what, magma_rel_err(y, c->ref, n), -1, -1, 1);
 }
-
-static uint64_t align256(uint64_t x) { return (x + 255) & ~(uint64_t)255; }
 
 // kv_to_q8_0, exact: 3 tokens of random keys and of values into q8_0 blocks, against q8_block
 // byte for byte; one block of keys all zeros (step 0) and one value past the step's f16 range
@@ -3469,7 +3548,7 @@ static void run(kc *c) {
     // such as the server's after its checkpoint); the gathered products of layer 0 at 33 tokens,
     // gate and down at 200, gate at 4 and down at 1 (experts with no entry), and of each later
     // expert layer the projections that bring their type first.
-    int controlled = 0, controlled8 = 0, controlled64 = 0, controlled_rt = 0;
+    int controlled = 0, controlled8 = 0, controlled64 = 0, controlled_halves = 0, controlled_rt = 0;
     for (uint32_t type = 0; type < 32; type++) {
         if (!(want & 1u << type) || 1u << type == type_bit(MAGMA_T_EXL3) ||
             1u << type == type_bit(MAGMA_T_EXL3_3))
@@ -3490,6 +3569,16 @@ static void run(kc *c) {
             controlled64 = 1;
             check_matmul64(c, t, 128, 256, 0);
             check_matmul64(c, t, 64, 200, 0);
+        }
+        // The same over halves: the matrix's alone, with partial tiles, then the vectors' too, then with
+        // room for the first slice only.
+        if (magma_k_matmul_halves_has(type)) {
+            const uint64_t all = t->ne[1] * t->ne[2] * t->ne[3];
+            check_matmul_halves(c, t, MAGMA_K_MM_HALF_TOK + 8, 200, 130, 1, !controlled_halves);
+            controlled_halves = 1;
+            if (all >= 2 * MAGMA_K_MM_HALF_ROWS && t->ne[0] <= 2048)
+                check_matmul_halves(c, t, MAGMA_K_MM_HALF_TOK + 8, MAGMA_K_MM_HALF_ROWS + 8, 130, 1, 0);
+            check_matmul_halves(c, t, MAGMA_K_MM_HALF_TOK, 128, 64, 0, 0);
         }
         // The register tile: every step size over 200 rows (its 8-row tiles, the last partial), then
         // 2056 rows (its 16-row tiles where the matrix has them, the last partial).

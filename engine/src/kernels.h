@@ -92,6 +92,22 @@ int magma_k_matvec_id_runs(magma_batch *b, uint32_t type, uint32_t ncols, uint32
 // the 32-vector tile's.
 int magma_k_matmul(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_tok, magma_arg w, magma_arg x,
                  magma_arg y, char *err, size_t err_len);
+// magma_k_matmul of n products in one concurrent group, MAGMA_K_MM_GROUP at most: none may read or write
+// what another writes. From MAGMA_K_MM_HALF_TOK vectors on a Q4_K, Q5_K or Q6_K matrix is first decoded
+// to halves in spare, spare_len bytes nothing else uses meanwhile, and so are the vectors of a matrix of
+// MAGMA_K_MM_HALF_ROWS rows, once for the products that share them: every result is bit for bit
+// magma_k_matmul's, which a product without room or of another type goes through.
+#define MAGMA_K_MM_GROUP 4
+#define MAGMA_K_MM_HALF_TOK 512
+#define MAGMA_K_MM_HALF_ROWS 2048
+typedef struct {
+    uint32_t type, ncols, nrows, n_tok;
+    magma_arg w, x, y;
+} magma_k_mm;
+int magma_k_matmul_group(magma_batch *b, const magma_k_mm *p, uint32_t n, magma_arg spare, uint64_t spare_len, char *err,
+                         size_t err_len);
+// Whether magma_k_matmul_group decodes matrices of this type.
+int magma_k_matmul_halves_has(uint32_t type);
 // magma_k_matmul always on the 32-vector tile: `magma kernels`' reference for the 64-vector one.
 int magma_k_matmul32(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_tok, magma_arg w,
                      magma_arg x, magma_arg y, char *err, size_t err_len);
@@ -482,6 +498,8 @@ int magma_k_hc_mixed(magma_batch *b, uint32_t n, uint32_t hc, uint32_t n_tok, ma
 int magma_k_matmul_hc_mixed(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t n, uint32_t hc, uint32_t n_tok,
                             magma_arg w, magma_arg x, magma_arg xn, magma_arg g, magma_arg y, char *err,
                             size_t err_len);
+// Whether it takes one launch.
+int magma_k_matmul_hc_mixed_fused(uint32_t type, uint32_t n, uint32_t hc, uint32_t n_tok);
 // The same with magma_k_matvec_n's products: in one launch for one vector, a Q8_0
 // w whose rows the q8_0_sg kernels take or a Q6_K w of one block a row, 4 streams and n a
 // multiple of their simdgroups, the gate never written; otherwise the two kernels, the gate in g. y
