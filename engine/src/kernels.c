@@ -872,10 +872,10 @@ static const char *mm64_kernel(const char *mm) {
     return NULL;
 }
 
-// A kernel_mul_mm64 launch of args.
-static int mm64_add(magma_batch *b, const char *kernel, const ggml_metal_kargs_mul_mm *args, magma_arg w, magma_arg x,
-                    magma_arg y, char *err, size_t err_len) {
-    const uint32_t nrows = (uint32_t)args->ne0, n_tok = (uint32_t)args->ne1;
+// A kernel_mul_mm64 launch of args over its first nrows rows: all, or whole tiles.
+static int mm64_add(magma_batch *b, const char *kernel, const ggml_metal_kargs_mul_mm *args, uint32_t nrows, magma_arg w,
+                    magma_arg x, magma_arg y, char *err, size_t err_len) {
+    const uint32_t n_tok = (uint32_t)args->ne1;
     const magma_arg bufs[] = {w, x, y};
     const magma_dispatch d = {
         .kernel = kernel,
@@ -899,7 +899,7 @@ static int matmul_with(magma_batch *b, uint32_t type, const char *kernel, int ti
     if (mm_prepare(type, ncols, nrows, n_tok, w, x, y, &t, &args, err, err_len) != 0) return -1;
     const char *mm = kernel ? kernel : t->kernel_mm;
     const char *mm64 = tile64 && n_tok >= MM64_MIN_TOK ? mm64_kernel(mm) : NULL;
-    if (mm64) return mm64_add(b, mm64, &args, w, x, y, err, err_len);
+    if (mm64) return mm64_add(b, mm64, &args, nrows, w, x, y, err, err_len);
     const int bc_out = nrows % MM_NR0 != 0 || n_tok % MM_NR1 != 0;
     const magma_fc fc[] = {
         {FC_MUL_MM + 0, MAGMA_FC_BOOL, 0},  // bc_inp: rows a multiple of 32
@@ -974,6 +974,34 @@ static int mm_half_pass(magma_batch *b, const char *kernel, const ggml_metal_kar
     return magma_batch_add(b, &d, err, err_len);
 }
 
+// mm_tail's tile (ggml_mm.metal): a matrix's last MM_TAIL_ROWS rows by 32 vectors, whose 32 staged
+// values fill its threadgroup memory.
+#define MM_TAIL_ROWS 8
+#define MM_TAIL_NR1 32
+#define MM_TAIL_SHMEM (32 * 32 * 2)
+
+// The product of args over halves: whole tiles of MM_NR0 rows, and the rest in one of them or, when it is
+// MM_TAIL_ROWS rows or fewer, in mm_tail's.
+static int mm_half_product(magma_batch *b, const ggml_metal_kargs_mul_mm *args, int half_x, magma_arg w, magma_arg x,
+                           magma_arg y, char *err, size_t err_len) {
+    const uint32_t nrows = (uint32_t)args->ne0, rest = nrows % MM_NR0,
+                   tail = nrows > MM_NR0 && rest <= MM_TAIL_ROWS ? rest : 0;
+    const magma_arg bufs[] = {w, x, y};
+    const magma_dispatch d = {
+        .kernel = half_x ? "mm_tail_f16" : "mm_tail_f32",
+        .consts = args,
+        .consts_len = sizeof *args,
+        .args = bufs,
+        .n_args = 3,
+        .grid = {((uint32_t)args->ne1 + MM_TAIL_NR1 - 1) / MM_TAIL_NR1, 1, 1},
+        .group = {32, 1, 1},
+        .shmem = MM_TAIL_SHMEM,
+    };
+    if (tail && magma_batch_add(b, &d, err, err_len) != 0) return -1;
+    return mm64_add(b, half_x ? "kernel_mul_mm64_f16_f16" : "kernel_mul_mm64_f16_f32", args, nrows - tail, w, x, y, err,
+                    err_len);
+}
+
 int magma_k_matmul_group(magma_batch *b, const magma_k_mm *p, uint32_t n, magma_arg spare, uint64_t spare_len, char *err,
                          size_t err_len) {
     ggml_metal_kargs_mul_mm args[MAGMA_K_MM_GROUP];
@@ -1030,8 +1058,7 @@ int magma_k_matmul_group(magma_batch *b, const magma_k_mm *p, uint32_t n, magma_
             args[i].nb11 = (uint64_t)q->ncols * sizeof(uint16_t);
             args[i].nb12 = args[i].nb13 = args[i].nb11 * q->n_tok;
         }
-        rc = mm64_add(b, x[i].buf ? "kernel_mul_mm64_f16_f16" : "kernel_mul_mm64_f16_f32", &args[i], w[i],
-                      x[i].buf ? x[i] : q->x, q->y, err, err_len);
+        rc = mm_half_product(b, &args[i], x[i].buf != NULL, w[i], x[i].buf ? x[i] : q->x, q->y, err, err_len);
     }
     magma_batch_concurrent(b, 0);
     return rc ? -1 : 0;

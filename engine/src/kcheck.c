@@ -3570,15 +3570,15 @@ static void run(kc *c) {
             check_matmul64(c, t, 128, 256, 0);
             check_matmul64(c, t, 64, 200, 0);
         }
-        // The same over halves: the matrix's alone, with partial tiles, then the vectors' too, then with
-        // room for the first slice only.
+        // The same over halves: the matrix's alone, with 4 and 2 rows past the last whole tile, then the
+        // vectors' too, then 16 rows past it and room for the first slice only.
         if (magma_k_matmul_halves_has(type)) {
             const uint64_t all = t->ne[1] * t->ne[2] * t->ne[3];
-            check_matmul_halves(c, t, MAGMA_K_MM_HALF_TOK + 8, 200, 130, 1, !controlled_halves);
+            check_matmul_halves(c, t, MAGMA_K_MM_HALF_TOK + 8, 196, 130, 1, !controlled_halves);
             controlled_halves = 1;
             if (all >= 2 * MAGMA_K_MM_HALF_ROWS && t->ne[0] <= 2048)
                 check_matmul_halves(c, t, MAGMA_K_MM_HALF_TOK + 8, MAGMA_K_MM_HALF_ROWS + 8, 130, 1, 0);
-            check_matmul_halves(c, t, MAGMA_K_MM_HALF_TOK, 128, 64, 0, 0);
+            check_matmul_halves(c, t, MAGMA_K_MM_HALF_TOK, 80, 64, 0, 0);
         }
         // The register tile: every step size over 200 rows (its 8-row tiles, the last partial), then
         // 2056 rows (its 16-row tiles where the matrix has them, the last partial).

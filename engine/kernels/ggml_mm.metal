@@ -2222,6 +2222,66 @@ kernel void mm_halve(
     *((device half2x4 *)(dst + row) + pos.x) = half2x4(*((device const float2x4 *)(src + row) + pos.x));
 }
 
+// The product's last args.ne0%64 rows when they are 8 or fewer, which a tile of 64 would pay whole: a
+// simdgroup takes the matrix's last 8 rows by 32 vectors, in kernel_mul_mm64's order, and writes the
+// rows past the last whole tile.
+template <typename T1, typename T1_2x4>
+kernel void mm_tail(
+        constant ggml_metal_kargs_mul_mm & args [[buffer(0)]],
+        device const half  * src0 [[buffer(1)]],
+        device const char  * src1 [[buffer(2)]],
+        device       float * dst  [[buffer(3)]],
+        threadgroup  float * shmem [[threadgroup(0)]],
+        uint   tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]]) {
+    const int r0 = args.ne0 - 8, r1 = tgpig*32;
+    const int nr1 = min(args.ne1 - r1, 32);
+
+    threadgroup half * sb = (threadgroup half *) shmem;
+    device const half * a = src0 + (ulong)r0*args.ne00;
+    device const T1   * y = (device const T1 *)(src1 + args.nb11*(r1 + min((int)tiitg, nr1 - 1)));
+
+    simdgroup_half8x8 ma, mb;
+    simdgroup_float8x8 mc[4];
+    for (short i = 0; i < 4; i++) {
+        mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    }
+
+    for (int k = 0; k < args.ne00; k += 32) {
+        FOR_UNROLL (short ik = 0; ik < 4; ik++) {
+            *(threadgroup half2x4 *)(sb + 256*ik + 8*tiitg) = half2x4(*(device const T1_2x4 *)(y + k + 8*ik));
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (short ik = 0; ik < 4; ik++) {
+            simdgroup_load(ma, a + k + 8*ik, args.ne00, 0, true);
+
+            FOR_UNROLL (short i = 0; i < 4; i++) {
+                simdgroup_load(mb, sb + 256*ik + 64*i, 8, 0, false);
+                simdgroup_multiply_accumulate(mc[i], mb, ma, mc[i]);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (short i = 0; i < 4; i++) {
+        simdgroup_store(mc[i], shmem + 64*i, 8, 0, false);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short i = 8 - args.ne0%64; i < 8 && tiitg < nr1; i++) {
+        dst[(ulong)(r1 + tiitg)*args.ne0 + r0 + i] = shmem[8*tiitg + i];
+    }
+}
+
+typedef decltype(mm_tail<float, float2x4>) mm_tail_t;
+
+template [[host_name("mm_tail_f32")]] kernel mm_tail_t mm_tail<float, float2x4>;
+template [[host_name("mm_tail_f16")]] kernel mm_tail_t mm_tail<half, half2x4>;
+
 //
 // indirect matrix-matrix multiplication
 //
