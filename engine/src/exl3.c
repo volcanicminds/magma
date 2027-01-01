@@ -27,6 +27,13 @@ const char *const magma_exl3_suffix[MAGMA_EXL3_N] = {
     [MAGMA_EXL3_SU_DOWN] = "ffn_exl3_down_in.weight",
     [MAGMA_EXL3_SV_DOWN] = "ffn_exl3_down_out.weight",
 };
+const char *const magma_b3_suffix[MAGMA_B3_N] = {
+    [MAGMA_B3_IDS] = "ffn_exl3_b3_ids.weight",
+    [MAGMA_B3_GATE] = "ffn_exl3_b3_gate.weight",
+    [MAGMA_B3_UP] = "ffn_exl3_b3_up.weight",
+    [MAGMA_B3_DOWN] = "ffn_exl3_b3_down.weight",
+    [MAGMA_B3_SCALES] = "ffn_exl3_b3_scales.weight",
+};
 
 uint32_t magma_exl3_bits(uint32_t type) { return type == MAGMA_T_EXL3 ? 2 : type == MAGMA_T_EXL3_3 ? 3 : 0; }
 uint32_t magma_exl3_type(uint32_t bits) { return bits == 3 ? MAGMA_T_EXL3_3 : MAGMA_T_EXL3; }

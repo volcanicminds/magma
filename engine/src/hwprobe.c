@@ -345,7 +345,7 @@ static int probe_fill(magma_gpu *gpu, const char *file, magma_profile *p, char *
         double best = 0, runs[FILL_RUNS];
         uint64_t bytes = 0;
         for (int r = 0; r < FILL_RUNS; r++) {
-            magma_experts *x = magma_experts_new(gpu, &m, UINT64_MAX, t, err, err_len);
+            magma_experts *x = magma_experts_new(gpu, &m, UINT64_MAX, 0, t, err, err_len);
             if (!x) goto out;
             double s;
             magma_experts_fill_stats(x, &bytes, &s);

@@ -689,34 +689,36 @@ static int test_cache(void) {
     }
     failed |= report(ok, "expert cache: an id of 8 or -1, a repeated id, 3 ids and layer 4 refused, nothing changed");
     magma_cache_free(&c);  // init zeroes c first, so safe after a failure too
-    // 200 bytes leave the second class 200 * 8 / 1040 = 1 slot, fewer than one step's 2.
-    ok = magma_cache_init(&c, NL, NE, NU, bytes, 200, table, err, sizeof err) != 0 && err[0] != '\0';
-    failed |= report(ok, "expert cache: a budget leaving a class fewer slots than one step is refused");
-    // The floor: the class of one layer, 8 experts, needs 2 * 1040 / 8 = 260 bytes for
-    // its 2 slots, the other 2 * 1040 / 24, 87.
-    ok = magma_cache_init(&c, NL, NE, NU, bytes, 1040, table, err, sizeof err) == 0 && magma_cache_floor(&c) == 260;
+    // 200 bytes' share of the second class is 200 * 8 / 1040 = 1 slot, fewer than one step's 2: it takes 2, 80
+    // bytes, and the first the 4 that the other 120 hold.
+    ok = magma_cache_init(&c, NL, NE, NU, bytes, 200, table, err, sizeof err) == 0 && c.cls[0].n_slot == 4 &&
+         c.cls[1].n_slot == 2;
     magma_cache_free(&c);
-    ok = ok && magma_cache_init(&c, NL, NE, NU, bytes, 260, table, err, sizeof err) == 0;
+    failed |= report(ok, "expert cache: a class whose share is fewer slots than one step takes a step's, paid by the other");
+    // The floor: a step's 2 slots for each class, 2 * 30 + 2 * 40 = 140 bytes.
+    ok = magma_cache_init(&c, NL, NE, NU, bytes, 1040, table, err, sizeof err) == 0 && magma_cache_floor(&c) == 140;
     magma_cache_free(&c);
-    ok = ok && magma_cache_init(&c, NL, NE, NU, bytes, 259, table, err, sizeof err) != 0;
+    ok = ok && magma_cache_init(&c, NL, NE, NU, bytes, 140, table, err, sizeof err) == 0 && c.cls[0].n_slot == 2 &&
+         c.cls[1].n_slot == 2;
     magma_cache_free(&c);
-    // A floor that rounds up: 4 layers of experts of 31 bytes and 3 of 40, 244 bytes a layer's expert
-    // set, so the class of 3 layers needs 2 * 8 * 244 / 24 = 162.67 bytes, 163; 162 leaves it 1 slot.
+    ok = ok && magma_cache_init(&c, NL, NE, NU, bytes, 139, table, err, sizeof err) != 0 && err[0] != '\0';
+    magma_cache_free(&c);
+    // Another shape: 4 layers of experts of 31 bytes and 3 of 40, so 2 * 31 + 2 * 40 = 142.
     {
         const uint64_t odd[7][MAGMA_N_PROJ] = {{10, 10, 11}, {10, 10, 11}, {10, 10, 11}, {10, 10, 11},
                                                {10, 10, 20}, {10, 10, 20}, {10, 10, 20}};
         int32_t odd_table[7 * NE];
         ok = ok && magma_cache_init(&c, 7, NE, NU, odd, UINT64_MAX, odd_table, err, sizeof err) == 0 &&
-             magma_cache_floor(&c) == 163;
+             magma_cache_floor(&c) == 142;
         magma_cache_free(&c);
-        ok = ok && magma_cache_init(&c, 7, NE, NU, odd, 163, odd_table, err, sizeof err) == 0;
+        ok = ok && magma_cache_init(&c, 7, NE, NU, odd, 142, odd_table, err, sizeof err) == 0;
         magma_cache_free(&c);
-        ok = ok && magma_cache_init(&c, 7, NE, NU, odd, 162, odd_table, err, sizeof err) != 0;
+        ok = ok && magma_cache_init(&c, 7, NE, NU, odd, 141, odd_table, err, sizeof err) != 0;
         magma_cache_free(&c);
     }
     // The store's floor on a model of the same shapes, 2 experts a token and so 16 a step, each class
     // keeping the two staging sets' 32 slots it lends a prompt, more than a step's 16 and never
-    // needed with them: with 256 experts a layer, 64 * 33280 / 256 = 8320 of the
+    // needed with them: with 256 experts a layer, 64 slots a class, 64 * 30 + 64 * 40 = 4480 of the
     // total 33280; with 8, a step's 16 cut to the 8 a layer has, sets of 8 and 16 slots a class,
     // past those 8, so the total, 1040.
     magma_model *fm = calloc(1, sizeof *fm);
@@ -733,11 +735,10 @@ static int test_cache(void) {
         ok = ok && magma_experts_floor(fm, 0, &floor8, err, sizeof err) == 0;
         free(fm);
     }
-    ok = ok && fm && floor256 == 8320 && floor8 == 1040 && floor_area == 33280;
-    failed |= report(ok, "expert cache: the floor, 260 bytes, set by the class of one layer (260 accepted, 259 "
-                         "refused), 163 rounded up for a class of 3; the store's keeps the staging sets' slots "
-                         "in every class, 8320 of 33280, and stops at the total, where room for a prompt's "
-                         "area takes it");
+    ok = ok && fm && floor256 == 4480 && floor8 == 1040 && floor_area == 33280;
+    failed |= report(ok, "expert cache: the floor, a step's slots for every class, 140 bytes (139 refused) and 142 for "
+                         "other sizes; the store's keeps the staging sets' slots in every class, 4480 of 33280, and "
+                         "stops at the total, where room for a prompt's area takes it");
     ok = magma_cache_init(&c, NL, NE, NU, bytes, 1040, table, err, sizeof err) == 0;
     if (ok) {
         magma_cache_miss out[NU];
@@ -1213,6 +1214,42 @@ static int test_cache_split(void) {
     return failed;
 }
 
+// Experts held beside the cache, their slot table entries below -1, on test_cache's shapes and budget: layer 2's 0
+// and 1 are never a miss, take no slot, count for no split and keep their entries whatever the cache does.
+static int test_cache_beside(void) {
+    enum { NL = 4, NE = 8, NU = 2 };
+    const uint64_t bytes[NL][MAGMA_N_PROJ] = {{10, 10, 10}, {10, 10, 10}, {10, 10, 20}, {10, 10, 10}};
+    int32_t table[NL * NE], rest[NE], *row = table + 2 * NE;
+    char err[256];
+    magma_cache c;
+    magma_cache_miss out[NE];
+    magma_cache_move moves[NL * NE];
+    uint32_t n_rest = 9, slots[2];
+    int failed = 0, ok = magma_cache_init(&c, NL, NE, NU, bytes, 260, table, err, sizeof err) == 0 && c.cls[1].n_slot == 2;
+    if (ok) {
+        const int32_t both[NU] = {0, 1}, one[NU] = {0, 2}, other[NU] = {3, 1}, all[4] = {0, 1, 2, 4};
+        row[0] = -2, row[1] = -3;
+        ok = magma_cache_step(&c, 2, both, NU, out) == 0 && c.cls[1].n_used == 0 &&
+             magma_cache_step(&c, 2, one, NU, out) == 1 && out[0].expert == 2 && out[0].slot == 0 &&
+             magma_cache_prefetch(&c, 2, other, NU, NU, 0, both, NU, out) == 1 && out[0].expert == 3 && out[0].slot == 1 &&
+             // 4 finds both slots with experts of its own layer: the one left without a slot.
+             magma_cache_admit(&c, 2, all, 4, out, rest, &n_rest) == 0 && n_rest == 1 && rest[0] == 4 &&
+             row[0] == -2 && row[1] == -3 && row[2] == 0 && row[3] == 1 && c.uses[2 * NE] == 0 && c.uses[2 * NE + 1] == 0;
+    }
+    failed |= report(ok, "expert cache: an expert held beside it is no miss and takes no slot, in a step, a guess and a prompt");
+    if (ok) {
+        // Their counts would take two of layer 2's slots at 520 bytes: left out, init's split.
+        uint32_t uses[NL * NE] = {0};
+        uses[2 * NE] = uses[2 * NE + 1] = 10;
+        ok = magma_cache_split(&c, uses, 520, NU, slots) == 0 && slots[0] == 12 && slots[1] == 4 &&
+             magma_cache_resize(&c, 520, NU, moves) == 0 && row[0] == -2 && row[1] == -3 && magma_cache_empty(&c) == 0 &&
+             row[0] == -2 && row[1] == -3 && row[2] == -1 && row[3] == -1;
+    }
+    failed |= report(ok, "expert cache: a split, a resize and an emptying leave the experts held beside it alone");
+    magma_cache_free(&c);
+    return failed;
+}
+
 // The cache at another budget (magma_cache_resize) on test_cache's shapes, 24 experts of 30 bytes
 // in the first class and layer 2's 8 of 40, 12 and 4 slots at 520 bytes: worked by hand, then 2000
 // random steps and budgets against a list of each class's experts kept here, most recent first.
@@ -1258,11 +1295,14 @@ static int test_cache_resize(void) {
     magma_cache_miss out[NE];
     magma_cache_move moves[NL * NE];
     int failed = 0, ok = magma_cache_init(&c, NL, NE, NU, bytes, 520, table, err, sizeof err) == 0;
-    ok = ok && magma_cache_floor_slots(&c, NU) == magma_cache_floor(&c) && magma_cache_floor_slots(&c, 4) == 520 &&
-         magma_cache_class_slots(&c, 1, 520) == 4 && magma_cache_class_slots(&c, 1, 519) == 3 &&
+    // At 259 bytes layer 2's class's share is 1 slot: it takes 2, and the first 5 of the other 179 bytes. 139 are
+    // under the floor.
+    ok = ok && magma_cache_class_slots(&c, 1, 520) == 4 && magma_cache_class_slots(&c, 1, 519) == 3 &&
          magma_cache_class_slots(&c, 0, 520) == 12 && magma_cache_class_slots(&c, 0, 1040) == 24 &&
-         magma_cache_class_slots(&c, 0, 5000) == 24;
-    failed |= report(ok, "expert cache: a budget's slots for a class, and the least budget for some slots in each");
+         magma_cache_class_slots(&c, 0, 5000) == 24 && magma_cache_class_slots(&c, 1, 259) == 2 &&
+         magma_cache_class_slots(&c, 0, 259) == 5 && magma_cache_class_slots(&c, 0, 139) == 0 &&
+         magma_cache_class_slots(&c, 1, 139) == 0;
+    failed |= report(ok, "expert cache: a budget's slots for a class, a step's at least, none under the floor");
     const int32_t *row = table + 2 * NE;
     if (ok) {
         // As in test_cache_lend, s3:3 s0:0 s2:2 s1:1. At 260 bytes layer 2's class keeps 2 of its 4
@@ -1293,7 +1333,7 @@ static int test_cache_resize(void) {
     }
     failed |= report(ok, "expert cache: at a larger budget the new slots are free, the recency order kept");
     if (ok) {
-        // Refused with nothing changed: every expert's budget, a class left 1 slot, fewer slots
+        // Refused with nothing changed: every expert's budget, one under the floor, fewer slots
         // asked than a step's, more than layer 2's class gets; then while slots are lent, and
         // with every expert cached.
         memcpy(before, table, sizeof table);
@@ -4180,21 +4220,24 @@ static int write_file(const char *path, const void *p, size_t n) {
 }
 
 // A model of two blocks' experts and one tensor more, all of [128, 128, 2] in type, F32 or Q4_0, into out;
-// its bytes are multiples of step. Its length.
-static size_t make_exl3_model(uint8_t *out, uint32_t type, int step) {
+// its bytes are multiples of step. With b3, block 1's tensors of experts at 3 bits beside its own after
+// them, by name alone. Its length.
+static size_t make_exl3_model(uint8_t *out, uint32_t type, int step, int b3) {
+    const int n = b3 ? 7 + MAGMA_B3_N : 7;
     const size_t size = type == MAGMA_T_F32 ? 131072 : 18432;
     blob b;
     memset(&b, 0, sizeof b);
     put(&b, "GGUF", 4);
     put_u32(&b, 3);
-    put_u64(&b, 7);
+    put_u64(&b, (uint64_t)n);
     put_u64(&b, 1);
     put_str(&b, "general.architecture");
     put_u32(&b, MAGMA_V_STRING);
     put_str(&b, "test");
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < n; i++) {
         char name[64] = "t";
         if (i < 6) snprintf(name, sizeof name, "blk.%d.%s", i / 3, magma_exl3_suffix[i % 3]);
+        if (i > 6) snprintf(name, sizeof name, "blk.1.%s", magma_b3_suffix[i - 7]);
         put_str(&b, name);
         put_u32(&b, 3);
         put(&b, (const uint64_t[]){EX_DIM, EX_DIM, EX_EXPERTS}, 24);
@@ -4203,8 +4246,8 @@ static size_t make_exl3_model(uint8_t *out, uint32_t type, int step) {
     }
     memcpy(out, b.data, b.len);
     const size_t head = (b.len + 31) / 32 * 32;
-    for (size_t i = head; i < head + 7 * size; i++) out[i] = (uint8_t)(i * (size_t)step);
-    return head + 7 * size;
+    for (size_t i = 0; i < (size_t)n * size; i++) out[head + i] = (uint8_t)(i * (size_t)step);
+    return head + (size_t)n * size;
 }
 
 // Whether the two files hold the same bytes, more than none.
@@ -4278,13 +4321,14 @@ static int ex_products(const char *path, const uint8_t *own_gate, int bits, uint
 // A mix with a folder of EXL3's files: the codes in the kernels' order and the scales as tensors after the
 // model's own, whose products are the format's; every refusal by name.
 static int test_mix_exl3(void) {
-    static uint8_t f[98304], model[4096 + 7 * 131072], donor[4096 + 7 * 18432];
+    static uint8_t f[98304], model[4096 + 7 * 131072], donor[4096 + 7 * 18432], two[4096 + (7 + MAGMA_B3_N) * 131072];
     int failed = 0;
     const char *tmp = getenv("TMPDIR");
-    char dir[1024], in[1100], folder[1100], file[1200], beside[1200], out[1100], again[1110], q4[1100], direct[1100], err[1024] = "";
+    char dir[1024], in[1100], both[1100], folder[1100], file[1200], beside[1200], out[1100], again[1110], q4[1100], direct[1100], err[1024] = "";
     snprintf(dir, sizeof dir, "%s/magma-exl3-XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(dir)) return report(0, "exl3: a temporary directory");
     snprintf(in, sizeof in, "%s/in.gguf", dir);
+    snprintf(both, sizeof both, "%s/both.gguf", dir);
     snprintf(folder, sizeof folder, "%s/exl3", dir);
     snprintf(file, sizeof file, "%s/model.safetensors", folder);
     snprintf(beside, sizeof beside, "%s/._model.safetensors", folder);  // as macOS leaves on other disks
@@ -4292,7 +4336,7 @@ static int test_mix_exl3(void) {
     snprintf(again, sizeof again, "%s/again.gguf", dir);
     snprintf(q4, sizeof q4, "%s/q4.gguf", dir);
     snprintf(direct, sizeof direct, "%s/direct.gguf", dir);
-    const size_t model_len = make_exl3_model(model, MAGMA_T_F32, 7), donor_len = make_exl3_model(donor, MAGMA_T_Q4_0, 11),
+    const size_t model_len = make_exl3_model(model, MAGMA_T_F32, 7, 0), donor_len = make_exl3_model(donor, MAGMA_T_Q4_0, 11, 0),
                  head = model_len - 7 * 131072;
     const size_t len = make_exl3_file(f, 0xCBAC1FEDu, 0, 2, 2);
     FILE *null = fopen("/dev/null", "w");
@@ -4339,6 +4383,25 @@ static int test_mix_exl3(void) {
     if (!ok) printf("  %s\n", err);
     failed |= report(ok, "a mix of a GGUF's experts over EXL3's: the block's scales go, another block's stay");
     unlink(again);
+
+    // From a model whose block 1 has experts at 3 bits too, either donor's experts leave them out: the file is
+    // the one of the model without. Another block's mix keeps them.
+    ok = null && write_file(both, two, make_exl3_model(two, MAGMA_T_F32, 7, 1)) == 0 &&
+         magma_mix(both, q4, "1", again, null, err, sizeof err) == 0 && same_files(direct, again) &&
+         magma_mix_check(both, q4, "1", again, NULL, NULL, err, sizeof err) == 0;
+    unlink(again);
+    ok = ok && magma_mix(both, folder, "1", again, null, err, sizeof err) == 0 && same_files(out, again) &&
+         magma_mix_check(both, folder, "1", again, NULL, NULL, err, sizeof err) == 0;
+    unlink(again);
+    ok = ok && magma_mix(both, q4, "0", again, null, err, sizeof err) == 0 && magma_gguf_open(&g, again, NULL, err, sizeof err) == 0;
+    if (ok) {
+        ok = g.n_tensors == 7 + MAGMA_B3_N && magma_gguf_tensor(&g, "blk.1.ffn_exl3_b3_ids.weight");
+        magma_gguf_close(&g);
+    }
+    if (!ok) printf("  %s\n", err);
+    failed |= report(ok, "a mix over a block with experts at 3 bits beside its own leaves them out, another block's stay");
+    unlink(again);
+    unlink(both);
     unlink(direct);
     unlink(q4);
 
@@ -6694,6 +6757,7 @@ int magma_selftest(void) {
     failed |= test_cache_uses();
     failed |= test_cache_lend();
     failed |= test_cache_split();
+    failed |= test_cache_beside();
     failed |= test_cache_resize();
     failed |= test_cache_empty();
     failed |= test_read_aligned();

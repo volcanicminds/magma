@@ -300,7 +300,7 @@ static inline bool moe_exl3_tile_at(constant ggml_metal_kargs_mul_mm_id & args, 
     if (tile >= (int) tpe[0]) return false;
     t.im = tpe[1 + 3*tile], t.idb = tpe[1 + 3*tile + 1], t.slot = slots[t.im];
     t.nr1 = (short) min(tpe[1 + 3*tile + 2], 32u);
-    return t.slot >= 0 && t.slot < args.ne02;
+    return t.slot != -1 && t.slot < args.ne02;  // below -1: at 3 bits, the kernels of both alone meet them
 }
 
 // Grid: tiles, 128 rows; 8 simdgroups, 4 for the gate's rows and 4 for the up's. moe_exl3_gu over the
@@ -374,3 +374,199 @@ template [[host_name("moe_exl3_mm_gu")]]    kernel moe_exl3_mm_gu_t moe_exl3_mm_
 template [[host_name("moe_exl3_mm_gu3")]]   kernel moe_exl3_mm_gu_t moe_exl3_mm_gu<3>;
 template [[host_name("moe_exl3_mm_down")]]  kernel moe_exl3_mm_down_t moe_exl3_mm_down<2>;
 template [[host_name("moe_exl3_mm_down3")]] kernel moe_exl3_mm_down_t moe_exl3_mm_down<3>;
+
+// ---- a layer at 2 bits with experts at 3 beside the cache (b3.h): a slot below -1 is one of these, at place -2 less
+// it in the pools of their own, its four scales together there
+
+template <short NQ, short OL, bool LIST>
+kernel void moe_exl3_gux(constant magma_kargs_exl3_id & args [[buffer(0)]],
+                        device const uint * wg  [[buffer(1)]],
+                        device const uint * wu  [[buffer(2)]],
+                        device const half * svg [[buffer(3)]],
+                        device const half * svu [[buffer(4)]],
+                        device const half * sud [[buffer(5)]],
+                        device const float * x  [[buffer(6)]],
+                        device const int32_t * slots [[buffer(7)]],
+                        device float * y        [[buffer(8)]],
+                        device const int32_t * ids   [[buffer(9)]],
+                        device const magma_moe_run * runs [[buffer(10)]],
+                        device const uint * wg3 [[buffer(11)]],
+                        device const uint * wu3 [[buffer(12)]],
+                        device const half * s3  [[buffer(13)]],
+                        threadgroup float * park [[threadgroup(0)]],
+                        uint2 tg [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]],
+                        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const moe_exl3_job<NQ> j = moe_exl3_take<NQ, LIST>(args, ids, runs, slots, tg.y);
+    device const float * xs[NQ];
+    FOR_UNROLL (short q = 0; q < NQ; q++) xs[q] = x + (uint64_t) (j.at[q]/args.n_used)*args.ncols;
+    if (j.slot >= 0) {
+        const uint64_t at = (uint64_t) j.slot*args.words + (uint64_t) (tg.x*8 + sgitg)*args.ncols;
+        moe_exl3_sums<2, NQ, OL>(wg + at, args.ncols/16, xs, park + 16*sgitg, tiisg);
+        moe_exl3_sums<2, NQ, OL>(wu + at, args.ncols/16, xs, park + 128*NQ + 16*sgitg, tiisg);
+    } else if (j.slot < -1) {
+        const uint64_t at = (uint64_t) (-2 - j.slot)*(args.words*3/2) + (uint64_t) (tg.x*8 + sgitg)*(args.ncols*3/2);
+        moe_exl3_sums<3, NQ, OL>(wg3 + at, args.ncols/16, xs, park + 16*sgitg, tiisg);
+        moe_exl3_sums<3, NQ, OL>(wu3 + at, args.ncols/16, xs, park + 128*NQ + 16*sgitg, tiisg);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg >= j.n) return;
+    const uint i = tg.x*128 + 4*tiisg;
+    float g[4] = {0.f, 0.f, 0.f, 0.f};
+    if (j.slot != -1) {
+        float u[4];
+        threadgroup const float * p = park + 128*sgitg + 4*tiisg;
+        FOR_UNROLL (short k = 0; k < 4; k++) g[k] = p[k], u[k] = p[128*NQ + k];
+        exl3_had(g, tiisg);
+        exl3_had(u, tiisg);
+        // An expert at 3 bits has its scales beside its codes, in rows of gate out, up out, down in and down out.
+        const bool hi = j.slot < -1;
+        device const half * at3 = s3 + (uint) (hi ? -2 - j.slot : 0)*(3*args.nrows + args.ncols) + i;
+        const uint s = j.expert*args.nrows + i;
+        device const half * sg = hi ? at3 : svg + s, * su = hi ? at3 + args.nrows : svu + s,
+                          * sd = hi ? at3 + 2*args.nrows : sud + s;
+        FOR_UNROLL (short k = 0; k < 4; k++) g[k] = moe_exl3_silu(g[k]*sg[k])*(u[k]*su[k])*sd[k];
+        exl3_had(g, tiisg);
+    }
+    device float * d = y + (uint64_t) j.at[min((short) sgitg, (short) (NQ - 1))]*args.nrows + i;
+    FOR_UNROLL (short k = 0; k < 4; k++) d[k] = g[k];
+}
+
+template <short NQ, short OL, bool LIST>
+kernel void moe_exl3_downx(constant magma_kargs_exl3_id & args [[buffer(0)]],
+                          device const uint * w   [[buffer(1)]],
+                          device const half * svd [[buffer(2)]],
+                          device const float * x  [[buffer(3)]],
+                          device const int32_t * slots [[buffer(4)]],
+                          device float * y        [[buffer(5)]],
+                          device const int32_t * ids   [[buffer(6)]],
+                          device const magma_moe_run * runs [[buffer(7)]],
+                          device const uint * w3  [[buffer(8)]],
+                          device const half * s3  [[buffer(9)]],
+                          threadgroup float * park [[threadgroup(0)]],
+                          uint2 tg [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]],
+                          ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const moe_exl3_job<NQ> j = moe_exl3_take<NQ, LIST>(args, ids, runs, slots, tg.y);
+    device const float * xs[NQ];
+    FOR_UNROLL (short q = 0; q < NQ; q++) xs[q] = x + (uint64_t) j.at[q]*args.ncols;
+    if (j.slot >= 0)
+        moe_exl3_sums<2, NQ, OL>(w + (uint64_t) j.slot*args.words + (uint64_t) (tg.x*8 + sgitg)*args.ncols,
+                                 args.ncols/16, xs, park + 16*sgitg, tiisg);
+    else if (j.slot < -1)
+        moe_exl3_sums<3, NQ, OL>(w3 + (uint64_t) (-2 - j.slot)*(args.words*3/2) +
+                                     (uint64_t) (tg.x*8 + sgitg)*(args.ncols*3/2),
+                                 args.ncols/16, xs, park + 16*sgitg, tiisg);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg >= j.n) return;
+    const uint i = tg.x*128 + 4*tiisg;
+    float v[4] = {0.f, 0.f, 0.f, 0.f};
+    if (j.slot != -1) {
+        FOR_UNROLL (short k = 0; k < 4; k++) v[k] = park[128*sgitg + 4*tiisg + k];
+        exl3_had(v, tiisg);
+        device const half * sd = j.slot < -1 ? s3 + (uint) (-2 - j.slot)*(3*args.ncols + args.nrows) + 3*args.ncols + i
+                                             : svd + (uint) j.expert*args.nrows + i;
+        FOR_UNROLL (short k = 0; k < 4; k++) v[k] *= sd[k];
+    }
+    device float * d = y + (uint64_t) j.at[min((short) sgitg, (short) (NQ - 1))]*args.nrows + i;
+    FOR_UNROLL (short k = 0; k < 4; k++) d[k] = v[k];
+}
+
+typedef decltype(moe_exl3_gux<1, 4, false>) moe_exl3_gux_t;
+typedef decltype(moe_exl3_downx<1, 4, false>) moe_exl3_downx_t;
+#define MOE_EXL3X(name, nq, ol, list)                                                                 \
+    template [[host_name("moe_exl3_gux_" name)]] kernel moe_exl3_gux_t moe_exl3_gux<nq, ol, list>;    \
+    template [[host_name("moe_exl3_downx_" name)]] kernel moe_exl3_downx_t moe_exl3_downx<nq, ol, list>;
+MOE_EXL3X("1", 1, 4, false)
+MOE_EXL3X("r1", 1, 4, true)
+MOE_EXL3X("r2", 2, 4, true)
+MOE_EXL3X("r3", 3, 4, true)
+MOE_EXL3X("r4", 4, 4, true)
+MOE_EXL3X("r6", 6, 2, true)
+MOE_EXL3X("r8", 8, 2, true)
+
+kernel void moe_exl3_mm_gux(constant ggml_metal_kargs_mul_mm_id & args [[buffer(0)]],
+                           device const uint * wg  [[buffer(1)]],
+                           device const uint * wu  [[buffer(2)]],
+                           device const half * svg [[buffer(3)]],
+                           device const half * svu [[buffer(4)]],
+                           device const half * sud [[buffer(5)]],
+                           device const char * src1     [[buffer(6)]],
+                           device const uint32_t * tpe  [[buffer(7)]],
+                           device const int32_t * hids  [[buffer(8)]],
+                           device const int32_t * slots [[buffer(9)]],
+                           device half * dst       [[buffer(10)]],
+                           device const uint * wg3 [[buffer(11)]],
+                           device const uint * wu3 [[buffer(12)]],
+                           device const half * s3  [[buffer(13)]],
+                           threadgroup half * shmem [[threadgroup(0)]],
+                           uint2 tg [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]],
+                           ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    moe_exl3_tile t;
+    if (!moe_exl3_tile_at(args, tpe, slots, tg.x, t)) return;
+    const short q = sgitg/2, up = sgitg & 1;
+    const int r0 = tg.y*128;
+    const uint64_t row = (uint64_t) (r0/16 + 2*q + (tiisg >> 4))*args.ne00;
+    device const int32_t * ent = hids + t.idb;
+    if (t.slot >= 0)
+        moe_exl3_mm<2>(args, (up ? wu : wg) + (uint64_t) t.slot*(args.nb02/4) + row, src1, ent, t.nr1,
+                       shmem + sgitg*32*MM_GU_LD, shmem + up*32*128 + 32*q, tiisg);
+    else
+        moe_exl3_mm<3>(args, (up ? wu3 : wg3) + (uint64_t) (-2 - t.slot)*(args.nb02/4*3/2) + row*3/2, src1, ent, t.nr1,
+                       shmem + sgitg*32*MM_GU_LD, shmem + up*32*128 + 32*q, tiisg);
+    const int s = t.im*args.ne0 + r0 + 4*tiisg;
+    half4 sg, su, sd;
+    if (t.slot >= 0) {
+        sg = *(device const half4 *) (svg + s), su = *(device const half4 *) (svu + s);
+        sd = *(device const half4 *) (sud + s);
+    } else {
+        device const half * at3 = s3 + (uint) (-2 - t.slot)*(3*args.ne0 + args.ne00) + r0 + 4*tiisg;
+        sg = *(device const half4 *) at3, su = *(device const half4 *) (at3 + args.ne0);
+        sd = *(device const half4 *) (at3 + 2*args.ne0);
+    }
+    for (short e = sgitg; e < t.nr1; e += 8) {
+        float g[4], u[4];
+        FOR_UNROLL (short k = 0; k < 4; k++) {
+            g[k] = shmem[e*128 + 4*tiisg + k];
+            u[k] = shmem[(32 + e)*128 + 4*tiisg + k];
+        }
+        exl3_had(g, tiisg);
+        exl3_had(u, tiisg);
+        FOR_UNROLL (short k = 0; k < 4; k++) g[k] = moe_exl3_silu(g[k]*sg[k])*(u[k]*su[k])*sd[k];
+        exl3_had(g, tiisg);
+        *(device half4 *) (dst + (uint64_t) ent[e]*args.ne0 + r0 + 4*tiisg) = half4(g[0], g[1], g[2], g[3]);
+    }
+}
+
+kernel void moe_exl3_mm_downx(constant ggml_metal_kargs_mul_mm_id & args [[buffer(0)]],
+                             device const uint * w   [[buffer(1)]],
+                             device const half * svd [[buffer(2)]],
+                             device const char * src1     [[buffer(3)]],
+                             device const uint32_t * tpe  [[buffer(4)]],
+                             device const int32_t * hids  [[buffer(5)]],
+                             device const int32_t * slots [[buffer(6)]],
+                             device float * dst      [[buffer(7)]],
+                             device const uint * w3  [[buffer(8)]],
+                             device const half * s3  [[buffer(9)]],
+                             threadgroup float * park [[threadgroup(0)]],
+                             uint2 tg [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]],
+                             ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    moe_exl3_tile t;
+    if (!moe_exl3_tile_at(args, tpe, slots, tg.x, t)) return;
+    const int r0 = tg.y*128;
+    const uint64_t row = (uint64_t) (r0/16 + 2*sgitg + (tiisg >> 4))*args.ne00;
+    device const int32_t * ent = hids + t.idb;
+    if (t.slot >= 0)
+        moe_exl3_mm<2>(args, w + (uint64_t) t.slot*(args.nb02/4) + row, src1, ent, t.nr1,
+                       (threadgroup half *) park + sgitg*32*MM_GU_LD, park + 32*sgitg, tiisg);
+    else
+        moe_exl3_mm<3>(args, w3 + (uint64_t) (-2 - t.slot)*(args.nb02/4*3/2) + row*3/2, src1, ent, t.nr1,
+                       (threadgroup half *) park + sgitg*32*MM_GU_LD, park + 32*sgitg, tiisg);
+    const half4 sv = *(device const half4 *) (t.slot >= 0 ? svd + t.im*args.ne0 + r0 + 4*tiisg
+        : s3 + (uint) (-2 - t.slot)*(3*args.ne00 + args.ne0) + 3*args.ne00 + r0 + 4*tiisg);
+    for (short e = sgitg; e < t.nr1; e += 4) {
+        float v[4];
+        FOR_UNROLL (short k = 0; k < 4; k++) v[k] = park[e*128 + 4*tiisg + k];
+        exl3_had(v, tiisg);
+        *(device float4 *) (dst + (uint64_t) ent[e]*args.ne0 + r0 + 4*tiisg) = float4(v[0], v[1], v[2], v[3])*float4(sv);
+    }
+}
+

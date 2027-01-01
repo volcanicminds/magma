@@ -349,7 +349,7 @@ magma_refgpu *magma_refgpu_new(magma_ref *r, const magma_model *m, const magma_r
     if (magma_profile_use(g->gpu, profile_path, MAGMA_FILL_CHUNK, &prof, &fill_threads, err, err_len) != 0) goto fail;
     if (magma_weights_map(&g->w, g->gpu, m, err, err_len) != 0) goto fail;
     g->mapped = 1;
-    if (!(g->x = magma_experts_new(g->gpu, m, UINT64_MAX, fill_threads, err, err_len))) goto fail;
+    if (!(g->x = magma_experts_new(g->gpu, m, UINT64_MAX, 0, fill_threads, err, err_len))) goto fail;
     g->fwd = magma_fwd_new(g->gpu, m, &g->w, g->x, magma_ref_n_ctx(r), 0, 0, err, err_len);
     if (!g->fwd) goto fail;
     int ok = (g->in = magma_buf_new(g->gpu, bytes)) != NULL;

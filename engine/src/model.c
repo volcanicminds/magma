@@ -115,6 +115,28 @@ static void need_experts(binder *b, magma_layer *L, int il, const magma_hparams 
     }
 }
 
+// The experts a layer of EXL3's at 2 bits keeps at 3 as well: every tensor of theirs, or none.
+static void want_b3(binder *b, magma_layer *L, int il, const magma_hparams *hp) {
+    const magma_gguf *g = &b->m->gguf;
+    for (int k = 0; k < MAGMA_B3_N; k++) {
+        char name[96];
+        snprintf(name, sizeof name, "blk.%d.%s", il, magma_b3_suffix[k]);
+        const magma_tensor *t = magma_gguf_tensor(g, name);
+        if (!t && k == MAGMA_B3_IDS) return;
+        const uint64_t n = !t ? 0 : k == MAGMA_B3_IDS ? t->ne[1] : L->b3[MAGMA_B3_IDS]->ne[1], e = hp->n_embd, f = hp->n_ff_exp;
+        const uint64_t ne[MAGMA_B3_N][3] = {{2, n, 1}, {e, f, n}, {e, f, n}, {f, e, n}, {3 * f + e, n, 1}};
+        const uint32_t type = k == MAGMA_B3_IDS ? MAGMA_T_I32 : k == MAGMA_B3_SCALES ? MAGMA_T_F16 : MAGMA_T_EXL3_3;
+        if (!t || t->type != type || !n || n > hp->n_expert || memcmp(t->ne, ne[k], sizeof ne[k]) != 0 ||
+            L->exps[MAGMA_PROJ_GATE]->type != MAGMA_T_EXL3) {
+            magma_errf(b->err, b->err_len, "%s: missing, of another type or shape, or beside experts not at 2 bits", name);
+            b->failed = 1;
+            return;
+        }
+        L->b3[k] = t;
+        b->used[t - g->tensors] = 4;  // read into memory of their own (b3.h), not bound
+    }
+}
+
 // A tensor the CPU decodes (magma_dequant), kept out of the GPU's buffers (used 2, see bind_model).
 static const magma_tensor *need_cpu(binder *b, int il, const char *suffix, uint32_t n_dims, uint64_t ne0, uint64_t ne1) {
     const magma_tensor *t = need_as(b, il, suffix, n_dims, ne0, ne1, 1, magma_dequant_ok);
@@ -516,6 +538,7 @@ static int bind_model(magma_model *m, char *err, size_t err_len) {
         }
         L->router = need(&b, i, "ffn_gate_inp.weight", 2, E, X, 1);
         need_experts(&b, L, i, hp);
+        if (!b.failed) want_b3(&b, L, i, hp);
         L->shexp_gate_inp = need(&b, i, "ffn_gate_inp_shexp.weight", 1, E, 1, 1);
         L->shexp[MAGMA_PROJ_GATE] = need(&b, i, "ffn_gate_shexp.weight", 2, E, hp->n_ff_shexp, 1);
         L->shexp[MAGMA_PROJ_UP] = need(&b, i, "ffn_up_shexp.weight", 2, E, hp->n_ff_shexp, 1);

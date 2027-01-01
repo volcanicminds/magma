@@ -226,6 +226,10 @@ static void print_model(const char *path, const magma_model *m) {
     for (int s = 0; s < ns; s++)
         printf("%s %s %llu bytes in %u projections", s ? "," : "", slices[s].type, (unsigned long long)slices[s].bytes,
                slices[s].n);
+    const uint32_t n_b3 = magma_b3_count(m);
+    if (n_b3)
+        printf("; %u of them at 3 bits too, %.3f GB, the best held beside the expert cache", n_b3,
+               magma_b3_bytes(m, n_b3) / 1e9);
     uint64_t bound = 0, cpu = 0;
     for (uint32_t i = 0; i < m->n_bound; i++) bound += m->bound[i]->size;
     for (uint32_t i = 0; i < m->n_cpu; i++) cpu += m->cpu[i]->size;
@@ -911,15 +915,20 @@ static int engine_budget(engine *e, const char *path, const magma_profile *prof,
     // later: the bytes the KV cache still grows by, the expert cache's until then.
     uint64_t later = kv - magma_fwd_kv_bytes(e->f, magma_fwd_kv_room(e->f)), fwd = magma_fwd_bytes(e->f),
              fixed = weights + fwd + drafter + screen + overhead;
-    char drafter_part[48] = "", screen_part[48] = "";
+    char drafter_part[48] = "", screen_part[48] = "", b3_part[64] = "";
     if (e->df) snprintf(drafter_part, sizeof drafter_part, ", drafter %.2f", drafter / 1e9);
     if (e->screen) snprintf(screen_part, sizeof screen_part, ", output head's codes %.2f", screen / 1e9);
     uint64_t cache_floor;
     if (magma_experts_floor(&e->m, lend, &cache_floor, err, err_len) != 0) return -1;
     magma_budget b;
-    if (magma_budget_plan(&budget_opt, prof, c, e->free_percent, fixed + later, experts, cache_floor, lend, &b, err,
-                          err_len) != 0)
+    // The experts at 3 bits beside the cache, where the file has them: memory no conversation takes back.
+    uint32_t n_b3;
+    uint64_t b3;
+    if (magma_b3_budget(&e->m, &budget_opt, prof, c, e->free_percent, fixed, later, experts, cache_floor, lend, &b, &n_b3,
+                      &b3, err, err_len) != 0)
         return -1;
+    fixed += b3;
+    if (n_b3) snprintf(b3_part, sizeof b3_part, ", %u experts at 3 bits %.2f", n_b3, b3 / 1e9);
     if (b.all && later) {  // every expert fits beside the whole context: nothing to gain by growing
         if (magma_fwd_kv_resize(e->f, n_ctx, err, err_len) != 0) return -1;
         fwd += later;
@@ -937,10 +946,11 @@ static int engine_budget(engine *e, const char *path, const magma_profile *prof,
                  b.all ? " with the prompt's scratch of %.2f" : "; the prompt's scratch of %.2f GB lent by the cache",
                  lend / 1e9);
     fprintf(stderr, "memory: %s budget %.2f GB%s; fixed part %.2f GB (weights but the routed experts %.2f, forward "
-            "%.2f%s%s%s, GPU overhead %.2f with a margin of %.2f for its spread%s); expert cache %.2f GB of %.2f GB%s%s",
+            "%.2f%s%s%s%s, GPU overhead %.2f with a margin of %.2f for its spread%s); expert cache %.2f GB of %.2f GB%s%s",
             budget_mode_name(budget_opt.mode), b.budget / 1e9, b.capped ? " (lowered to Metal's working set)" : "",
             (fixed + b.held) / 1e9, weights / 1e9, (fwd + b.held) / 1e9, b.all ? lend_part : "", drafter_part,
-            screen_part, overhead / 1e9, MAGMA_OVERHEAD_SPREAD / 1e9, c ? "" : ", a default as this model's is unmeasured",
+            screen_part, b3_part, overhead / 1e9, MAGMA_OVERHEAD_SPREAD / 1e9,
+            c ? "" : ", a default as this model's is unmeasured",
             cache / 1e9, experts / 1e9, b.all ? ", every expert" : "", b.all ? "" : lend_part);
     if (later)
         fprintf(stderr, "; room for %u positions now and for up to %u as the conversation grows, %.2f GB more of KV "
@@ -965,7 +975,7 @@ static int engine_budget(engine *e, const char *path, const magma_profile *prof,
                 "unknown and the cache of %.2f GB streams the rest from the SSD; magma recommend measures it\n",
                 cache / 1e9);
     // At or above the experts' total the cache holds them all; below it, its slots fit the budget.
-    if (!(e->x = magma_experts_new(e->gpu, &e->m, b.all ? UINT64_MAX : cache, fill_threads, err, err_len)))
+    if (!(e->x = magma_experts_new(e->gpu, &e->m, b.all ? UINT64_MAX : cache, n_b3, fill_threads, err, err_len)))
         return -1;
     const magma_cache *oc = magma_experts_cache(e->x);
     uint64_t bytes;
@@ -5239,7 +5249,7 @@ static int cmd_load(const char *path) {
                    "differs in %zu\n", failed ? "FAIL" : "ok", n_probes, bad, planted);
             printf("time: parse and bind %.2f s, wrap %.2f s, first GPU pass over all buffers %.2f s\n", t1 - t0,
                    t2 - t1, t3 - t2);
-            if (!(x = magma_experts_new(gpu, &m, UINT64_MAX, fill_threads, err, sizeof err))) {
+            if (!(x = magma_experts_new(gpu, &m, UINT64_MAX, 0, fill_threads, err, sizeof err))) {
                 fprintf(stderr, "%s\n", err);
                 failed = 1;
             } else if (probe_experts(gpu, &m, x, &n_probes, &bad, &planted, err, sizeof err) != 0) {
@@ -5411,7 +5421,7 @@ static int simulate_cache(const magma_model *m, uint64_t budget, uint32_t respli
     char err[512];
     const uint32_t nu = m->hp.n_expert_used;
     memset(r, 0, sizeof *r);
-    if (magma_cache_init_model(c, m, budget, table, err, sizeof err) != 0) {
+    if (magma_cache_init_model(c, m, 0, budget, table, err, sizeof err) != 0) {
         fprintf(stderr, "%s\n", err);
         return -1;
     }
@@ -6256,7 +6266,8 @@ static void serve_keep(void *ctx) {
     engine *e = ctx;
     char err[512], at[16], line[256] = "";
     size_t used = 0;
-    const int woke = e->x ? magma_experts_wake(e->x) : 0;
+    const int woke = e->x ? magma_experts_wake(e->x, err, sizeof err) : 0;
+    if (woke < 0) fprintf(stderr, "warning: keep warm: %s; the experts at 3 bits are read at 2\n", err);
     if (woke) used += (size_t)snprintf(line + used, sizeof line - used, "; awake, the expert cache empty");
     const double t0 = now();
     const int64_t weights = magma_weights_hold(&e->w, 1, err, sizeof err);

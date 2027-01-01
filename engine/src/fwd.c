@@ -882,7 +882,7 @@ static void *stream_service(void *arg) {
                 if (n_miss > 0) {
                     for (int i = 0; i < n_miss; i++) masked[miss[i].expert] = -1;
                     for (uint32_t i = 0; i < n_tok * nu; i++)
-                        if (masked[seen[i]] < 0)
+                        if (masked[seen[i]] == -1)
                             entry[n_late++] = (magma_moe_run){.expert = seen[i], .n = 1, .at = {(int32_t)i}};
                 }
                 head->first[0] = 0;
@@ -3434,7 +3434,10 @@ static int is_exl3(const magma_fwd *f, uint32_t il) { return magma_layer_at(f->m
 static magma_k_exl3 exl3_of(const magma_fwd *f, uint32_t il, const expert_src *s) {
     const magma_hparams *hp = &f->m->hp;
     const magma_arg *scale = f->ff[il].exl3;
+    magma_arg three[MAGMA_B3_POOLS] = {{0}};
+    if (f->x) magma_experts_b3(f->x, il, three);
     return (magma_k_exl3){
+        .three = {three[0], three[1], three[2], three[3]},
         .bits = magma_exl3_bits(magma_layer_at(f->m, il)->exps[MAGMA_PROJ_GATE]->type),
         .n_embd = hp->n_embd,
         .n_ff = hp->n_ff_exp,
@@ -4840,6 +4843,9 @@ static int prompt_admit(magma_fwd *f, magma_batch **b, uint32_t il, const prompt
     f->pt.admitted += (uint32_t)n_admit;
     prompt_guess(f, il, n_rest, n_tok);
     E->n_miss = magma_experts_stage_join(f->x, il, guess_set, f->rest, n_rest);
+    // With every slot lent to the staging the cached pass still serves the experts held at 3 bits.
+    magma_arg three[MAGMA_B3_POOLS];
+    if (!E->n_slot && magma_experts_b3(f->x, il, three)) E->n_slot = magma_experts_pool_slots(f->x, il);
     if (n_tok < f->take)
         for (uint32_t i = 0; i < n_uni; i++)
             f->seen[f->uni[i]] = (uint32_t)((uint64_t)f->seen[f->uni[i]] * f->take / n_tok);

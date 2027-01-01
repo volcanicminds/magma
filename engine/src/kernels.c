@@ -3109,6 +3109,8 @@ int magma_k_exl3_in(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, int h
 
 // The kernels of a decode step by bits, 2 and 3, and by product: one token's, then a class of runs' each.
 #define EXL3_STEP(k) {k "_1", k "_r1", k "_r2", k "_r3", k "_r4", k "_r6", k "_r8"}
+// A layer at 2 bits with experts at 3 beside it (three).
+static const char *const exl3_mixed[2][1 + MAGMA_MOE_CLASSES] = {EXL3_STEP("moe_exl3_gux"), EXL3_STEP("moe_exl3_downx")};
 static const char *const exl3_kernel[2][2][1 + MAGMA_MOE_CLASSES] = {
     {EXL3_STEP("moe_exl3_gu"), EXL3_STEP("moe_exl3_down")}, {EXL3_STEP("moe_exl3_gu3"), EXL3_STEP("moe_exl3_down3")}};
 
@@ -3126,7 +3128,7 @@ static int exl3_step(magma_batch *b, const magma_k_exl3 *m, int down, uint32_t n
         const magma_arg grid = {runs.buf, runs.offset + offsetof(magma_moe_runs, grid) +
                                               (down * MAGMA_MOE_CLASSES + c) * 3 * sizeof(uint32_t)};
         const magma_dispatch d = {
-            .kernel = exl3_kernel[m->bits - 2][down][n_tok == 1 ? 0 : 1 + c],
+            .kernel = (m->three[0].buf ? exl3_mixed[down] : exl3_kernel[m->bits - 2][down])[n_tok == 1 ? 0 : 1 + c],
             .consts = &args,
             .consts_len = sizeof args,
             .args = bufs,
@@ -3159,9 +3161,12 @@ int magma_k_exl3_step(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, mag
     // One token's kernels read its ids; the others the list, whose head stands in the ids' place.
     const magma_arg list = n_tok == 1 ? ids : runs,
                     entries = n_tok == 1 ? ids : (magma_arg){runs.buf, runs.offset + sizeof(magma_moe_runs)};
-    const magma_arg gu[] = {m->gate, m->up, m->sv_gate, m->sv_up, m->su_down, xr, m->slots, g, list, entries};
-    const magma_arg down[] = {m->down, m->sv_down, g, m->slots, y, list, entries};
-    return exl3_step(b, m, 0, n_tok, gu, 10, runs, err, err_len) || exl3_step(b, m, 1, n_tok, down, 7, runs, err, err_len)
+    const magma_arg gu[] = {m->gate, m->up, m->sv_gate, m->sv_up, m->su_down, xr, m->slots, g, list, entries,
+                            m->three[0], m->three[1], m->three[3]};
+    const magma_arg down[] = {m->down, m->sv_down, g, m->slots, y, list, entries, m->three[2], m->three[3]};
+    const uint32_t mix = m->three[0].buf != NULL;
+    return exl3_step(b, m, 0, n_tok, gu, 10 + 3 * mix, runs, err, err_len) ||
+                   exl3_step(b, m, 1, n_tok, down, 7 + 2 * mix, runs, err, err_len)
                ? -1
                : 0;
 }
@@ -3226,13 +3231,15 @@ int magma_k_exl3_prompt(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, m
         .ne0 = (int32_t)m->n_ff,
         .ne1 = (int32_t)m->n_used,
     };
-    const magma_arg gu[] = {m->gate, m->up, m->sv_gate, m->sv_up, m->su_down, xr, scratch, entries, m->slots, g};
+    const magma_arg gu[] = {m->gate, m->up, m->sv_gate, m->sv_up, m->su_down, xr, scratch, entries, m->slots, g,
+                            m->three[0], m->three[1], m->three[3]};
+    const uint32_t mix = m->three[0].buf != NULL;
     const magma_dispatch d_gu = {
-        .kernel = m->bits == 3 ? "moe_exl3_mm_gu3" : "moe_exl3_mm_gu",
+        .kernel = mix ? "moe_exl3_mm_gux" : m->bits == 3 ? "moe_exl3_mm_gu3" : "moe_exl3_mm_gu",
         .consts = &args,
         .consts_len = sizeof args,
         .args = gu,
-        .n_args = 10,
+        .n_args = 10 + 3 * mix,
         .grid = {tiles, m->n_ff / MAGMA_EXL3_ROWS, 1},
         .group = {32, 8, 1},
         .shmem = 8 * 32 * 40 * sizeof(uint16_t),  // MM_GU_LD halves a stage row; the 64 by 128 sums fit
@@ -3241,13 +3248,13 @@ int magma_k_exl3_prompt(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, m
     args.ne00 = (int32_t)m->n_ff, args.ne0 = (int32_t)m->n_embd;
     args.ne11 = (int32_t)m->n_used;
     args.nb11 = m->n_ff * sizeof(uint16_t), args.nb12 = args.nb11 * m->n_used;
-    const magma_arg down[] = {m->down, m->sv_down, g, scratch, entries, m->slots, y};
+    const magma_arg down[] = {m->down, m->sv_down, g, scratch, entries, m->slots, y, m->three[2], m->three[3]};
     const magma_dispatch d_down = {
-        .kernel = m->bits == 3 ? "moe_exl3_mm_down3" : "moe_exl3_mm_down",
+        .kernel = mix ? "moe_exl3_mm_downx" : m->bits == 3 ? "moe_exl3_mm_down3" : "moe_exl3_mm_down",
         .consts = &args,
         .consts_len = sizeof args,
         .args = down,
-        .n_args = 7,
+        .n_args = 7 + 2 * mix,
         .grid = {tiles, m->n_embd / MAGMA_EXL3_ROWS, 1},
         .group = {32, 4, 1},
         .shmem = 32 * MAGMA_EXL3_ROWS * sizeof(float),  // the sums, over the stages

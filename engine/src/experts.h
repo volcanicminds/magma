@@ -8,6 +8,7 @@
 #ifndef MAGMA_EXPERTS_H
 #define MAGMA_EXPERTS_H
 
+#include "b3.h"
 #include "cache.h"
 #include "gpu.h"
 #include "model.h"
@@ -41,12 +42,14 @@ int magma_read_aligned(int fd, uint8_t *dst, uint64_t len, uint64_t off, uint8_t
 // A cache of `budget` bytes of experts; at or above their total it holds every expert, all read
 // here on fill_threads threads (1 to MAGMA_PROFILE_MAX_THREADS); below, it starts empty and
 // magma_experts_load reads the experts as they are routed to. m must be opened from
-// a file (magma_model_open) and outlive the cache. NULL with the reason in err.
-magma_experts *magma_experts_new(magma_gpu *gpu, const magma_model *m, uint64_t budget, uint32_t fill_threads, char *err,
-                             size_t err_len);
+// a file (magma_model_open) and outlive the cache. n_b3 above 0 also holds the n_b3 best of the
+// experts the file keeps at 3 bits (b3.h), in memory past the budget: their slot table entries are
+// below -1, so the cache never reads or evicts them. NULL with the reason in err.
+magma_experts *magma_experts_new(magma_gpu *gpu, const magma_model *m, uint64_t budget, uint32_t n_b3,
+                             uint32_t fill_threads, char *err, size_t err_len);
 // The smallest budget under the experts' total that magma_experts_new accepts for m:
 // one whose every class keeps a step's slots or the staging sets' own, the more of the two, which
-// it lends each batched prompt (magma_cache_floor_slots; no step runs while they are lent), and
+// it lends each batched prompt (magma_cache_floor; no step runs while they are lent), and
 // with area above 0 room to lend each prompt an area of area bytes (magma_experts_keep_area); the
 // experts' total when that is above it. 0, or -1 with the reason in err.
 int magma_experts_floor(const magma_model *m, uint64_t area, uint64_t *floor, char *err, size_t err_len);
@@ -57,6 +60,8 @@ const magma_cache *magma_experts_cache(const magma_experts *x);
 magma_arg magma_experts_pool(const magma_experts *x, uint32_t il, int proj);
 uint32_t magma_experts_slots(const magma_experts *x, uint32_t il);
 magma_arg magma_experts_table(const magma_experts *x, uint32_t il);
+// Layer il's pools of its experts held at 3 bits, as magma_b3_pools gives them; 0 with none.
+int magma_experts_b3(const magma_experts *x, uint32_t il, magma_arg pool[MAGMA_B3_POOLS]);
 // The reads magma_experts_new made: bytes and seconds.
 void magma_experts_fill_stats(const magma_experts *x, uint64_t *bytes, double *seconds);
 
@@ -156,12 +161,14 @@ void magma_experts_resize_range(const magma_experts *x, uint64_t *least, uint64_
 // of them reaches the swap; no GPU work may run during it. It returns the bytes given back, 0 with a
 // cache that holds every expert or slots lent, -1 with the reason in err (a failed rest refuses every
 // later call, as in magma_experts_load). A rested cache refuses the lock until magma_experts_wake,
-// which reads nothing: the next prompt's misses fill the slots, and locking them before Metal has
-// wired them for a run costs about 0.45 s a GB against 0.04 after.
-// The wake returns 1 if the cache was rested, else 0.
+// which reads nothing of the cache: the next prompt's misses fill the slots, and locking them before
+// Metal has wired them for a run costs about 0.45 s a GB against 0.04 after. The experts at 3 bits
+// are locked and given back with the cache, and the wake reads them again.
+// The wake returns 1 if the cache was rested, else 0; -1 with the reason in err when it was and the
+// experts at 3 bits could not be read: the cache then reads them at 2 as the others.
 int64_t magma_experts_hold(magma_experts *x, int on, char *err, size_t err_len);
 int64_t magma_experts_rest(magma_experts *x, char *err, size_t err_len);
-int magma_experts_wake(magma_experts *x);
+int magma_experts_wake(magma_experts *x, char *err, size_t err_len);
 // Fills the free slots from a use profile's counts (magma_cache.uses of an earlier
 // start, [n_layer][n_expert]), the experts magma_cache_pick names, most used first, each at the
 // least recent end of its class's list, so the most used end up the most recent. Read a window of

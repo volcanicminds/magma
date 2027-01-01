@@ -125,15 +125,17 @@ typedef struct {
 // not fit in err.
 static int plan_ctx(const wplan *p, const magma_model *m, const magma_budget_opt *o, uint32_t ctx, int kv, int mtp,
                     magma_budget *b, char *err, size_t err_len) {
-    uint64_t weights, fwd, lend, floor;
+    uint64_t weights, fwd, lend, floor, b3;
+    uint32_t n_b3;
     const int q8 = kv >= 0 ? kv : magma_fwd_kv_q8_default(&m->hp, ctx);
     if (magma_weights_plan_bytes(m, p->prof.gpu_max_buffer_bytes, &weights, err, err_len) != 0 ||
         magma_fwd_plan_bytes(m, ctx, q8, mtp ? MAGMA_FWD_MTP_STEP : 0, mtp, p->ahead_fit, 1, 0, &fwd, &lend, err,
                              err_len) != 0 ||
         magma_experts_floor(m, lend, &floor, err, err_len) != 0)
         return -1;
-    return magma_budget_plan(o, &p->prof, p->c, p->free_percent, weights + fwd + magma_budget_overhead(p->c),
-                             magma_expert_total(m), floor, lend, b, err, err_len);
+    // The whole context's KV cache: an open whose cache grows into it may hold more experts at 3 bits.
+    return magma_b3_budget(m, o, &p->prof, p->c, p->free_percent, weights + fwd + magma_budget_overhead(p->c), 0,
+                         magma_expert_total(m), floor, lend, b, &n_b3, &b3, err, err_len);
 }
 
 // The budget modes, as the options name them (magma_args_budget gives their units).

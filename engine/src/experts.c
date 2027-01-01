@@ -57,6 +57,7 @@ struct magma_experts {
     // The pools locked in memory (magma_experts_hold); macOS counts mlock calls on a
     // page, so a held cache is never locked twice. rested after magma_experts_rest, until the wake.
     int held, rested;
+    magma_b3 *b3;  // the experts held at 3 bits beside the cache, NULL with none
     // The experts the last magma_experts_prefetch read, of layer ahead_il, until its next step.
     uint32_t ahead_il, n_ahead;
     int32_t ahead[MAGMA_CACHE_MAX_STEP];
@@ -203,11 +204,10 @@ static int fill(magma_experts *x, uint32_t n_threads, char *err, size_t err_len)
 // A set's staging slots a class for n_expert experts a layer: MAGMA_EXPERTS_STAGE, or n_expert if fewer.
 static uint32_t stage_of(uint32_t n_expert) { return n_expert < MAGMA_EXPERTS_STAGE ? n_expert : MAGMA_EXPERTS_STAGE; }
 
-// The fewest slots a class of cache c keeps: a step's, and the sets' that every prompt borrows.
-// No step runs while they are lent (refused_lent), so the two never add up.
-static uint32_t base_min_slots(const magma_cache *c, uint32_t n_expert) {
-    const uint32_t sets = MAGMA_EXPERTS_STAGE_SETS * stage_of(n_expert);
-    return sets > c->step_max ? sets : c->step_max;
+// The cache's bookkeeping for m: its classes keep a step's slots and the sets' that every prompt borrows, the more of
+// the two, as no step runs while they are lent (refused_lent).
+static int cache_init(magma_cache *c, const magma_model *m, uint64_t budget, int32_t *table, char *err, size_t err_len) {
+    return magma_cache_init_model(c, m, MAGMA_EXPERTS_STAGE_SETS * stage_of(m->hp.n_expert), budget, table, err, err_len);
 }
 
 // The bytes of class k's pool of projection p with n_slot slots, the sets' included while lent,
@@ -245,10 +245,9 @@ int magma_experts_floor(const magma_model *m, uint64_t area, uint64_t *floor, ch
         return -1;
     }
     magma_cache c;
-    const int rc = magma_cache_init_model(&c, m, UINT64_MAX, table, err, err_len);
+    const int rc = cache_init(&c, m, UINT64_MAX, table, err, err_len);
     if (rc == 0) {
-        const uint64_t total = magma_cache_expert_bytes(&c),
-                       least = area_least(&c, magma_cache_floor_slots(&c, base_min_slots(&c, m->hp.n_expert)), area);
+        const uint64_t total = magma_cache_expert_bytes(&c), least = area_least(&c, magma_cache_floor(&c), area);
         *floor = least < total ? least : total;
     }
     magma_cache_free(&c);
@@ -256,8 +255,8 @@ int magma_experts_floor(const magma_model *m, uint64_t area, uint64_t *floor, ch
     return rc;
 }
 
-magma_experts *magma_experts_new(magma_gpu *gpu, const magma_model *m, uint64_t budget, uint32_t fill_threads, char *err,
-                             size_t err_len) {
+magma_experts *magma_experts_new(magma_gpu *gpu, const magma_model *m, uint64_t budget, uint32_t n_b3,
+                             uint32_t fill_threads, char *err, size_t err_len) {
     if (!m->gguf.mapped) {
         magma_errf(err, err_len, "expert cache: the model was not opened from a file");
         return NULL;
@@ -288,18 +287,11 @@ magma_experts *magma_experts_new(magma_gpu *gpu, const magma_model *m, uint64_t 
     }
     for (uint32_t e = 0; e < m->hp.n_expert; e++) x->take_slot[e] = -1;
     x->take_il = UINT32_MAX;
-    if (magma_cache_init_model(&x->cache, m, budget, magma_buf_ptr(x->table), err, err_len) != 0) goto fail;
+    if (cache_init(&x->cache, m, budget, magma_buf_ptr(x->table), err, err_len) != 0) goto fail;
     if (!magma_cache_holds_all(&x->cache)) {
-        // The staging slots are the cache's own, lent to each prompt, so every class
-        // keeps enough to lend them.
+        // The staging slots are the cache's own, lent to each prompt: every class keeps enough to
+        // lend them (cache_init).
         const uint32_t stage = stage_of(m->hp.n_expert), base = MAGMA_EXPERTS_STAGE_SETS * stage;
-        if (!magma_cache_can_lend(&x->cache, base)) {
-            uint64_t floor = 0;
-            if (magma_experts_floor(m, 0, &floor, err, err_len) == 0)
-                magma_errf(err, err_len, "expert cache: a budget of %llu bytes, under the %llu a class needs to lend "
-                         "a prompt its staging slots", (unsigned long long)budget, (unsigned long long)floor);
-            goto fail;
-        }
         if (!(x->stage_table =
                   magma_buf_new(gpu, (uint64_t)MAGMA_EXPERTS_STAGE_SETS * m->hp.n_expert * sizeof(int32_t)))) {
             magma_errf(err, err_len, "out of memory");
@@ -360,6 +352,11 @@ magma_experts *magma_experts_new(magma_gpu *gpu, const magma_model *m, uint64_t 
     }
     if (magma_cache_holds_all(&x->cache) && (magma_cache_fill_all(&x->cache) != 0 || fill(x, fill_threads, err, err_len) != 0))
         goto fail;
+    // After the fill, which writes every entry of the slot table.
+    if (n_b3) {
+        if (!(x->b3 = magma_b3_new(gpu, m, n_b3, err, err_len))) goto fail;
+        magma_b3_mark(x->b3, magma_buf_ptr(x->table), 1);
+    }
     return x;
 fail:
     magma_experts_free(x);
@@ -369,6 +366,7 @@ fail:
 void magma_experts_free(magma_experts *x) {
     if (!x) return;
     area_drop(x);
+    magma_b3_free(x->b3);
     for (uint32_t k = 0; k < MAGMA_CACHE_MAX_CLASSES; k++)
         for (int p = 0; p < MAGMA_N_PROJ; p++) magma_buf_free(x->pool[k][p]);
     // The buffers over the mappings are let go before the mappings themselves.
@@ -391,6 +389,10 @@ const magma_cache *magma_experts_cache(const magma_experts *x) { return &x->cach
 
 magma_arg magma_experts_pool(const magma_experts *x, uint32_t il, int proj) {
     return (magma_arg){x->pool[x->cache.class_of[il]][proj], 0};
+}
+
+int magma_experts_b3(const magma_experts *x, uint32_t il, magma_arg pool[MAGMA_B3_POOLS]) {
+    return magma_b3_pools(x->b3, il, pool);
 }
 
 uint32_t magma_experts_slots(const magma_experts *x, uint32_t il) { return x->cache.cls[x->cache.class_of[il]].n_slot; }
@@ -499,8 +501,8 @@ int magma_experts_lend(magma_experts *x, int more, char *err, size_t err_len) {
         if (x->cache.lent >= most) return 0;
         // The sets' own slots come back free and go out again with the rest, so only the rest
         // costs experts. Every class lends the same, as many as the one with the fewest slots has,
-        // in whole slots a set: a small cache's class of one layer holds fewer than both sets'
-        // (resizes keep only the sets' own, resize_min_slots).
+        // in whole slots a set: a small cache's class of one layer may hold no more than the sets'
+        // own, the cache's min_slots.
         magma_cache_return(&x->cache);
         uint32_t can = most;
         for (uint32_t k = 0; k < x->cache.n_class; k++)
@@ -515,7 +517,7 @@ int magma_experts_lend(magma_experts *x, int more, char *err, size_t err_len) {
     for (uint32_t k = 0; k < x->cache.n_class; k++) used += x->cache.cls[k].n_used;
     const uint32_t n = magma_cache_lend(&x->cache, want, x->moves);
     if (n == MAGMA_CACHE_BAD) {
-        // Every class keeps the sets' slots (resize_min_slots), so the cache refuses only a bug.
+        // Every class keeps the sets' slots (cache_init), so the cache refuses only a bug.
         x->broken = 1;
         magma_errf(err, err_len, "expert cache: a class could not lend a prompt its %u staging slots", want);
         return -1;
@@ -530,9 +532,6 @@ int magma_experts_lend(magma_experts *x, int more, char *err, size_t err_len) {
     x->load.lend_moved += n;
     return 0;
 }
-
-// The fewest slots a resized class keeps: a step's own, and the sets' that every prompt borrows.
-static uint32_t resize_min_slots(const magma_experts *x) { return base_min_slots(&x->cache, x->m->hp.n_expert); }
 
 // Locks or unlocks each pool's pages, the length its buffer wraps; on a refused lock unlocks them
 // all. The bytes locked (0 when unlocking), or -1 with the reason in err.
@@ -557,10 +556,18 @@ static int64_t lock_pools(magma_experts *x, int on, char *err, size_t err_len) {
     return total;
 }
 
+// A held cache let go of, its experts at 3 bits too; nothing when it is not held.
+static void let_go(magma_experts *x) {
+    if (!x->held) return;
+    lock_pools(x, 0, NULL, 0);
+    if (x->b3) magma_b3_hold(x->b3, 0, NULL, 0);
+    x->held = 0;
+}
+
 void magma_experts_resize_range(const magma_experts *x, uint64_t *least, uint64_t *most) {
     *least = *most = 0;
     if (!x->resize_moves) return;
-    *least = area_least(&x->cache, magma_cache_floor_slots(&x->cache, resize_min_slots(x)), x->area_keep);
+    *least = area_least(&x->cache, magma_cache_floor(&x->cache), x->area_keep);
     *most = magma_cache_expert_bytes(&x->cache) - 1;
 }
 
@@ -568,8 +575,7 @@ int magma_experts_keep_area(magma_experts *x, uint64_t bytes, char *err, size_t 
     if (!x->resize_moves || bytes == 0) return 0;
     // The lend's own test (magma_experts_lend_area) on the slots there are now; the budget's least
     // then keeps it true through every resize.
-    const uint64_t least = magma_cache_floor_slots(&x->cache, resize_min_slots(x)),
-                   have = magma_cache_slot_bytes(&x->cache);
+    const uint64_t least = magma_cache_floor(&x->cache), have = magma_cache_slot_bytes(&x->cache);
     if (have < least + bytes + area_slack(&x->cache)) {
         magma_errf(err, err_len, "expert cache: %.2f GB of slots cannot lend a prompt its %.2f GB of scratch above "
                    "the %.2f GB they keep; give the cache at least %.2f GB",
@@ -600,7 +606,7 @@ static int resize_to(magma_experts *x, uint64_t budget, resize_mode mode, char *
     }
     if (refused(x, err, err_len)) return -1;
     if (!x->resize_moves || x->cache.lent) return 0;
-    const uint32_t min_slots = resize_min_slots(x);
+    const uint32_t min_slots = x->cache.min_slots;
     uint32_t slots[MAGMA_CACHE_MAX_CLASSES];
     uint64_t used = 0;
     int same = 1;
@@ -641,10 +647,7 @@ static int resize_to(magma_experts *x, uint64_t budget, resize_mode mode, char *
         }
     // A held cache whose pools change is let go, its pages past a shorter pool mapped afresh
     // below; the server holds it again once the request is over (magma_experts_hold).
-    if (changes && x->held) {
-        lock_pools(x, 0, NULL, 0);
-        x->held = 0;
-    }
+    if (changes) let_go(x);
     for (uint32_t k = 0; k < x->cache.n_class && changes; k++)
         for (int p = 0; p < MAGMA_N_PROJ; p++) {
             const uint64_t want = pool_bytes(x, k, p, x->cache.cls[k].n_slot);
@@ -710,7 +713,7 @@ int magma_experts_lend_area(magma_experts *x, uint64_t bytes, magma_buf **area, 
     }
     if (!x->resize_moves || bytes == 0) return 0;
     // The floor without the kept area, which this area is or holds.
-    const uint64_t slack = area_slack(&x->cache), least = magma_cache_floor_slots(&x->cache, resize_min_slots(x));
+    const uint64_t slack = area_slack(&x->cache), least = magma_cache_floor(&x->cache);
     // From the slots' bytes, not the budget, which a split's rounding or a cache sized apart from
     // it (--cache) may leave above them: the classes give up at least bytes and the slack.
     const uint64_t have = magma_cache_slot_bytes(&x->cache);
@@ -797,20 +800,28 @@ int64_t magma_experts_hold(magma_experts *x, int on, char *err, size_t err_len) 
     // A cache that holds every expert lives in Metal's own memory, which Metal keeps; a rested one
     // would lock empty pages.
     if (!x->resize_moves || !on == !x->held || (on && x->rested)) return 0;
-    const int64_t locked = lock_pools(x, on, err, err_len);
-    if (locked >= 0) x->held = on;
-    return locked;
+    if (!on) {
+        let_go(x);
+        return 0;
+    }
+    const int64_t pools = lock_pools(x, 1, err, err_len), b3 = pools >= 0 && x->b3 ? magma_b3_hold(x->b3, 1, err, err_len) : 0;
+    if (pools < 0 || b3 < 0) {
+        if (pools >= 0) lock_pools(x, 0, NULL, 0);
+        return -1;
+    }
+    x->held = 1;
+    return pools + b3;
 }
 
 int64_t magma_experts_rest(magma_experts *x, char *err, size_t err_len) {
     if (refused(x, err, err_len)) return -1;
     magma_cache *c = &x->cache;
     if (!x->resize_moves || c->lent || x->area || x->rested) return 0;
-    if (x->held) lock_pools(x, 0, NULL, 0);
-    x->held = 0;
+    let_go(x);
     magma_cache_empty(c);
+    if (x->b3) magma_b3_mark(x->b3, magma_buf_ptr(x->table), 0);
     // Metal lets go of the buffers before their memory is mapped afresh, as in magma_experts_resize.
-    uint64_t len[MAGMA_CACHE_MAX_CLASSES][MAGMA_N_PROJ], given = 0;
+    uint64_t len[MAGMA_CACHE_MAX_CLASSES][MAGMA_N_PROJ], given = x->b3 ? magma_b3_drop(x->b3) : 0;
     for (uint32_t k = 0; k < c->n_class; k++)
         for (int p = 0; p < MAGMA_N_PROJ; p++) {
             len[k][p] = magma_buf_len(x->pool[k][p]);
@@ -840,10 +851,13 @@ int64_t magma_experts_rest(magma_experts *x, char *err, size_t err_len) {
     return (int64_t)given;
 }
 
-int magma_experts_wake(magma_experts *x) {
-    const int was = x->rested;
+int magma_experts_wake(magma_experts *x, char *err, size_t err_len) {
+    if (!x->rested) return 0;
     x->rested = 0;
-    return was;
+    if (!x->b3) return 1;
+    if (magma_b3_load(x->b3, err, err_len) != 0) return -1;
+    magma_b3_mark(x->b3, magma_buf_ptr(x->table), 1);
+    return 1;
 }
 
 // The last take's slot table entries written once its layer's products have ended. A taken expert
@@ -1081,7 +1095,7 @@ int magma_experts_stage(magma_experts *x, uint32_t il, uint32_t set, const int32
     }
     const int32_t first = (int32_t)(magma_experts_slots(x, il) + set * n_set);
     for (uint32_t i = 0, j = 0; i < n; i++) {
-        if (row[ids[i]] >= 0 || table[ids[i]] >= 0) {
+        if (row[ids[i]] != -1 || table[ids[i]] >= 0) {
             magma_errf(err, err_len, "expert cache: staging layer %u's expert %d, cached or repeated", il, ids[i]);
             return -1;
         }

@@ -429,6 +429,9 @@ typedef struct {
     uint64_t expert_bytes;
     magma_arg gate, up, down, slots;
     magma_arg su, sv_gate, sv_up, su_down, sv_down;
+    // The pools of the experts at 3 bits beside a layer at 2, b3.h's: the slots below -1 read there, a slot's place
+    // -2 less it. Without them, buf NULL, no slot is below -1.
+    magma_arg three[4];
 } magma_k_exl3;
 // The MoE input x, [n_tok][n_embd], scaled and turned for the layer's gates and ups, into y as floats or
 // halves. Once for every product over the same x.

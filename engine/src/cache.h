@@ -8,7 +8,8 @@
 // one set of slots at the largest size would pad every smaller expert (7.6% of each slot on
 // Ornith, whose down slices are 303,104 bytes in 31 layers and 401,408 in 9). A budget below the
 // experts' total is split at init in proportion to each class's expert bytes, so every class keeps
-// about the same fraction of its experts; a resize splits it by the use counts (magma_cache_split),
+// about the same fraction of its experts, and never under min_slots, which a class of one layer
+// takes from the others' shares; a resize splits it by the use counts (magma_cache_split),
 // so a class whose layers route to few experts lends its room to one whose
 // layers spread.
 #ifndef MAGMA_CACHE_H
@@ -45,11 +46,15 @@ typedef struct {
 
 typedef struct {
     uint32_t n_layer, n_expert, step_max;
+    uint32_t min_slots;  // the least a class is given: step_max, or more for what its owner lends of them
     uint32_t n_class;
     uint8_t class_of[MAGMA_MAX_LAYERS];
     uint32_t rank[MAGMA_MAX_LAYERS];  // the layer's index among its class's layers
     magma_cache_class cls[MAGMA_CACHE_MAX_CLASSES];
-    int32_t *slot;  // [n_layer][n_expert]: the expert's slot in its class's pools, -1 when not cached
+    // [n_layer][n_expert]: the expert's slot in its class's pools, -1 when not cached. Below -1 the
+    // caller holds the expert itself, beside the cache (b3.h): never a miss, a slot's or counted in
+    // uses. The caller writes those entries after the init or the fill, and nothing here changes them.
+    int32_t *slot;
     uint32_t lent;  // the slots every class lent (magma_cache_lend) and its n_slot leaves out, 0 when none
     // [n_layer][n_expert], the use profile: the steps of magma_cache_step and the
     // batched prompts' unions of magma_cache_admit that named the expert, 0 at init; a guess
@@ -72,25 +77,20 @@ typedef struct {
 
 // bytes[il]: one expert's slice of each projection in layer il. A budget (bytes) at or above the
 // experts' total caches all of them. slot_table holds n_layer * n_expert int32, all set to -1 here.
-// step_max: the most experts one step names (the model's n_expert_used). 0, or -1 with the reason
-// in err: a shape out of range, more than MAGMA_CACHE_MAX_CLASSES classes, or a class left fewer
-// slots than one step's experts.
+// step_max: the most experts one step names (the model's n_expert_used), min_slots too. 0, or -1
+// with the reason in err: a shape out of range, more than MAGMA_CACHE_MAX_CLASSES classes, or a
+// budget under magma_cache_floor.
 int magma_cache_init(magma_cache *c, uint32_t n_layer, uint32_t n_expert, uint32_t step_max,
                    const uint64_t (*bytes)[MAGMA_N_PROJ], uint64_t budget, int32_t *slot_table, char *err,
                    size_t err_len);
 // As magma_cache_init with the model's layers, expert count and n_expert_used times
-// MAGMA_CACHE_STEP_TOKENS experts per step.
-int magma_cache_init_model(magma_cache *c, const magma_model *m, uint64_t budget, int32_t *slot_table, char *err,
-                         size_t err_len);
+// MAGMA_CACHE_STEP_TOKENS experts per step; min_slots of 0, or under those, stands for them.
+int magma_cache_init_model(magma_cache *c, const magma_model *m, uint32_t min_slots, uint64_t budget,
+                         int32_t *slot_table, char *err, size_t err_len);
 void magma_cache_free(magma_cache *c);
-// The smallest budget magma_cache_init accepts for c's shape, whatever c's own budget:
-// each class's share of the budget, in proportion to its bytes, must hold step_max slots, so a
-// class of few layers sets it (a class of one layer of 256 experts with 32 a step needs an eighth of
-// every expert's bytes).
+// The smallest budget magma_cache_init accepts for c's shape, whatever c's own budget: min_slots
+// slots of every class, or the experts' total when a class has fewer experts than that.
 uint64_t magma_cache_floor(const magma_cache *c);
-// The same with min_slots slots in every class in step_max's place: the smallest budget
-// magma_cache_resize accepts with that min_slots.
-uint64_t magma_cache_floor_slots(const magma_cache *c, uint32_t min_slots);
 
 // One expert of class k, and the bytes of all experts and of all slots.
 uint64_t magma_cache_class_expert_bytes(const magma_cache_class *k);
@@ -192,7 +192,8 @@ uint32_t magma_cache_lend(magma_cache *c, uint32_t n, magma_cache_move *out);
 void magma_cache_return(magma_cache *c);
 
 // The slots magma_cache_init gives class k for a budget: its share in proportion to its bytes,
-// rounded down to whole slots, every expert of the class at or above the experts' total.
+// rounded down to whole slots, and min_slots when that is fewer, which the other classes' shares
+// pay; every expert of the class at or above the experts' total, 0 under magma_cache_floor.
 uint32_t magma_cache_class_slots(const magma_cache *c, uint32_t k, uint64_t budget);
 // The slots of every class for a budget, to slots (room for n_class), by the use counts uses
 // ([n_layer][n_expert]): every class takes min_slots, then the most used experts a

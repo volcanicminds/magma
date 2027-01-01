@@ -23,19 +23,15 @@ uint64_t magma_cache_slot_bytes(const magma_cache *c) {
     return total;
 }
 
-uint64_t magma_cache_floor_slots(const magma_cache *c, uint32_t min_slots) {
-    const uint64_t total = magma_cache_expert_bytes(c);
+uint64_t magma_cache_floor(const magma_cache *c) {
     uint64_t floor = 0;
     for (uint32_t k = 0; k < c->n_class; k++) {
-        // init gives floor(budget * n_all / total) slots: at least min_slots from ceil(min_slots * total / n_all).
-        const unsigned __int128 n_all = (unsigned __int128)c->cls[k].n_layer * c->n_expert,
-                                need = ((unsigned __int128)min_slots * total + n_all - 1) / n_all;
-        if (need > floor) floor = (uint64_t)need;
+        // A class of fewer experts than min_slots is served only whole, and a cache holds every class whole or none.
+        if ((uint64_t)c->cls[k].n_layer * c->n_expert < c->min_slots) return magma_cache_expert_bytes(c);
+        floor += c->min_slots * magma_cache_class_expert_bytes(&c->cls[k]);
     }
     return floor;
 }
-
-uint64_t magma_cache_floor(const magma_cache *c) { return magma_cache_floor_slots(c, c->step_max); }
 
 int magma_cache_holds_all(const magma_cache *c) {
     for (uint32_t k = 0; k < c->n_class; k++)
@@ -44,8 +40,26 @@ int magma_cache_holds_all(const magma_cache *c) {
 }
 
 uint32_t magma_cache_class_slots(const magma_cache *c, uint32_t k, uint64_t budget) {
-    const uint64_t total = magma_cache_expert_bytes(c), n_all = (uint64_t)c->cls[k].n_layer * c->n_expert;
-    return budget >= total ? (uint32_t)n_all : (uint32_t)((unsigned __int128)budget * n_all / total);
+    uint64_t rest = magma_cache_expert_bytes(c), left = budget;
+    const uint32_t n_k = c->cls[k].n_layer * c->n_expert;
+    if (budget >= rest) return n_k;
+    if (budget < magma_cache_floor(c)) return 0;
+    // A class whose share is under min_slots takes those, and the others share what it leaves, until every share is
+    // enough: a class of one layer does not set the floor of them all. Each pass only lowers the others' shares, and
+    // k's own bytes stay in rest, as k returns when its turn comes.
+    int held[MAGMA_CACHE_MAX_CLASSES] = {0};
+    for (int again = 1; again;) {
+        again = 0;
+        for (uint32_t j = 0; j < c->n_class; j++) {
+            const uint64_t n_all = (uint64_t)c->cls[j].n_layer * c->n_expert, e = magma_cache_class_expert_bytes(&c->cls[j]);
+            if (held[j] || (unsigned __int128)left * n_all / rest >= c->min_slots) continue;
+            if (j == k) return c->min_slots;
+            held[j] = again = 1;
+            left -= c->min_slots * e;
+            rest -= n_all * e;
+        }
+    }
+    return (uint32_t)((unsigned __int128)left * n_k / rest);
 }
 
 static int by_rank(const void *a, const void *b) {
@@ -60,7 +74,7 @@ static int split_by(const magma_cache *c, const uint32_t *uses, uint64_t budget,
     const uint32_t n_all = c->n_layer * c->n_expert;
     uint32_t n_used = 0;
     if (uses)
-        for (uint32_t key = 0; key < n_all; key++) n_used += uses[key] > 0;
+        for (uint32_t key = 0; key < n_all; key++) n_used += uses[key] > 0 && c->slot[key] >= -1;
     if (budget >= magma_cache_expert_bytes(c) || n_used == 0) {
         for (uint32_t k = 0; k < c->n_class; k++) {
             slots[k] = magma_cache_class_slots(c, k, budget);
@@ -84,7 +98,7 @@ static int split_by(const magma_cache *c, const uint32_t *uses, uint64_t budget,
     if (!v) return -1;
     uint32_t n = 0;
     for (uint32_t key = 0; key < n_all; key++)
-        if (uses[key] > 0) v[n++] = (uint64_t)(UINT32_MAX - uses[key]) << 32 | key;
+        if (uses[key] > 0 && c->slot[key] >= -1) v[n++] = (uint64_t)(UINT32_MAX - uses[key]) << 32 | key;
     qsort(v, n, sizeof *v, by_rank);
     // A slot saves its expert's bytes at each use and costs as many of the budget: the most used
     // take one wherever they sit, each class's first min_slots already paid. An expert too large
@@ -123,9 +137,10 @@ int magma_cache_split_within(const magma_cache *c, const uint32_t *uses, uint64_
     return split_by(c, uses, budget, min_slots, 1, slots);
 }
 
-int magma_cache_init(magma_cache *c, uint32_t n_layer, uint32_t n_expert, uint32_t step_max,
-                   const uint64_t (*bytes)[MAGMA_N_PROJ], uint64_t budget, int32_t *slot_table, char *err,
-                   size_t err_len) {
+// magma_cache_init with min_slots slots at the least in every class, step_max or more.
+static int init_min(magma_cache *c, uint32_t n_layer, uint32_t n_expert, uint32_t step_max, uint32_t min_slots,
+                    const uint64_t (*bytes)[MAGMA_N_PROJ], uint64_t budget, int32_t *slot_table, char *err,
+                    size_t err_len) {
     memset(c, 0, sizeof *c);
     // Keys (layer * n_expert + expert) and slots are int32.
     if (n_layer == 0 || n_layer > MAGMA_MAX_LAYERS || n_expert == 0 || n_expert > (1u << 16) || step_max == 0 ||
@@ -136,6 +151,7 @@ int magma_cache_init(magma_cache *c, uint32_t n_layer, uint32_t n_expert, uint32
     c->n_layer = n_layer;
     c->n_expert = n_expert;
     c->step_max = step_max;
+    c->min_slots = min_slots;
     c->slot = slot_table;
     for (uint32_t il = 0; il < n_layer; il++) {
         uint32_t k = 0;
@@ -170,12 +186,10 @@ int magma_cache_init(magma_cache *c, uint32_t n_layer, uint32_t n_expert, uint32
         magma_cache_class *K = &c->cls[k];
         const uint64_t n_all = (uint64_t)K->n_layer * n_expert;
         K->n_slot = magma_cache_class_slots(c, k, budget);
-        if (K->n_slot < step_max) {
+        if (K->n_slot < min_slots && K->n_slot < n_all) {
             magma_errf(err, err_len,
-                     "expert cache of %llu bytes: %u slots for the %u layers of experts of %llu bytes, fewer than "
-                     "the %u one step needs",
-                     (unsigned long long)budget, K->n_slot, K->n_layer,
-                     (unsigned long long)magma_cache_class_expert_bytes(K), step_max);
+                     "expert cache of %llu bytes: under the %llu that give every size of expert its %u slots",
+                     (unsigned long long)budget, (unsigned long long)magma_cache_floor(c), min_slots);
             magma_cache_free(c);
             return -1;
         }
@@ -194,8 +208,14 @@ int magma_cache_init(magma_cache *c, uint32_t n_layer, uint32_t n_expert, uint32
     return 0;
 }
 
-int magma_cache_init_model(magma_cache *c, const magma_model *m, uint64_t budget, int32_t *slot_table, char *err,
-                         size_t err_len) {
+int magma_cache_init(magma_cache *c, uint32_t n_layer, uint32_t n_expert, uint32_t step_max,
+                   const uint64_t (*bytes)[MAGMA_N_PROJ], uint64_t budget, int32_t *slot_table, char *err,
+                   size_t err_len) {
+    return init_min(c, n_layer, n_expert, step_max, step_max, bytes, budget, slot_table, err, err_len);
+}
+
+int magma_cache_init_model(magma_cache *c, const magma_model *m, uint32_t min_slots, uint64_t budget,
+                         int32_t *slot_table, char *err, size_t err_len) {
     uint64_t bytes[MAGMA_MAX_LAYERS][MAGMA_N_PROJ];
     const uint32_t n_layer = m->hp.n_layer <= MAGMA_MAX_LAYERS ? m->hp.n_layer : 0;  // refused by init
     for (uint32_t il = 0; il < n_layer; il++)
@@ -203,8 +223,8 @@ int magma_cache_init_model(magma_cache *c, const magma_model *m, uint64_t budget
     // A step names each of a layer's experts once at most, however many tokens route to it.
     const uint32_t step_used = m->hp.n_expert_used * MAGMA_CACHE_STEP_TOKENS,
                    step_max = step_used < m->hp.n_expert ? step_used : m->hp.n_expert;
-    return magma_cache_init(c, n_layer, m->hp.n_expert, step_max, (const uint64_t(*)[MAGMA_N_PROJ])bytes, budget,
-                          slot_table, err, err_len);
+    return init_min(c, n_layer, m->hp.n_expert, step_max, min_slots > step_max ? min_slots : step_max,
+                    (const uint64_t(*)[MAGMA_N_PROJ])bytes, budget, slot_table, err, err_len);
 }
 
 void magma_cache_free(magma_cache *c) {
@@ -260,7 +280,8 @@ int magma_cache_empty(magma_cache *c) {
         c->cls[k].n_used = 0;
         c->cls[k].head = c->cls[k].tail = -1;
     }
-    for (uint64_t i = 0; i < (uint64_t)c->n_layer * c->n_expert; i++) c->slot[i] = -1;
+    for (uint64_t i = 0; i < (uint64_t)c->n_layer * c->n_expert; i++)
+        if (c->slot[i] >= 0) c->slot[i] = -1;
     return 0;
 }
 
@@ -290,8 +311,9 @@ uint32_t magma_cache_step(magma_cache *c, uint32_t il, const int32_t *ids, uint3
     int32_t miss[MAGMA_CACHE_MAX_STEP];
     uint32_t n_miss = 0;
     for (uint32_t i = 0; i < n; i++) {
-        c->uses[(size_t)il * c->n_expert + (uint32_t)ids[i]]++;
         const int32_t s = row[ids[i]];
+        if (s < -1) continue;  // held beside the cache
+        c->uses[(size_t)il * c->n_expert + (uint32_t)ids[i]]++;
         if (s < 0) {
             miss[n_miss++] = ids[i];
         } else {
@@ -326,7 +348,7 @@ uint32_t magma_cache_pick(const magma_cache *c, const uint32_t *uses, int32_t *k
     for (uint32_t k = 0; k < c->n_class; k++) {
         uint32_t n = 0;
         for (uint32_t key = 0; key < n_all; key++)
-            if (c->class_of[key / c->n_expert] == k && uses[key] > 0 && c->slot[key] < 0)
+            if (c->class_of[key / c->n_expert] == k && uses[key] > 0 && c->slot[key] == -1)
                 v[n_out + n++] = (uint64_t)(UINT32_MAX - uses[key]) << 32 | key;
         qsort(v + n_out, n, sizeof *v, by_rank);
         const uint32_t room = c->cls[k].n_slot - c->cls[k].n_used;
@@ -349,7 +371,7 @@ uint32_t magma_cache_prefetch(magma_cache *c, uint32_t il, const int32_t *ids, u
     for (uint32_t i = 0; i < n; i++) guard[n_guard++] = (int32_t)(il * c->n_expert) + ids[i];
     for (uint32_t i = 0; i < n_keep; i++) guard[n_guard++] = (int32_t)(keep_il * c->n_expert) + keep[i];
     for (uint32_t i = 0; i < n && n_out < max_new; i++) {
-        if (row[ids[i]] >= 0) continue;  // cached: left where it is in the recency list
+        if (row[ids[i]] != -1) continue;  // cached: left where it is in the recency list
         int32_t s, evicted = -1;
         if (K->n_used < K->n_slot) {
             s = (int32_t)K->n_used++;
@@ -381,8 +403,9 @@ uint32_t magma_cache_admit(magma_cache *c, uint32_t il, const int32_t *ids, uint
     int32_t *row = c->slot + (size_t)il * c->n_expert;
     uint32_t *row_uses = c->uses + (size_t)il * c->n_expert;
     for (uint32_t i = 0; i < n; i++) {
-        row_uses[ids[i]]++;
         const int32_t s = row[ids[i]];
+        if (s < -1) continue;  // held beside the cache
+        row_uses[ids[i]]++;
         if (s < 0) continue;
         unlink_slot(K, s);
         push_front(K, s);
@@ -391,7 +414,7 @@ uint32_t magma_cache_admit(magma_cache *c, uint32_t il, const int32_t *ids, uint
     const uint32_t below = il * c->n_expert;
     *n_rest = 0;
     for (uint32_t i = 0; i < n; i++) {
-        if (row[ids[i]] >= 0) continue;  // cached; a miss placed below sets only its own entry
+        if (row[ids[i]] != -1) continue;  // cached; a miss placed below sets only its own entry
         int32_t s = -1, evicted = -1;
         if (K->n_used < K->n_slot) {
             s = (int32_t)K->n_used++;
@@ -459,7 +482,7 @@ uint32_t magma_cache_take(magma_cache *c, uint32_t il, const uint32_t *routes, c
     // first and a tie to the lower id; a repeated id sorts beside itself.
     uint64_t *want = c->take_keys, *give = c->take_keys + ne;
     for (uint32_t i = 0; i < n; i++) {
-        if (ids[i] < 0 || (uint32_t)ids[i] >= ne || row[ids[i]] >= 0) return MAGMA_CACHE_BAD;
+        if (ids[i] < 0 || (uint32_t)ids[i] >= ne || row[ids[i]] != -1) return MAGMA_CACHE_BAD;
         want[i] = (uint64_t)routes[ids[i]] << 32 | (UINT32_MAX - (uint32_t)ids[i]);
     }
     qsort(want, n, sizeof *want, key_down);
@@ -522,7 +545,7 @@ uint32_t magma_cache_fill_marks(const magma_cache *c, uint32_t keep, uint32_t *m
         uint32_t *left = &room[c->class_of[il]];
         const int32_t *row = c->slot + (size_t)il * c->n_expert;
         for (uint32_t e = 0; e < c->n_expert && *left; e++)
-            if (row[e] < 0) {
+            if (row[e] == -1) {
                 marks[(size_t)il * c->n_expert + e] = 1;
                 (*left)--;
                 n++;

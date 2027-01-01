@@ -31,6 +31,16 @@ enum {
     MAGMA_EXL3_N
 };
 extern const char *const magma_exl3_suffix[MAGMA_EXL3_N];  // after "blk.N."
+// The tensors of the n experts a layer at 2 bits keeps at 3 as well (b3.h), best first.
+enum {
+    MAGMA_B3_IDS,     // I32 [2, n]: the expert and its rank among every layer's
+    MAGMA_B3_GATE,    // codes at 3 bits, shaped as the layer's but for n
+    MAGMA_B3_UP,
+    MAGMA_B3_DOWN,
+    MAGMA_B3_SCALES,  // F16 [3 n_ff + n_embd, n]: gate out, up out, down in, down out
+    MAGMA_B3_N
+};
+extern const char *const magma_b3_suffix[MAGMA_B3_N];  // after "blk.N."
 typedef struct {
     uint32_t n_embd, n_ff, n_expert;
 } magma_exl3_dims;

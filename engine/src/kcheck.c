@@ -2313,8 +2313,9 @@ static int is_exl3(const magma_layer *L) { return L->exl3[MAGMA_EXL3_SU] != NULL
 // they were in a prompt. The reference is the whole chain on the CPU (magma_exl3_matvec), the prompt's
 // rounding its turned inputs to half as the kernels do. With control, two results that must not match: with one
 // word of a down product's codes changed, and against the scales of the experts' slots in place of their
-// own.
-static void check_exl3(kc *c, uint32_t il, uint32_t n_tok, int prompt, int control) {
+// own. With b3, every other expert drawn is one of those held at 3 bits beside the layer's (b3.h), read from b3's
+// pools by its slot below -1, and the word changed is one of theirs.
+static void check_exl3(kc *c, uint32_t il, uint32_t n_tok, int prompt, int control, const magma_b3 *b3) {
     const magma_hparams *hp = &c->m->hp;
     const magma_layer *L = magma_layer_at(c->m, il);
     const uint32_t ne = hp->n_expert, nu = hp->n_expert_used, n = hp->n_embd, ff = hp->n_ff_exp;
@@ -2322,8 +2323,8 @@ static void check_exl3(kc *c, uint32_t il, uint32_t n_tok, int prompt, int contr
     const uint32_t vsize = prompt ? 2 : 4;
     char what[128];
     const uint32_t bits = magma_exl3_bits(L->exps[0]->type);
-    snprintf(what, sizeof what, "exl3 %s blk.%u at %u bits, %u of %u experts by %u", prompt ? "prompt" : "step", il, bits,
-             nu, ne, n_tok);
+    snprintf(what, sizeof what, "exl3 %s blk.%u at %u bits%s, %u of %u experts by %u", prompt ? "prompt" : "step", il, bits,
+             b3 ? " and 3" : "", nu, ne, n_tok);
     uint32_t n_draw = 0;
     for (uint32_t s = 0; s < nu; s++) n_draw += prompt && s == 0 ? 1 : (n_tok + s) / (s + 1);
     if (prompt) n_draw = 3 * nu;
@@ -2343,11 +2344,15 @@ static void check_exl3(kc *c, uint32_t il, uint32_t n_tok, int prompt, int contr
     uint16_t *ones = malloc(wide * sizeof *ones);
     float *ref = malloc(n_out * sizeof *ref), *t = malloc(4ull * wide * sizeof *t);
     int32_t *drawn = malloc(n_ent * sizeof *drawn);
-    if (rc || !ones || !ref || !t || !drawn) {
+    // Every layer's entries of b3's experts, -2 less their place, or -1.
+    int32_t *held = malloc((size_t)hp->n_layer * ne * sizeof *held), *held_il = held + (size_t)il * ne;
+    if (rc || !ones || !ref || !t || !drawn || !held) {
         snprintf(c->err, sizeof c->err, "out of memory");
         fail(c, what);
         goto out;
     }
+    for (uint32_t i = 0; i < hp->n_layer * ne; i++) held[i] = -1;
+    if (b3) magma_b3_mark(b3, held, 1);
     for (uint32_t i = 0; i < wide; i++) ones[i] = 0x3c00;
     float *x = magma_buf_ptr(buf[X]), *y = magma_buf_ptr(buf[Y]);
     int32_t *ids = magma_buf_ptr(buf[IDS]), *slot = magma_buf_ptr(buf[TABLE]);
@@ -2356,7 +2361,9 @@ static void check_exl3(kc *c, uint32_t il, uint32_t n_tok, int prompt, int contr
     uint32_t perm[MAGMA_ROUTE_MAX_EXPERTS], slot_of[MAGMA_ROUTE_MAX_EXPERTS];
     for (uint32_t e = 0; e < ne; e++) perm[e] = e, slot[e] = -1;
     for (uint32_t k = 0; k < n_draw; k++) {
-        const uint32_t j = k + rand_below(ne - k), v = perm[j];
+        uint32_t j = k + rand_below(ne - k);
+        for (uint32_t tries = k; b3 && tries < ne && (held_il[perm[j]] < -1) != (k & 1); tries++) j = j + 1 < ne ? j + 1 : k;
+        const uint32_t v = perm[j];
         perm[j] = perm[k], perm[k] = v;
         slot_of[k] = k;
     }
@@ -2374,7 +2381,7 @@ static void check_exl3(kc *c, uint32_t il, uint32_t n_tok, int prompt, int contr
         }
     const uint32_t missing = (uint32_t)drawn[1 % nu];  // of token 0's second entry
     for (uint32_t k = 0; k < n_draw; k++) {
-        if (k != missing) slot[perm[k]] = (int32_t)slot_of[k];
+        if (k != missing) slot[perm[k]] = held_il[perm[k]] < -1 ? held_il[perm[k]] : (int32_t)slot_of[k];
         for (int p = 0; p < MAGMA_N_PROJ; p++)
             memcpy((uint8_t *)magma_buf_ptr(buf[POOL + p]) + slot_of[k] * eb,
                    (const uint8_t *)magma_tensor_data(c->m, L->exps[p]) + perm[k] * eb, eb);
@@ -2391,11 +2398,22 @@ static void check_exl3(kc *c, uint32_t il, uint32_t n_tok, int prompt, int contr
         }
         sc[k] = (const uint16_t *)(const void *)magma_tensor_data(c->m, L->exl3[k]);
     }
+    uint32_t *word = (uint32_t *)((uint8_t *)magma_buf_ptr(buf[POOL + MAGMA_PROJ_DOWN]) + slot_of[drawn[0]] * eb) + 77;
+    if (b3) {
+        uint64_t i = 0;
+        while (i < n_ent && slot[ids[i]] >= -1) i++;
+        if (i == n_ent || !magma_b3_pools(b3, il, m.three)) {
+            snprintf(c->err, sizeof c->err, "no expert at 3 bits drawn");
+            fail(c, what);
+            goto out;
+        }
+        const magma_arg down = m.three[MAGMA_PROJ_DOWN];
+        word = (uint32_t *)((uint8_t *)magma_buf_ptr(down.buf) + down.offset + (uint64_t)(-2 - slot[ids[i]]) * (eb * 3 / 2)) + 77;
+    }
     // What the kernels leave of the missing expert: zeros, or the priming.
     const float left = prompt ? 7.0f : 0.0f;
     for (int by_slot = control; by_slot >= 0; by_slot--) {  // the control's reference first, on ref
         for (int run = 0; run < (by_slot ? 1 : 1 + control); run++) {  // then the right one's twice
-            uint32_t *word = (uint32_t *)((uint8_t *)magma_buf_ptr(buf[POOL + MAGMA_PROJ_DOWN]) + slot_of[drawn[0]] * eb) + 77;
             if (run) *word = ~*word;
             for (uint64_t i = 0; i < n_out; i++) y[i] = 7.0f;
             magma_batch *b = begin(c);
@@ -2420,6 +2438,20 @@ static void check_exl3(kc *c, uint32_t il, uint32_t n_tok, int prompt, int contr
                     for (uint32_t j = 0; j < n; j++) r0[j] = left;
                     continue;
                 }
+                // The expert's codes and its own scales: gate out, up out, down in, down out.
+                const uint8_t *code[MAGMA_N_PROJ], *own[] = {
+                    (const uint8_t *)(sc[MAGMA_EXL3_SV_GATE] + (uint64_t)e * ff), (const uint8_t *)(sc[MAGMA_EXL3_SV_UP] + (uint64_t)e * ff),
+                    (const uint8_t *)(sc[MAGMA_EXL3_SU_DOWN] + (uint64_t)e * ff), (const uint8_t *)(sc[MAGMA_EXL3_SV_DOWN] + (uint64_t)e * n)};
+                for (int p = 0; p < MAGMA_N_PROJ; p++) code[p] = (const uint8_t *)magma_tensor_data(c->m, L->exps[p]) + at;
+                uint32_t its_bits = bits;
+                if (slot[ids[i]] < -1) {
+                    const uint64_t place = (uint64_t)(-2 - slot[ids[i]]);
+                    const uint8_t *s3 = (const uint8_t *)magma_tensor_data(c->m, L->b3[MAGMA_B3_SCALES]) + place * (3 * ff + n) * 2;
+                    its_bits = 3;
+                    for (int p = 0; p < MAGMA_N_PROJ; p++)
+                        code[p] = (const uint8_t *)magma_tensor_data(c->m, L->b3[MAGMA_B3_GATE + p]) + place * (eb * 3 / 2);
+                    for (int k = 0; k < 4; k++) own[k] = s3 + (uint64_t)k * ff * 2;
+                }
                 const uint8_t *su = (const uint8_t *)sc[MAGMA_EXL3_SU];
                 memcpy(in, x + i / nu * n, n * sizeof(float));
                 if (prompt) {  // the turned input rounded, turned back: H is its own inverse
@@ -2428,20 +2460,17 @@ static void check_exl3(kc *c, uint32_t il, uint32_t n_tok, int prompt, int contr
                     ct_had_ref(n, 1, turned, ones, in);
                     su = (const uint8_t *)ones;
                 }
-                rc = magma_exl3_matvec((const uint8_t *)magma_tensor_data(c->m, L->exps[MAGMA_PROJ_GATE]) + at, bits, su,
-                                       (const uint8_t *)(sc[MAGMA_EXL3_SV_GATE] + (uint64_t)e * ff), n, ff, in, gate) ||
-                     magma_exl3_matvec((const uint8_t *)magma_tensor_data(c->m, L->exps[MAGMA_PROJ_UP]) + at, bits, su,
-                                       (const uint8_t *)(sc[MAGMA_EXL3_SV_UP] + (uint64_t)e * ff), n, ff, in, up);
+                rc = magma_exl3_matvec(code[MAGMA_PROJ_GATE], its_bits, su, own[0], n, ff, in, gate) ||
+                     magma_exl3_matvec(code[MAGMA_PROJ_UP], its_bits, su, own[1], n, ff, in, up);
                 magma_ref_swiglu(gate, up, ff, gate);
-                su = (const uint8_t *)(sc[MAGMA_EXL3_SU_DOWN] + (uint64_t)e * ff);
+                su = own[2];
                 if (prompt) {
                     ct_had_ref(ff, 1, gate, (const uint16_t *)(const void *)su, turned);
                     for (uint32_t j = 0; j < ff; j++) turned[j] = to_half(turned[j]);
                     ct_had_ref(ff, 1, turned, ones, gate);
                     su = (const uint8_t *)ones;
                 }
-                if (rc || magma_exl3_matvec((const uint8_t *)magma_tensor_data(c->m, L->exps[MAGMA_PROJ_DOWN]) + at, bits, su,
-                                            (const uint8_t *)(sc[MAGMA_EXL3_SV_DOWN] + (uint64_t)e * n), ff, n, gate, r0)) {
+                if (rc || magma_exl3_matvec(code[MAGMA_PROJ_DOWN], its_bits, su, own[3], ff, n, gate, r0)) {
                     snprintf(c->err, sizeof c->err, "out of memory");
                     fail(c, what);
                     goto out;
@@ -2463,6 +2492,7 @@ out:
     free(ref);
     free(t);
     free(drawn);
+    free(held);
 }
 
 // Layer il's experts by runs (magma_k_moe_runs) for n_tok tokens against a launch a pair, where its
@@ -2563,10 +2593,32 @@ static void check_runs(kc *c, uint32_t il, uint32_t n_tok, int control) {
     }
 }
 
-static void check_exl3_layer(kc *c, uint32_t il, int control) {
-    for (uint32_t n = 1; n <= MAGMA_MVTIME_MAX_TOK; n++) check_exl3(c, il, n, 0, control && n <= 2);
-    check_exl3(c, il, 5, 1, 0);
-    check_exl3(c, il, 70, 1, control);
+static void check_exl3_layer(kc *c, uint32_t il, int control, const magma_b3 *b3) {
+    for (uint32_t n = 1; n <= MAGMA_MVTIME_MAX_TOK; n++) check_exl3(c, il, n, 0, control && n <= 2, b3);
+    check_exl3(c, il, 5, 1, 0, b3);
+    check_exl3(c, il, 70, 1, control, b3);
+}
+
+// The layers at 2 bits with experts at 3 beside them: of each kind, the one with the most.
+static void check_exl3_beside(kc *c) {
+    const uint32_t n = magma_b3_count(c->m);
+    if (!n) return;
+    magma_b3 *b3 = magma_b3_new(c->gpu, c->m, n, c->err, sizeof c->err);
+    if (!b3) {
+        fail(c, "exl3 experts at 3 bits beside 2");
+        return;
+    }
+    for (int k = 0; k < 2; k++) {
+        uint64_t most = 0;
+        uint32_t at = 0;
+        for (uint32_t il = 0; il < c->m->hp.n_layer; il++) {
+            const magma_layer *L = &c->m->layers[il];
+            const magma_tensor *t = L->b3[MAGMA_B3_IDS];
+            if ((L->kind == MAGMA_LAYER_ATTENTION) == k && t && t->ne[1] > most) most = t->ne[1], at = il;
+        }
+        if (most) check_exl3_layer(c, at, 1, b3);
+    }
+    magma_b3_free(b3);
 }
 
 static int cmp_double(const void *a, const void *b);
@@ -3519,7 +3571,8 @@ static void run(kc *c) {
     for (int bits = 0; bits < 2; bits++)
         for (int k = 0; k < 2; k++)
             if (il_exl3[bits][k] != UINT32_MAX)
-                check_exl3_layer(c, il_exl3[bits][k], k == 0 || il_exl3[bits][0] == UINT32_MAX);
+                check_exl3_layer(c, il_exl3[bits][k], k == 0 || il_exl3[bits][0] == UINT32_MAX, NULL);
+    check_exl3_beside(c);
     // Any type or matrix-vector kernel the forward uses and not met yet: its first matrix in the later
     // layers.
     for (uint32_t il = last; il < hp->n_layer; il++) {

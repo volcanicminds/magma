@@ -126,6 +126,19 @@ static void source_close(source *s) {
     magma_gguf_close(&s->donor);
 }
 
+// The experts block il keeps at 3 bits too (b3.h) go with its own: their from entries become NULL, which source_open
+// closes up.
+static void drop_b3(source *s, unsigned long il) {
+    for (int k = 0; k < MAGMA_B3_N; k++) {
+        char name[64];
+        snprintf(name, sizeof name, "blk.%lu.%s", il, magma_b3_suffix[k]);
+        const magma_tensor *t = magma_gguf_tensor(&s->g, name);
+        if (!t) continue;
+        s->from[t - s->g.tensors] = NULL;
+        s->own_bytes += t->size;
+    }
+}
+
 // Block il's experts from donor. Over an EXL3 block of g's the block's scales go too: its from entries
 // become NULL, which source_open closes up.
 static int mix_block(source *s, unsigned long il, char *err, size_t err_len) {
@@ -171,6 +184,7 @@ static int mix_block(source *s, unsigned long il, char *err, size_t err_len) {
         s->from[scales - s->g.tensors] = NULL;
         s->own_bytes += scales->size;
     }
+    drop_b3(s, il);
     s->n_mixed++;
     return 0;
 }
@@ -217,6 +231,7 @@ static int exl3_block(source *s, uint32_t il, char *err, size_t err_len) {
         if (own[k]) s->own_bytes += own[k]->size;
     }
     s->n_made += MAGMA_EXL3_N;
+    drop_b3(s, il);
     s->n_mixed++;
     return 0;
 }
@@ -284,11 +299,11 @@ static int source_open(source *s, const char *in, const char *donor, const char 
             goto fail;
         }
         if (mix_blocks(s, layers, err, err_len)) goto fail;
-        uint64_t kept = 0;
-        for (uint64_t i = 0; i < s->n; i++)
-            if (s->from[i]) s->from[kept++] = s->from[i];
-        s->n = kept;
     }
+    uint64_t kept = 0;
+    for (uint64_t i = 0; i < s->n; i++)
+        if (s->from[i]) s->from[kept++] = s->from[i];
+    s->n = kept;
     // Uncached: tens of GB do not pass through the file cache.
     if (fcntl(s->g.fd, F_NOCACHE, 1) || (donor && !folder && fcntl(s->donor.fd, F_NOCACHE, 1))) {
         magma_errf(err, err_len, "uncached reads refused: %s", strerror(errno));

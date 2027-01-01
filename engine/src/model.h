@@ -80,6 +80,8 @@ typedef struct {
     const magma_tensor *router, *exps[MAGMA_N_PROJ];
     const magma_tensor *shexp_gate_inp, *shexp[MAGMA_N_PROJ];
     uint64_t expert_bytes[MAGMA_N_PROJ];  // one expert's contiguous slice of each projection
+    // The experts a layer of EXL3's at 2 bits keeps at 3 as well (b3.h), all five or none and NULL.
+    const magma_tensor *b3[MAGMA_B3_N];
     const magma_tensor *exl3[MAGMA_EXL3_N];  // experts of type MAGMA_T_EXL3 (all three, or none and NULL)
 } magma_layer;
 

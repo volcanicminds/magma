@@ -25,6 +25,7 @@ enum {
     MAGMA_T_IQ3_S = 21,
     MAGMA_T_IQ2_S = 22,
     MAGMA_T_IQ4_XS = 23,
+    MAGMA_T_I32 = 26,
     MAGMA_T_IQ1_M = 29,
     MAGMA_T_BF16 = 30,
     // This engine's own, far from ggml's: EXL3's codes at 2 and at 3 bits (exl3.h). Their bytes a row are an
