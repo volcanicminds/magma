@@ -6,6 +6,7 @@
 
 #include "ask.h"
 #include "bytes.h"
+#include "check.h"
 #include "opts.h"
 
 #define MAGMA_BENCHMARK_ROUNDS 2
@@ -15,6 +16,8 @@ typedef struct {
     uint32_t n_prompt, n_reply;
     double read, decode;           // tokens a second
     double cached, experts, held;  // GB: the expert cache, every expert, Metal's memory after the open
+    double accepted;               // the share of the drafter's tokens kept, -1 without one
+    uint32_t n_b3;                 // experts held at 3 bits beside the cache
 } magma_benchmark_round;
 
 // All the report says.
@@ -29,15 +32,26 @@ typedef struct {
     char options[512];
     const char *thermal[2];  // before and after, NULL unknown
     magma_benchmark_round round[MAGMA_BENCHMARK_ROUNDS];
+    int n_check;           // the texts checked (check.h), 0 when the results were not
+    char not_checked[64];  // then why
+    magma_check_result check[MAGMA_CHECK_TEXTS];
 } magma_benchmark_facts;
 
 // Reads a round from magma generate's output; 0, or -1 when a line it needs is not there.
 int magma_benchmark_parse(const char *out, magma_benchmark_round *r);
 
+// Reads the results' check from magma kl's output: every text's, or the reason it gives for none. 0, or -1
+// when neither is there.
+int magma_benchmark_checks(const char *out, magma_benchmark_facts *f);
+// A text's line on the terminal, "- italian ok (KL 0.186981)".
+void magma_benchmark_check_line(const magma_check_result *r, FILE *out);
+
 // The name of the file at path for the report, its folders left out; when it holds one of the n words
 // (this Mac's and its user's names), in any case, a line that says so instead.
 void magma_benchmark_model(const char *path, const char *const *words, int n, char out[256]);
 
+// The title of the report when it is published, its speeds the rounds' means.
+void magma_benchmark_title(const magma_benchmark_facts *f, char out[256]);
 // The report as Markdown. Nothing of the user's enters it but the model's name, by the function above,
 // and the options' numbers: no path, user or machine name. 0, or -1 when out of memory.
 int magma_benchmark_report(magma_bytes *b, const magma_benchmark_facts *f);

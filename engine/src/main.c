@@ -20,6 +20,7 @@
 #include "benchmark.h"
 #include "budget.h"
 #include "chat.h"
+#include "check.h"
 #include "dfconvert.h"
 #include "experts.h"
 #include "dfref.h"
@@ -633,6 +634,7 @@ typedef struct {
     // its head already read, ended by the next step or engine_settle.
     int queue;
     magma_batch *queue_b, *held;
+    uint32_t n_b3;  // the experts held at 3 bits beside the cache (b3.h)
 } engine;
 
 // The rise of the system's wired memory since the open began, bytes (other processes move it too):
@@ -697,8 +699,9 @@ static uint64_t follow_wobble;
 #define MAGMA_FOLLOW_GROW_QUIET 30.0
 // What engine_open sets up on the forward before planning the budget, so the fixed part counts it
 // (magma_fwd_bytes): steps of open_step tokens (0: none) and the MTP draft, for generate's --draft
-// and --mtp, and open_seqs sequences (0: one; magma_fwd_set_seqs).
+// and --mtp, and open_seqs sequences (0: one; magma_fwd_set_seqs). open_b3: the most experts it holds at 3 bits (b3.h).
 static uint32_t open_step;
+static uint32_t open_b3 = UINT32_MAX;
 static int open_mtp;
 static uint32_t open_seqs;
 // The DFlash 2 drafter's file engine_open opens beside the forward, its bytes in the
@@ -924,10 +927,11 @@ static int engine_budget(engine *e, const char *path, const magma_profile *prof,
     // The experts at 3 bits beside the cache, where the file has them: memory no conversation takes back.
     uint32_t n_b3;
     uint64_t b3;
-    if (magma_b3_budget(&e->m, &budget_opt, prof, c, e->free_percent, fixed, later, experts, cache_floor, lend, &b, &n_b3,
-                      &b3, err, err_len) != 0)
+    if (magma_b3_budget(&e->m, &budget_opt, prof, c, e->free_percent, fixed, later, experts, cache_floor, lend, open_b3, &b,
+                      &n_b3, &b3, err, err_len) != 0)
         return -1;
     fixed += b3;
+    e->n_b3 = n_b3;
     if (n_b3) snprintf(b3_part, sizeof b3_part, ", %u experts at 3 bits %.2f", n_b3, b3 / 1e9);
     if (b.all && later) {  // every expert fits beside the whole context: nothing to gain by growing
         if (magma_fwd_kv_resize(e->f, n_ctx, err, err_len) != 0) return -1;
@@ -2686,6 +2690,79 @@ static int cmd_kvkl(const char *path, const char *ids_path, uint32_t depth, uint
     return ok ? 0 : 1;
 }
 
+// Runs text t from an empty context and adds its scored positions to s. 0 or -1.
+static int check_text(engine *e, const magma_check_text *t, magma_check_sum *s) {
+    magma_fwd_reset(e->f);
+    if (t->n_prompt && engine_prompt(e, t->ids, t->n_prompt, 0) != 0) return -1;
+    for (uint32_t pos = t->n_prompt, n; pos < t->n; pos += n) {
+        n = magma_check_step(t, pos);
+        if ((n == 1 ? engine_step(e, t->ids[pos], pos, 0) : engine_steps(e, t->ids + pos, n, pos)) != 0) return -1;
+        for (uint32_t k = 0; k < n; k++)
+            if (pos + k >= t->first)
+                magma_check_add(s, n == 1 ? magma_fwd_logits(e->f) : magma_fwd_step_logits(e->f, k), e->m.hp.n_vocab,
+                              t->top + (size_t)(pos + k - t->first) * MAGMA_CHECK_TOP);
+    }
+    return 0;
+}
+
+// magma kl <gguf>: the model's results on the five short texts of check.h against the values its file gets when
+// nothing is wrong. changed: an option given that makes them others on purpose, 0 for none. 1 on a failure only:
+// a result that differs, and a model with none to compare with, are said in what it prints.
+static int cmd_check(const char *path, int changed) {
+    char err[1024], ref_path[PATH_MAX];
+    if (changed) {
+        printf("results not checked: %s changes them\n", magma_opts[changed].name);
+        return 0;
+    }
+    magma_gguf g;
+    if (magma_gguf_open(&g, path, magma_arch_names, err, sizeof err) != 0) {
+        fprintf(stderr, "%s\n", err);
+        return 1;
+    }
+    const uint64_t key = magma_check_key(&g);
+    magma_gguf_close(&g);
+    const magma_check_file *file = magma_check_find(key);
+    if (!file) {
+        printf("results not checked: no reference for this model (key %016llx)\n", (unsigned long long)key);
+        return 0;
+    }
+    magma_check_ref ref;
+    snprintf(ref_path, sizeof ref_path, "%s/%s", magma_check_dir(), magma_check_ref_name(file));
+    if (magma_check_ref_open(&ref, ref_path, err, sizeof err) != 0) {
+        fprintf(stderr, "%s\n", err);
+        return 1;
+    }
+    engine e;
+    open_step = MAGMA_FWD_MAX_STEP;
+    open_b3 = magma_check_b3(file);
+    int ok = engine_open(&e, path, MAGMA_CHECK_CTX) == 0;
+    open_step = 0;
+    open_b3 = UINT32_MAX;
+    if (ok) {
+        if (ref.n_vocab != e.m.hp.n_vocab) {
+            fprintf(stderr, "%s: a vocabulary of %u tokens, the model's has %u\n", ref_path, ref.n_vocab, e.m.hp.n_vocab);
+            ok = 0;
+        }
+        // The values hold for that many: the results move with the experts held.
+        const int room = e.n_b3 == magma_check_b3(file);
+        if (ok && !room) printf("results not checked: the expert cache is too small for them\n");
+        const double t0 = now();
+        uint32_t n = 0;
+        for (int k = 0; ok && room && k < MAGMA_CHECK_TEXTS; k++) {
+            magma_check_sum s = {0};
+            if (!(ok = check_text(&e, &ref.text[k], &s) == 0)) break;
+            const magma_check_result r = magma_check_judge(&ref.text[k], &s, magma_check_expect(file, k));
+            magma_check_print(&r, stdout);
+            fflush(stdout);
+            n += ref.text[k].n;
+        }
+        if (ok && room) printf("%u tokens checked in %.1f s, %u experts held at 3 bits\n", n, now() - t0, e.n_b3);
+        engine_close(&e);
+    }
+    magma_check_ref_free(&ref);
+    return ok ? 0 : 1;
+}
+
 // Prints, for each token of ids_path taken as one sequence from its start, its position, its id
 // and the rows of the n-gram table it reads (magma_ple_rows), to check the hash against another implementation's.
 static int cmd_ngram(const char *path, const char *ids_path) {
@@ -3005,7 +3082,7 @@ static int cmd_generate(const char *path, uint32_t ctx, uint32_t n_gen, uint32_t
     }
     if (ok) {
         const double t_gen = t_end - t0 - t_prompt;
-        printf("prompt %u tokens in %.1f s, %.1f tok/s; %u generated in %.1f s, %.1f ms per token\n", n_prompt,
+        printf("prompt %u tokens in %.1f s, %.1f tok/s; %u generated in %.1f s, %.2f ms per token\n", n_prompt,
                t_prompt, n_prompt / t_prompt, n_gen, t_gen, n_gen > 1 ? 1e3 * t_gen / (n_gen - 1) : 0);
         if (forced)
             printf("generated tokens forced from %s: %u of %u the target's own pick\n", force_path, agree, n_gen);
@@ -6509,6 +6586,10 @@ static int run_command(const magma_args *a, const char *argv0) {
         }
         return cmd_profile(P[0], n == 2 ? P[1] : magma_profile_default());
     case MAGMA_CMD_KL:
+        if (n == 1 && !magma_args_has(a, MAGMA_OPT_REFERENCE))
+            return cmd_check(P[0], magma_args_has(a, MAGMA_OPT_EXPERTS) ? MAGMA_OPT_EXPERTS
+                                   : magma_args_has(a, MAGMA_OPT_KV_V4) ? MAGMA_OPT_KV_V4 : 0);
+        if (n == 1) break;
         if (n == 2 || parse_count(P[2], 1 << 16, &count))
             return cmd_kl(P[0], P[1], n == 3 ? count : 0, magma_args_has(a, MAGMA_OPT_REFERENCE));
         break;

@@ -135,7 +135,7 @@ static int plan_ctx(const wplan *p, const magma_model *m, const magma_budget_opt
         return -1;
     // The whole context's KV cache: an open whose cache grows into it may hold more experts at 3 bits.
     return magma_b3_budget(m, o, &p->prof, p->c, p->free_percent, weights + fwd + magma_budget_overhead(p->c), 0,
-                         magma_expert_total(m), floor, lend, b, &n_b3, &b3, err, err_len);
+                         magma_expert_total(m), floor, lend, UINT32_MAX, b, &n_b3, &b3, err, err_len);
 }
 
 // The budget modes, as the options name them (magma_args_budget gives their units).

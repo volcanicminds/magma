@@ -20,11 +20,11 @@ uint64_t magma_b3_bytes(const magma_model *m, uint32_t n);
 // magma_budget_plan for a model that may have such experts: also gives the number of them to hold, and counts their
 // bytes, *held, in the fixed part. Beside a cache that streams, as many of the best as fit in a MAGMA_B3_SHARE-th of its
 // bytes without taking it under cache_floor; beside one of every expert, as many as leave it so. later: what the fixed
-// part still grows by, past fixed, the cache's until then. 0, or -1 with the reason in err.
+// part still grows by, past fixed, the cache's until then. Never more than limit. 0, or -1 with the reason in err.
 #define MAGMA_B3_SHARE 6
 int magma_b3_budget(const magma_model *m, const magma_budget_opt *o, const magma_profile *p, const magma_profile_cache *c,
                   unsigned free_percent, uint64_t fixed, uint64_t later, uint64_t experts, uint64_t cache_floor,
-                  uint64_t lend, magma_budget *out, uint32_t *n, uint64_t *held, char *err, size_t err_len);
+                  uint64_t lend, uint32_t limit, magma_budget *out, uint32_t *n, uint64_t *held, char *err, size_t err_len);
 
 // The best n of m's, read from its file, uncached. m must outlive it. NULL with the reason in err.
 magma_b3 *magma_b3_new(magma_gpu *gpu, const magma_model *m, uint32_t n, char *err, size_t err_len);

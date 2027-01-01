@@ -16,7 +16,7 @@
 // Resolved once, at the first question: the environment and the executable's place do not change
 // while the process runs.
 static pthread_once_t once = PTHREAD_ONCE_INIT;
-static char kernels[PATH_MAX], ahead_text[PATH_MAX], home[PATH_MAX], profile[PATH_MAX], model_dirs[4 * PATH_MAX];
+static char kernels[PATH_MAX], ahead_text[PATH_MAX], checks[PATH_MAX], home[PATH_MAX], profile[PATH_MAX], model_dirs[4 * PATH_MAX];
 
 // a then b in out (a itself allowed); "" when they do not fit, so that a cut path is never used.
 static void join(char *out, size_t len, const char *a, const char *b) {
@@ -52,6 +52,7 @@ static void resolve(void) {
     const int in_tree = is_dir(kernels);
     if (!in_tree) join(kernels, sizeof kernels, up, "/share/magma/kernels");
     join(ahead_text, sizeof ahead_text, up, in_tree ? "/text/ahead.txt" : "/share/magma/text/ahead.txt");
+    join(checks, sizeof checks, up, in_tree ? "/text/check" : "/share/magma/text/check");
 
     const char *given = getenv("MAGMA_HOME"), *user = getenv("HOME");
     if (given && !*given) given = NULL;
@@ -97,6 +98,11 @@ const char *magma_kernel_dir(void) {
 const char *magma_ahead_text(void) {
     pthread_once(&once, resolve);
     return ahead_text;
+}
+
+const char *magma_check_dir(void) {
+    pthread_once(&once, resolve);
+    return checks;
 }
 
 const char *magma_home(void) {

@@ -22,7 +22,7 @@ OBJS := build/main.o build/selftest.o build/syscheck.o build/gguf.o build/model.
         build/schemagbnf.o build/grammar.o build/paths.o build/fileio.o \
         build/ask.o build/models.o build/realign.o build/dfconvert.o \
         build/aheadfit.o build/setup.o build/benchmark.o build/headscreen.o build/safetensors.o \
-        build/exl3.o build/b3.o
+        build/exl3.o build/b3.o build/check.o
 HDRS := $(wildcard src/*.h) $(wildcard kernels/*.h)
 export CLANG_MODULE_CACHE_PATH := $(CURDIR)/build/module-cache
 

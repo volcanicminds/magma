@@ -1,0 +1,90 @@
+"""Reads a list of expenses from a CSV file and prints what was spent in each category."""
+
+import argparse
+import csv
+import sys
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal, InvalidOperation
+
+
+@dataclass(frozen=True)
+class Expense:
+    day: date
+    category: str
+    amount: Decimal
+    note: str = ""
+
+
+class RowError(ValueError):
+    """A row of the file that cannot be read, with its line number."""
+
+    def __init__(self, line, reason):
+        super().__init__(f"line {line}: {reason}")
+        self.line = line
+
+
+def parse_row(row, line):
+    if len(row) < 3:
+        raise RowError(line, f"expected at least 3 columns, found {len(row)}")
+    try:
+        day = date.fromisoformat(row[0].strip())
+    except ValueError:
+        raise RowError(line, f"{row[0]!r} is not a date") from None
+    try:
+        amount = Decimal(row[2].strip())
+    except InvalidOperation:
+        raise RowError(line, f"{row[2]!r} is not an amount") from None
+    if amount < 0:
+        raise RowError(line, "the amount is negative")
+    note = row[3].strip() if len(row) > 3 else ""
+    return Expense(day, row[1].strip().lower(), amount, note)
+
+
+def read_expenses(path):
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.reader(f)
+        next(reader, None)  # the header
+        return [parse_row(row, reader.line_num) for row in reader if row]
+
+
+def totals_by_category(expenses, first=None, last=None):
+    totals = defaultdict(Decimal)
+    for e in expenses:
+        if first and e.day < first:
+            continue
+        if last and e.day > last:
+            continue
+        totals[e.category] += e.amount
+    return dict(totals)
+
+
+def print_report(totals, out=sys.stdout):
+    if not totals:
+        print("No expenses in this period.", file=out)
+        return
+    width = max(len(name) for name in totals)
+    for name, amount in sorted(totals.items(), key=lambda item: item[1], reverse=True):
+        print(f"{name:<{width}}  {amount:>10.2f}", file=out)
+    print("-" * (width + 12), file=out)
+    print(f"{'total':<{width}}  {sum(totals.values()):>10.2f}", file=out)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", help="the CSV file: date, category, amount, note")
+    parser.add_argument("--from", dest="first", type=date.fromisoformat, help="first day to count")
+    parser.add_argument("--to", dest="last", type=date.fromisoformat, help="last day to count")
+    args = parser.parse_args()
+    try:
+        expenses = read_expenses(args.path)
+    except (OSError, RowError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    print_report(totals_by_category(expenses, args.first, args.last))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

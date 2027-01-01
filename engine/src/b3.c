@@ -88,11 +88,11 @@ uint64_t magma_b3_bytes(const magma_model *m, uint32_t n) { return n ? layout(m,
 
 int magma_b3_budget(const magma_model *m, const magma_budget_opt *o, const magma_profile *p, const magma_profile_cache *c,
                   unsigned free_percent, uint64_t fixed, uint64_t later, uint64_t experts, uint64_t cache_floor,
-                  uint64_t lend, magma_budget *out, uint32_t *n, uint64_t *held, char *err, size_t err_len) {
+                  uint64_t lend, uint32_t limit, magma_budget *out, uint32_t *n, uint64_t *held, char *err, size_t err_len) {
     *n = 0;
     *held = 0;
     if (magma_budget_plan(o, p, c, free_percent, fixed + later, experts, cache_floor, lend, out, err, err_len) != 0) return -1;
-    const uint32_t most = magma_b3_count(m);
+    const uint32_t count = magma_b3_count(m), most = limit < count ? limit : count;
     if (!most) return 0;
     if (out->all) {
         for (uint32_t k = most; k; k /= 2) {

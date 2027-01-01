@@ -338,8 +338,8 @@ const size_t magma_opt_n_needs = sizeof magma_opt_needs / sizeof magma_opt_needs
 #define STR(x) STR_(x)
 
 const magma_cmd_def magma_cmds[MAGMA_CMD_COUNT] = {
-    [MAGMA_CMD_KL] = {"kl", "<gguf> <llama-perplexity base file> [chunks]",
-                      "KL divergence and perplexity against llama-perplexity's logits", 2, 3, 0},
+    [MAGMA_CMD_KL] = {"kl", "<gguf> [<llama-perplexity base file> [chunks]]",
+                      "KL divergence from a llama-perplexity base, or the short check", 1, 3, 0},
     [MAGMA_CMD_GENERATE] = {"generate", "<gguf> <tokens to generate> <prompt ids file>",
                             "greedy decoding on the GPU after a batched prompt", 3, 3, 0},
     [MAGMA_CMD_SPEED] = {"speed", "<gguf> <token ids file> <depth>... (ascending, at most " STR(MAGMA_SPEED_DEPTHS) ")",

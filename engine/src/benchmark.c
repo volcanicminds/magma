@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <mach-o/dyld.h>
 #include <pwd.h>
 #include <spawn.h>
@@ -42,10 +43,11 @@ static int fail(const char *err) {
 }
 
 int magma_benchmark_parse(const char *out, magma_benchmark_round *r) {
-    memset(r, 0, sizeof *r);
+    *r = (magma_benchmark_round){.accepted = -1};
     int found = 0;
     for (const char *line = out; line && *line; line = strchr(line, '\n'), line += line != NULL) {
         double s, ms, a, b;
+        uint32_t steps, drafted, kept;
         char c;
         if (sscanf(line, "prompt %u tokens in %lf s, %lf tok/s; %u generated in %lf s, %lf ms per token", &r->n_prompt, &s,
                    &r->read, &r->n_reply, &s, &ms) == 6 && ms > 0) {
@@ -64,6 +66,14 @@ int magma_benchmark_parse(const char *out, magma_benchmark_round *r) {
             r->held = a;
             found |= 4;
         }
+        if (sscanf(line, "%u steps after the prompt, %u tokens drafted, %u accepted", &steps, &drafted, &kept) == 3 && drafted)
+            r->accepted = (double)kept / drafted;
+        if (strncmp(line, "memory: ", 8) == 0) {
+            const size_t n = strcspn(line, "\n");
+            const char *at = strnstr(line, " experts at 3 bits", n);
+            while (at && at > line && isdigit((unsigned char)at[-1])) at--;
+            if (at) r->n_b3 = (uint32_t)strtoul(at, NULL, 10);
+        }
     }
     return found == 7 ? 0 : -1;
 }
@@ -80,13 +90,99 @@ void magma_benchmark_model(const char *path, const char *const *words, int n, ch
     out[at] = '\0';
 }
 
+int magma_benchmark_checks(const char *out, magma_benchmark_facts *f) {
+    static const char none[] = "results not checked: ";
+    f->n_check = 0;
+    *f->not_checked = '\0';
+    for (const char *line = out; line && *line; line = strchr(line, '\n'), line += line != NULL) {
+        if (f->n_check < MAGMA_CHECK_TEXTS && magma_check_parse(line, &f->check[f->n_check]) == 0) f->n_check++;
+        if (strncmp(line, none, sizeof none - 1) != 0) continue;
+        // The reason without what follows in brackets, which is for magma kl's user.
+        line += sizeof none - 1;
+        size_t n = strcspn(line, "(\n");
+        while (n && line[n - 1] == ' ') n--;
+        snprintf(f->not_checked, sizeof f->not_checked, "%.*s", (int)n, line);
+    }
+    return f->n_check == MAGMA_CHECK_TEXTS || *f->not_checked ? 0 : -1;
+}
+
+void magma_benchmark_check_line(const magma_check_result *r, FILE *out) {
+    if (r->ok) fprintf(out, "- %s ok (KL %.6f)\n", r->name, r->kl);
+    else if (fabs(r->kl - r->want_kl) >= 5e-7) fprintf(out, "- %s differs (KL %.6f, expected %.6f)\n", r->name, r->kl, r->want_kl);
+    else fprintf(out, "- %s differs (same first choice %.1f%%, expected %.1f%%)\n", r->name, 100 * r->same, 100 * r->want_same);
+}
+
+// The texts whose results are as expected.
+static int checks_ok(const magma_benchmark_facts *f) {
+    int n = 0;
+    for (int k = 0; k < f->n_check; k++) n += f->check[k].ok;
+    return n;
+}
+
+static void means(const magma_benchmark_facts *f, double *read, double *decode) {
+    *read = *decode = 0;
+    for (int k = 0; k < MAGMA_BENCHMARK_ROUNDS; k++) {
+        *read += f->round[k].read / MAGMA_BENCHMARK_ROUNDS;
+        *decode += f->round[k].decode / MAGMA_BENCHMARK_ROUNDS;
+    }
+}
+
+void magma_benchmark_title(const magma_benchmark_facts *f, char out[256]) {
+    double read, decode;
+    means(f, &read, &decode);
+    snprintf(out, 256, "Benchmark: %s, %.0f GB, magma " MAGMA_VERSION ": %.0f read, %.0f written, results %s", f->chip,
+             f->ram_bytes / 1073741824.0, read, decode,
+             !f->n_check ? "not checked" : checks_ok(f) == f->n_check ? "ok" : "differ");
+}
+
+// A text's name as a title has it.
+static const char *titled(const char *name, char out[16]) {
+    snprintf(out, 16, "%s", name);
+    *out = (char)toupper((unsigned char)*out);
+    return out;
+}
+
+// The report's first lines: the speeds, the results' verdict and the table of the texts.
+static int put_results(magma_bytes *b, const magma_benchmark_facts *f) {
+    char t[512], name[16];
+    double read, decode;
+    means(f, &read, &decode);
+    const int n_ok = checks_ok(f);
+    snprintf(t, sizeof t, "**%.0f tok/s read, %.0f tok/s written, results ", read, decode);
+    int bad = magma_bytes_puts(b, t);
+    if (!f->n_check) snprintf(t, sizeof t, "not checked.**\n\nResults not checked: %s.\n\n", f->not_checked);
+    else if (n_ok == f->n_check) snprintf(t, sizeof t, "as expected on %d texts of %d.**\n\n", n_ok, f->n_check);
+    else snprintf(t, sizeof t, "different on %d of %d texts.**\n\n", f->n_check - n_ok, f->n_check);
+    bad = bad || magma_bytes_puts(b, t);
+    if (!f->n_check) return bad;
+    for (int k = 0; k < f->n_check && !bad; k++) {
+        const magma_check_result *r = &f->check[k];
+        if (r->ok) continue;
+        snprintf(t, sizeof t, "Results differ on %s: same first choice %.1f%%, expected %.1f%%; KL %.6f, expected %.6f.\n",
+                 titled(r->name, name), 100 * r->same, 100 * r->want_same, r->kl, r->want_kl);
+        bad = magma_bytes_puts(b, t);
+    }
+    if (n_ok < f->n_check)
+        bad = bad || magma_bytes_puts(b, "This Mac's GPU may compute something wrong: please share this report.\n\n");
+    bad = bad || magma_bytes_puts(b, "| Text | Same first choice | Expected | KL | Expected | |\n"
+                                   "| --- | --- | --- | --- | --- | --- |\n");
+    for (int k = 0; k < f->n_check && !bad; k++) {
+        const magma_check_result *r = &f->check[k];
+        snprintf(t, sizeof t, "| %s | %.1f%% | %.1f%% | %.6f | %.6f | %s |\n", titled(r->name, name), 100 * r->same,
+                 100 * r->want_same, r->kl, r->want_kl, r->ok ? "ok" : "**differs**");
+        bad = magma_bytes_puts(b, t);
+    }
+    return bad || magma_bytes_puts(b, "\n*Against a less compressed copy of the same model. KL: lower is closer.*\n\n");
+}
+
 int magma_benchmark_report(magma_bytes *b, const magma_benchmark_facts *f) {
-    char t[2048], cores[32] = "", limit[48] = "unknown";
+    char t[2048], b3[32] = "", cores[32] = "", limit[48] = "unknown";
     if (f->gpu_cores > 0) snprintf(cores, sizeof cores, ", %d GPU cores", f->gpu_cores);
     if (f->wired_limit_mb == 0) snprintf(limit, sizeof limit, "macOS's default");
     else if (f->wired_limit_mb > 0) snprintf(limit, sizeof limit, "%ld MB", f->wired_limit_mb);
     const char *before = f->thermal[0] ? f->thermal[0] : "unknown", *after = f->thermal[1] ? f->thermal[1] : "unknown";
     const magma_benchmark_round *r = f->round;
+    if (r->n_b3) snprintf(b3, sizeof b3, ", %u at 3 bits", r->n_b3);
     snprintf(t, sizeof t,
              "| | |\n| --- | --- |\n"
              "| magma | " MAGMA_VERSION " |\n"
@@ -97,16 +193,18 @@ int magma_benchmark_report(magma_bytes *b, const magma_benchmark_facts *f) {
              "| Model file | %s, %.1f GB%s |\n"
              "| Drafter | %s |\n"
              "| Options | %s |\n"
-             "| Memory held | %.2f GB, %.0f%% of the experts in it |\n"
+             "| Memory held | %.2f GB, %.0f%% of the experts in it%s |\n"
              "| Thermal state | %s before, %s after |\n\n"
-             "| Round | Prompt read, %u tokens | Decode, %u tokens |\n| --- | --- | --- |\n",
+             "| Round | Prompt read, %u tokens | Decode, %u tokens | Drafts accepted |\n| --- | --- | --- | --- |\n",
              f->mac, f->chip, cores, f->ram_bytes / 1073741824.0, f->macos, limit, f->model, f->arch, f->model_bytes / 1e9,
              f->ple ? ", its n-gram table in a file of its own" : "", f->drafter ? "yes" : "no",
-             *f->options ? f->options : "none", r->held, r->experts > 0 ? 100 * r->cached / r->experts : 100.0, before,
+             *f->options ? f->options : "none", r->held, r->experts > 0 ? 100 * r->cached / r->experts : 100.0, b3, before,
              after, r->n_prompt, r->n_reply);
-    int bad = magma_bytes_puts(b, t);
+    int bad = put_results(b, f) || magma_bytes_puts(b, t);
     for (int k = 0; k < MAGMA_BENCHMARK_ROUNDS && !bad; k++) {
-        snprintf(t, sizeof t, "| %d | %.0f tok/s | %.1f tok/s |\n", k + 1, r[k].read, r[k].decode);
+        char kept[16] = "none";
+        if (r[k].accepted >= 0) snprintf(kept, sizeof kept, "%.0f%%", 100 * r[k].accepted);
+        snprintf(t, sizeof t, "| %d | %.0f tok/s | %.1f tok/s | %s |\n", k + 1, r[k].read, r[k].decode, kept);
         bad = magma_bytes_puts(b, t);
     }
     return bad ? -1 : 0;
@@ -281,8 +379,7 @@ int magma_benchmark_url(magma_bytes *b, const char *title, const char *text, siz
 int magma_benchmark_share(magma_ask_io *io, const magma_benchmark_facts *f, const magma_bytes *report, const char *path,
                           magma_benchmark_publish publish, void *ctx) {
     char title[256];
-    snprintf(title, sizeof title, "Benchmark: %s on %s, %.0f GB, magma " MAGMA_VERSION, f->arch, f->chip,
-             f->ram_bytes / 1073741824.0);
+    magma_benchmark_title(f, title);
     fprintf(io->out, "Share it? The report above, and nothing else, becomes a public issue on " MAGMA_REPO
             ",\nunder your GitHub name, titled \"%s\".\n", title);
     const char *s = magma_ask(io, "Type ok to publish it, or Enter to keep it here", "");
@@ -327,6 +424,31 @@ static void publish_issue(void *ctx, const char *title, const char *url, const c
     magma_bytes_free(&b);
 }
 
+// The options of a that the command takes, after argv's first n; their end.
+static int put_options(char **argv, int n, const magma_args *a, magma_cmd cmd) {
+    for (int o = 1; o < MAGMA_OPT_COUNT; o++) {
+        if (!magma_args_has(a, (magma_opt)o) || !magma_cmd_takes(cmd, (magma_opt)o)) continue;
+        argv[n++] = (char *)magma_opts[o].name;
+        if (magma_opts[o].type != MAGMA_T_FLAG) argv[n++] = (char *)a->v[o].text;
+    }
+    return n;
+}
+
+// The results' check, in the mode the rounds ran in, which a drafter makes the fast one. One that fails leaves the
+// rounds' figures good: the report then says it was not done.
+static void check_results(const magma_args *a, magma_benchmark_facts *f, magma_bytes *b, FILE *out) {
+    char err[1024], *argv[8 + 2 * MAGMA_OPT_COUNT] = {NULL, (char *)magma_cmds[MAGMA_CMD_KL].name, a->pos[0]};
+    const int n = put_options(argv, 3, a, MAGMA_CMD_KL);
+    if (f->drafter && !magma_args_has(a, MAGMA_OPT_EXACT) && !magma_args_has(a, MAGMA_OPT_FAST))
+        argv[n] = (char *)magma_opts[MAGMA_OPT_FAST].name;
+    if (step(argv, b, err, sizeof err) != 0 || magma_benchmark_checks((const char *)b->p, f) != 0) {
+        f->n_check = 0;
+        snprintf(f->not_checked, sizeof f->not_checked, "the check did not run");
+    }
+    fprintf(out, f->n_check ? "checking the results:\n\n" : "results not checked: %s\n", f->not_checked);
+    for (int k = 0; k < f->n_check; k++) magma_benchmark_check_line(&f->check[k], out);
+}
+
 int magma_benchmark(const magma_args *a, FILE *out) {
     static magma_benchmark_facts f;
     char err[1024], ids[PATH_MAX], path[PATH_MAX], n_reply[16], stamp[32];
@@ -344,12 +466,7 @@ int magma_benchmark(const magma_args *a, FILE *out) {
     magma_bytes b = {0}, report = {0};
     int rc = write_prompt(a->pos[0], ids, &b, err, sizeof err);
     char *argv[8 + 2 * MAGMA_OPT_COUNT] = {NULL, (char *)magma_cmds[MAGMA_CMD_GENERATE].name, a->pos[0], n_reply, ids};
-    int n = 5;
-    for (int o = 1; o < MAGMA_OPT_COUNT; o++) {
-        if (!magma_args_has(a, (magma_opt)o) || !magma_cmd_takes(MAGMA_CMD_GENERATE, (magma_opt)o)) continue;
-        argv[n++] = (char *)magma_opts[o].name;
-        if (magma_opts[o].type != MAGMA_T_FLAG) argv[n++] = (char *)a->v[o].text;
-    }
+    put_options(argv, 5, a, MAGMA_CMD_GENERATE);
     f.thermal[0] = magma_thermal_name(magma_thermal_state());
     for (int k = 0; k < MAGMA_BENCHMARK_ROUNDS && !rc; k++) {
         uint64_t wired;
@@ -361,11 +478,14 @@ int magma_benchmark(const magma_args *a, FILE *out) {
             magma_errf(err, sizeof err, "magma generate's figures were not found in what it printed");
             break;
         }
-        fprintf(out, "round %d: prompt read at %.0f tok/s, decode at %.1f\n", k + 1, f.round[k].read, f.round[k].decode);
+        fprintf(out, "round %d: prompt read at %.0f tok/s, decode at %.1f", k + 1, f.round[k].read, f.round[k].decode);
+        if (f.round[k].accepted >= 0) fprintf(out, ", %.0f%% of the drafts accepted", 100 * f.round[k].accepted);
+        fprintf(out, "\n");
         fflush(out);
     }
     unlink(ids);
     f.thermal[1] = magma_thermal_name(magma_thermal_state());
+    if (!rc) check_results(a, &f, &b, out);
     if (!rc && (rc = magma_benchmark_report(&report, &f)) != 0) magma_errf(err, sizeof err, "out of memory");
     if (!rc) rc = magma_file_replace(path, report.p, report.n, err, sizeof err);
     if (!rc) fprintf(out, "\n%.*s\nKept in %s\n", (int)report.n, (const char *)report.p, path);

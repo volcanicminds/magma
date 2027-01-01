@@ -4489,24 +4489,141 @@ static void benchmark_record(void *ctx, const char *title, const char *url, cons
     snprintf(s->path, sizeof s->path, "%s", path);
 }
 
+// The results' check in the benchmark: magma kl's lines read back, the verdicts on the terminal and in the
+// report, a text missing refused, a reason for no check said.
+static int test_benchmark_checks(const magma_benchmark_facts *with) {
+    static const char *const names[MAGMA_CHECK_TEXTS] = {"code", "italian", "english", "tools", "writing"};
+    magma_benchmark_facts f = *with;
+    char said[2048] = "", title[256];
+    magma_bytes b = {0};
+    int ok = 1;
+    for (int differs = 0; differs < 2 && ok; differs++) {
+        FILE *kl = tmpfile(), *out = tmpfile();
+        for (int k = 0; k < MAGMA_CHECK_TEXTS && kl; k++) {
+            magma_check_result r = {.same = 0.8125, .want_same = 0.8125, .kl = 0.186981, .want_kl = 0.186981, .ok = 1};
+            snprintf(r.name, sizeof r.name, "%s", names[k]);
+            if (differs && k == 1) r.kl = 0.412345, r.ok = 0;
+            magma_check_print(&r, kl);
+        }
+        if ((ok = kl && out)) {
+            rewind(kl);
+            said[fread(said, 1, sizeof said - 1, kl)] = '\0';
+            ok = magma_benchmark_checks(said, &f) == 0 && f.n_check == MAGMA_CHECK_TEXTS && f.check[1].ok == !differs;
+            for (int k = 0; k < f.n_check; k++) magma_benchmark_check_line(&f.check[k], out);
+            rewind(out);
+            said[fread(said, 1, sizeof said - 1, out)] = '\0';
+            b.n = 0;
+            magma_benchmark_title(&f, title);
+            ok = ok && magma_benchmark_report(&b, &f) == 0 && magma_bytes_put(&b, "", 1) == 0 &&
+                 strstr(said, "- code ok (KL 0.186981)\n") &&
+                 strstr(said, differs ? "- italian differs (KL 0.412345, expected 0.186981)\n" : "- italian ok (KL 0.186981)\n") &&
+                 strstr(title, differs ? "results differ" : "results ok") &&
+                 strstr(b.p, differs ? "results different on 1 of 5 texts.**" : "results as expected on 5 texts of 5.**") &&
+                 (strstr(b.p, "Results differ on Italian: same first choice 81.2%") != NULL) == differs &&
+                 (strstr(b.p, "please share this report") != NULL) == differs &&
+                 strstr(b.p, "| Writing | 81.2% | 81.2% | 0.186981 | 0.186981 | ok |\n");
+        }
+        if (kl) fclose(kl);
+        if (out) fclose(out);
+    }
+    ok = ok && magma_benchmark_checks("check code: same first choice 1.00%, expected 1.00%; KL 0.1, expected 0.1; ok\n", &f) != 0 &&
+         magma_benchmark_checks("results not checked: no reference for this model (key 12)\n", &f) == 0 && !f.n_check &&
+         strcmp(f.not_checked, "no reference for this model") == 0;
+    magma_bytes_free(&b);
+    return report(ok, "benchmark: the results' check read, said and reported, one that differs and one not done too");
+}
+
+// The short check's reference and score (check.h): a file read back, one cut anywhere or with an id past the
+// vocabulary refused; a model equal to the reference at 0 and one that is not at the divergence's own value;
+// the steps of a text with no prompt; the verdict, a number that is not one included.
+static int test_check(void) {
+    enum { NV = 64, N = 40, FIRST = 8 };
+    magma_bytes b = {0};
+    const uint32_t head[3] = {NV, MAGMA_CHECK_TOP, MAGMA_CHECK_TEXTS};
+    float logits[NV];
+    double sum = 0;
+    for (int i = 0; i < NV; i++) logits[i] = (float)(3 - 0.25 * i), sum += exp(logits[i]);
+    int bad = magma_bytes_put(&b, "MAGMACHK", 8) || magma_bytes_put(&b, head, sizeof head);
+    for (int k = 0; k < MAGMA_CHECK_TEXTS; k++) {
+        char name[16] = "text";
+        const uint32_t size[3] = {k == MAGMA_CHECK_TEXTS - 1 ? 0 : FIRST, FIRST, N};
+        bad = bad || magma_bytes_put(&b, name, sizeof name) || magma_bytes_put(&b, size, sizeof size);
+        for (uint32_t i = 0; i < N; i++) bad = bad || magma_bytes_put(&b, &i, sizeof i);
+        for (int i = 0; i < (N - FIRST) * MAGMA_CHECK_TOP; i++) {
+            const magma_check_prob p = {(uint32_t)i % MAGMA_CHECK_TOP, (float)(logits[i % MAGMA_CHECK_TOP] - log(sum))};
+            bad = bad || magma_bytes_put(&b, &p, sizeof p);
+        }
+    }
+    magma_check_ref r, cut;
+    char err[256] = "";
+    int ok = !bad && magma_check_ref_read(&r, b.p, b.n, err, sizeof err) == 0;
+    if (!ok) {
+        printf("  %s\n", err);
+        magma_bytes_free(&b);
+        return report(0, "the short check's reference read");
+    }
+    for (size_t n = 0; n < b.n && ok; n += n < 64 ? 1 : 997) ok = magma_check_ref_read(&cut, b.p, n, err, sizeof err) != 0;
+    const uint32_t past = NV;
+    memcpy(b.p + 8 + sizeof head + 16 + 12, &past, sizeof past);
+    ok = ok && magma_check_ref_read(&cut, b.p, b.n, err, sizeof err) != 0;
+    int failed = report(ok, "the short check's reference read, one cut or with an id past the vocabulary refused");
+    magma_check_sum same = {0}, off = {0};
+    const magma_check_text *t = &r.text[MAGMA_CHECK_TEXTS - 1];
+    magma_check_add(&same, logits, NV, t->top);
+    float other[NV];
+    double q = 0, want = 0, rest_p = 1, rest_q = 1;
+    for (int i = 0; i < NV; i++) other[i] = i == 1 ? 5 : logits[i], q += exp(other[i]);
+    for (int i = 0; i < MAGMA_CHECK_TOP; i++) {
+        const double pi = exp(logits[i]) / sum, qi = exp(other[i]) / q;
+        want += pi * log(pi / qi), rest_p -= pi, rest_q -= qi;
+    }
+    want += rest_p * log(rest_p / rest_q);
+    magma_check_add(&off, other, NV, t->top);
+    ok = same.same == 1 && fabs(same.kl) < 1e-6 && off.same == 0 && want > 0.1 && fabs(off.kl - want) < 1e-6;
+    uint32_t pos = 0;
+    for (uint32_t n = 1; pos < N; pos += n, n = n % 8 + 1) ok = ok && magma_check_step(t, pos) == (n < N - pos ? n : N - pos);
+    ok = ok && magma_check_step(&r.text[0], FIRST) == 8 && magma_check_step(&r.text[0], N - 3) == 3;
+    const magma_check_want w = {1, 0.2};
+    magma_check_sum s = {.n = 10, .same = 10, .kl = 2.0};
+    ok = ok && magma_check_judge(t, &s, w).ok;
+    s.kl = 2.6;
+    ok = ok && !magma_check_judge(t, &s, w).ok;
+    s.kl = NAN;
+    ok = ok && !magma_check_judge(t, &s, w).ok;
+    s.kl = 2.0, s.same = 8;
+    ok = ok && !magma_check_judge(t, &s, w).ok;
+    magma_check_ref_free(&r);
+    magma_bytes_free(&b);
+    failed |= report(ok, "the short check's divergence, steps and verdict");
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/qwen4-35b-a3b.bin", magma_check_dir());
+    ok = magma_check_ref_open(&r, path, err, sizeof err) == 0;
+    for (int k = 0; ok && k < MAGMA_CHECK_TEXTS; k++) ok = r.text[k].n > r.text[k].n_prompt;
+    magma_check_ref_free(&r);
+    return report(ok, "the short check's own reference opens") | failed;
+}
+
 // magma benchmark's reading of a round and its report: the figures of a run's output as printed, one with
 // a line missing refused; a path's folders never in the report, a name of the Mac or its user withheld
 // wherever it sits in the file's name, and Markdown's own characters left out.
 static int test_benchmark(void) {
-    static const char run[] = "expert cache: 7.45 GB of slots for 10.05 GB of experts, empty, streaming\n"
+    static const char run[] = "memory: auto budget 9.67 GB; forward 0.50, 1021 experts at 3 bits 1.24, GPU overhead 0.10\n"
+                              "expert cache: 7.45 GB of slots for 10.05 GB of experts, empty, streaming\n"
                               "Metal holds 9.86 GB after the open, wired memory +9.88 GB since the open\n"
                               "Metal holds 9.99 GB at the end, wired memory +9.88 GB since the open\n"
                               "expert cache: 7099 experts read as whole layers, 7.10 GB in 1.52 s\n"
                               "gen 0 19 p 0.3 second 18 p 0.3 '4'\n"
-                              "prompt 7936 tokens in 15.2 s, 520.4 tok/s; 256 generated in 3.6 s, 14.1 ms per token\n";
+                              "prompt 7936 tokens in 15.2 s, 520.4 tok/s; 256 generated in 3.6 s, 14.10 ms per token\n"
+                              "76 steps after the prompt, 244 tokens drafted, 183 accepted (75.0%), 3.355 tokens a step\n";
     static const char whole[] = "expert cache: 10.05 GB read in 3.31 s\n"
                                 "Metal holds 12.40 GB after the open, wired memory +12.41 GB since the open\n"
                                 "prompt 7936 tokens in 15.2 s, 520.4 tok/s; 256 generated in 3.6 s, 14.1 ms per token\n";
     magma_benchmark_round r, w, none;
     int ok = magma_benchmark_parse(run, &r) == 0 && r.n_prompt == 7936 && r.n_reply == 256 && r.read == 520.4 &&
              fabs(r.decode - 70.92) < 0.01 && r.cached == 7.45 && r.experts == 10.05 && r.held == 9.86 &&
-             magma_benchmark_parse(whole, &w) == 0 && w.cached == 10.05 && w.experts == 10.05 && w.held == 12.40 &&
-             magma_benchmark_parse(strchr(run, '\n') + 1, &none) != 0 && magma_benchmark_parse("", &none) != 0;
+             r.n_b3 == 1021 && fabs(r.accepted - 0.75) < 1e-9 && magma_benchmark_parse(whole, &w) == 0 && w.n_b3 == 0 &&
+             w.accepted < 0 && w.cached == 10.05 && w.experts == 10.05 && w.held == 12.40 &&
+             magma_benchmark_parse(strstr(run, "Metal"), &none) != 0 && magma_benchmark_parse("", &none) != 0;
     int failed = report(ok, "benchmark: a round's figures read from a run's output, one with a line missing refused");
     static const char *const words[] = {"jane", "studio-of-jane", ""};
     magma_benchmark_facts f = {.model_bytes = 24546591008u, .ram_bytes = 17179869184u, .gpu_cores = 16,
@@ -4523,10 +4640,13 @@ static int test_benchmark(void) {
         magma_benchmark_model(files[k].path, words, 3, f.model);
         ok = ok && magma_benchmark_report(&b, &f) == 0 && magma_bytes_put(&b, "", 1) == 0 && strstr(b.p, files[k].want) &&
              !strcasestr(b.p, "jane") && !strstr(b.p, "/m") && !strstr(b.p, "models") &&
-             strstr(b.p, "| 2 | 520 tok/s | 70.9 tok/s |") && strstr(b.p, "| 9.86 GB, 74% of the experts in it |");
+             strstr(b.p, "| 2 | 520 tok/s | 70.9 tok/s | 75% |") &&
+             strstr(b.p, "| 9.86 GB, 74% of the experts in it, 1021 at 3 bits |") &&
+             strncmp(b.p, "**520 tok/s read, 71 tok/s written, results not checked.**", 58) == 0;
         magma_bytes_free(&b);
     }
     failed |= report(ok, "benchmark: a report with no folder and no name of the Mac or its user");
+    failed |= test_benchmark_checks(&f);
     // Only an explicit ok publishes, once, with the title shown and the report as the whole text.
     static const struct {
         const char *answer;
@@ -4552,8 +4672,9 @@ static int test_benchmark(void) {
         }
         if (ok && got.calls)
             ok = strstr(said, got.title) && strcmp(got.path, "/m/r.md") == 0 &&
-                 strcmp(got.url, "https://github.com/volcanicminds/magma/issues/new?title=Benchmark%3A%20qwen4exp%20on%20"
+                 strcmp(got.url, "https://github.com/volcanicminds/magma/issues/new?title=Benchmark%3A%20"
                                  "Apple%20M1%20Pro%2C%2016%20GB%2C%20magma%20" MAGMA_VERSION
+                                 "%3A%20520%20read%2C%2071%20written%2C%20results%20not%20checked"
                                  "&body=%7C%20Mac%20%7C%20100%25%20%26%20more%20%7C%0A%23%20%C3%A9%3F") == 0;
         if (in) fclose(in);
         if (out) fclose(out);
@@ -6736,6 +6857,7 @@ int magma_selftest(void) {
     failed |= test_aheadfit();
     failed |= test_ask();
     failed |= test_models();
+    failed |= test_check();
     failed |= test_benchmark();
     failed |= test_release();
     failed |= test_budget();

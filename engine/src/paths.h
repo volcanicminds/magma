@@ -13,6 +13,10 @@ const char *magma_kernel_dir(void);
 // "../share/magma/text/ahead.txt" in an install. Never NULL.
 const char *magma_ahead_text(void);
 
+// The folder of the short check's references (check.h), beside the kernels: "../text/check" in a build tree,
+// "../share/magma/text/check" in an install. Never NULL.
+const char *magma_check_dir(void);
+
 // The user's folder, made by magma_home_make only. Never NULL; "" when neither MAGMA_HOME nor HOME is
 // set, which magma_home_make refuses.
 const char *magma_home(void);
