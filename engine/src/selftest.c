@@ -4704,6 +4704,92 @@ static int test_release(void) {
     return report(ok, "release: a newer one told by its numbers, a -dev older than its release, any other address refused");
 }
 
+// magma_json_escape against a character by character one, and read back by the parser.
+static int test_json_escape(void) {
+    enum { MOST = 400 };
+    int same = 1, back = 1, seen = 0;
+    uint32_t rng = 3;
+    for (int c = 0; c < 3000 && same && back; c++) {
+        char text[MOST];
+        magma_bytes got = {0}, want = {0}, doc = {0};
+        const size_t n = (size_t)c % MOST;
+        for (size_t i = 0; i < n; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            const uint32_t r = rng >> 16;
+            // Runs of plain text between the escaped ones; c % 3 == 0: every byte value, UTF-8 or not.
+            text[i] = (char)(c % 3 == 0 ? r & 0xff : r % 5 ? 'a' + r % 26 : "\"\\\n\t\r\b\f\x01\x1f\x7f"[r / 5 % 10]);
+        }
+        int oom = magma_json_escape(&got, text, n);
+        for (size_t i = 0; i < n; i++) {
+            static const char from[] = "\"\\\b\f\n\r\t", to[] = "\"\\bfnrt";
+            const unsigned char b = (unsigned char)text[i];
+            const char *e = b ? strchr(from, b) : NULL;
+            char u[8];
+            if (e) snprintf(u, sizeof u, "\\%c", to[e - from]);
+            else if (b < 0x20) snprintf(u, sizeof u, "\\u%04x", b);
+            oom |= e || b < 0x20 ? magma_bytes_puts(&want, u) : magma_bytes_put(&want, &text[i], 1);
+        }
+        same = !oom && got.n == want.n && (!n || !memcmp(got.p, want.p, n));
+        if (c % 3) {
+            char err[128];
+            oom = magma_bytes_puts(&doc, "\"") || magma_bytes_put(&doc, got.n ? got.p : "", got.n) || magma_bytes_puts(&doc, "\"");
+            magma_json_doc *d = oom ? NULL : magma_json_parse(doc.p, doc.n, err, sizeof err);
+            const magma_json *j = d ? magma_json_root(d) : NULL;
+            back = j && j->type == MAGMA_J_STRING && j->str.len == n && !memcmp(j->str.s, text, n);
+            magma_json_free(d);
+        }
+        // planted: a byte of the text changed
+        if (n) {
+            magma_bytes off = {0};
+            text[n / 2] = text[n / 2] == 'z' ? 'y' : 'z';
+            seen += !magma_json_escape(&off, text, n) && (off.n != got.n || memcmp(off.p, got.p, got.n) != 0);
+            magma_bytes_free(&off);
+        }
+        magma_bytes_free(&got);
+        magma_bytes_free(&want);
+        magma_bytes_free(&doc);
+    }
+    return report(same && back && seen > 2900, "json: text escaped as character by character, and read back the same");
+}
+
+// The settings file: every option of serve written and read back into the same command line.
+static int test_settings(void) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[1024], path[1100], err[512] = "";
+    snprintf(dir, sizeof dir, "%s/magma-settings-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) return report(0, "settings: a temporary directory");
+    snprintf(path, sizeof path, "%s/a \"b\".json", dir);
+    char *argv[] = {"magma", "--cache", "6.5", "--experts", "4", "serve", "/m/a \"model\" \\ \xC3\xA9.gguf", "--ctx", "16384",
+                    "--port", "8081", "--temp", "0.25", "--state-dir", "/tmp/x y", "--state-gb", "1.5", "--docker"};
+    magma_args a, b;
+    int argc = 0, ok = magma_args_parse((int)(sizeof argv / sizeof argv[0]), argv, &a) == 0;
+    char **back = NULL;
+    if (!ok) return report(0, "settings: a command line to write");
+    ok = magma_settings_write(path, &a, err, sizeof err) == 0 &&
+         magma_settings_argv(path, "magma", &argc, &back, err, sizeof err) == 0;
+    int same = ok && magma_args_parse(argc, back, &b) == 0;
+    if (same) {
+        same = b.cmd == a.cmd && b.n_pos == a.n_pos && !strcmp(a.pos[0], b.pos[0]);
+        for (int o = MAGMA_OPT_NONE + 1; o < MAGMA_OPT_COUNT; o++) {
+            if (!magma_cmd_takes(a.cmd, (magma_opt)o) || magma_opts[o].state == MAGMA_OPT_DIAGNOSTIC) continue;
+            const char *x = magma_args_text(&a, (magma_opt)o), *y = magma_args_text(&b, (magma_opt)o);
+            const int eq = magma_args_num(&a, (magma_opt)o) == magma_args_num(&b, (magma_opt)o) &&
+                           (magma_opts[o].type != MAGMA_T_TEXT || (!x == !y && (!x || !strcmp(x, y))));
+            if (!eq) printf("  %s: %s, read back %s\n", magma_opts[o].name, x ? x : "none", y ? y : "none");
+            same &= eq;
+        }
+        magma_args_free(&b);
+    }
+    if (!same) printf("  %s\n", err);
+    int failed = report(same, "settings: a command line written to its file reads back the same");
+    for (int i = 0; back && i < argc; i++) free(back[i]);
+    free(back);
+    magma_args_free(&a);
+    unlink(path);
+    rmdir(dir);
+    return failed;
+}
+
 static int test_models(void) {
     const char *tmp = getenv("TMPDIR");
     char dir[1024], path[1100], err[1024] = "";
@@ -5127,6 +5213,51 @@ static int test_draft_text(void) {
     return failed;
 }
 
+// magma_draft_ngram's definition written out: the longest n with an earlier occurrence, the latest one.
+// back: how many of the last places are left out, 0 for the definition, 1 for a planted defect.
+static uint32_t ngram_plain(const uint32_t *h, uint32_t n_hist, uint32_t n_max, uint32_t n_min, uint32_t most,
+                            uint32_t back, uint32_t *out) {
+    for (uint32_t n = n_max; n >= n_min && n; n--)
+        for (uint32_t end = n_hist > back ? n_hist - 1 - back : 0; end >= n; end--) {
+            uint32_t k = 0;
+            while (k < n && h[end - n + k] == h[n_hist - n + k]) k++;
+            if (k < n) continue;
+            uint32_t len = 0;
+            while (len < most && end + len < n_hist) {
+                out[len] = h[end + len];
+                len++;
+            }
+            return len;
+        }
+    return 0;
+}
+
+// magma_draft_ngram on random histories of few words, so that n-grams of every length recur.
+static int test_draft_ngram(void) {
+    enum { MOST = 60, CASES = 60000 };
+    int same = 1;
+    uint32_t rng = 7, found[6] = {0}, other = 0;
+    for (uint32_t c = 0; c < CASES && same; c++) {
+        uint32_t h[MOST], a[8] = {0}, b[8] = {0}, w[8] = {0};
+        const uint32_t n_hist = c % (MOST + 1), words = 2 + c / 7 % 9, n_max = 1 + c % 5, n_min = c / 5 % (n_max + 1),
+                       most = 1 + c / 3 % 8;
+        for (uint32_t i = 0; i < n_hist; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            h[i] = (rng >> 16) % words;
+        }
+        const uint32_t n = magma_draft_ngram(h, n_hist, n_max, n_min, most, a);
+        // No n-gram of 0 tokens: n_min 0 drafts nothing.
+        const uint32_t m = n_min ? ngram_plain(h, n_hist, n_max, n_min, most, 0, b) : 0;
+        const uint32_t x = n_min ? ngram_plain(h, n_hist, n_max, n_min, most, 1, w) : 0;
+        same = n == m && !memcmp(a, b, sizeof a);
+        found[n_max] += n > 0;
+        other += x != n || memcmp(a, w, sizeof a) != 0;
+    }
+    int all = 1;
+    for (uint32_t n = 1; n <= 5; n++) all &= found[n] > 0;
+    return report(same && all && other, "draft: an n-gram's follow-up as its definition finds it, a planted missed place seen");
+}
+
 // magma_draft_ngram on hand-made histories.
 static int test_draft(void) {
     int failed = 0;
@@ -5165,7 +5296,7 @@ static int test_draft(void) {
     failed |= report(set && magma_draft_copy(&t, 2, 4, 4, out) == 4 && out[0] == 1 && out[1] == 2 && out[2] == 3 && out[3] == 1,
                      "draft: a copy repeats a period shorter than itself");
     magma_draft_text_free(&t);
-    return failed | test_draft_text();
+    return failed | test_draft_text() | test_draft_ngram();
 }
 
 // The sampler's order written out: larger logit first, equal logits by lower id.
@@ -5502,6 +5633,8 @@ static int test_shared_draw(void) {
     return failed;
 }
 
+static int allow_only(void *ctx, uint32_t id) { return id == *(const uint32_t *)ctx; }
+
 static int test_sampler(void) {
     int failed = 0;
     magma_mt m;
@@ -5548,6 +5681,16 @@ static int test_sampler(void) {
     magma_mt_seed(&m, 42u);
     const uint32_t tie_id = magma_sample(&s, &m, tied, 4, NULL, NULL, cand);
     failed |= report(tie_id == 1 && magma_mt_uniform(&m) == want[1], "sampler: temperature 0 with top-k off, the lower id of a tie and one draw");
+    // A forced token is taken without the sampler, with its one draw (server.c): the same as here.
+    int alone = 1;
+    for (int k = 0; k < 8; k++) {
+        const uint32_t only = (uint32_t)k % 4;
+        const magma_sampling one = {.temp = k & 1 ? 1.0f : 0.0f, .top_p = k & 2 ? 0.5f : 1.0f, .min_p = k & 4 ? 0.1f : 0.0f,
+                                    .top_k = k & 2 ? 20 : 0};
+        magma_mt_seed(&m, 42u);
+        alone &= magma_sample(&one, &m, logits, 4, allow_only, (void *)&only, cand) == only && magma_mt_uniform(&m) == want[1];
+    }
+    failed |= report(alone, "sampler: a token allowed alone is taken with one draw, whatever the settings");
     s = (magma_sampling){.temp = 1.0f, .top_p = 1.0f, .min_p = 0.0f, .top_k = 0};
     memset(count, 0, sizeof count);
     magma_mt_seed(&m, 7u);
@@ -6857,6 +7000,8 @@ int magma_selftest(void) {
     failed |= test_aheadfit();
     failed |= test_ask();
     failed |= test_models();
+    failed |= test_json_escape();
+    failed |= test_settings();
     failed |= test_check();
     failed |= test_benchmark();
     failed |= test_release();
