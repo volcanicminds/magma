@@ -157,15 +157,21 @@ typedef struct {
 // A growing reply parsed again after each token, as a streamed one is: the scans of its reasoning
 // and its content resume where the last call's stopped, since until's verdict on a whole symbol
 // does not change as the text grows, so a reply of T tokens reads about T tokens' bytes in all
-// instead of T^2/2. The calls are parsed again from their start.
+// instead of T^2/2. The calls are parsed again from their start: magma_reply_stream_due says when
+// that can close one more.
 // Zeroed to start, magma_reply_stream_free after.
 typedef struct {
     magma_reply rep;
     magma_reply_scan reasoning, content;
+    int in_calls;  // the content has ended at a call: only calls grow from here
+    size_t seen;   // the bytes magma_reply_stream_due has looked at
 } magma_reply_stream;
 
 // magma_reply_parse with complete 0 into st->rep, valid until the next call; text must extend
 // the last call's text (the same reply, grown), kind and tools the same.
 int magma_reply_stream_parse(magma_reply_stream *st, magma_chat_kind kind, const char *text, size_t n,
                              const uint8_t *tag, const magma_tools *tools);
+// Whether a parse of text, grown since the last call, can show a reader of closed calls more than the
+// last parse did: always before the calls, then only once another </function> line is read.
+int magma_reply_stream_due(magma_reply_stream *st, const char *text, size_t n);
 void magma_reply_stream_free(magma_reply_stream *st);

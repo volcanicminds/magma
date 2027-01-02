@@ -356,8 +356,6 @@ static int grammar_accept(const server *s, const magma_tools *t, magma_tc *g, in
 
 static int allow_mask(void *ctx, uint32_t id) { return ((const uint8_t *)ctx)[id]; }
 
-static int allow_one(void *ctx, uint32_t id) { return id == *(const uint32_t *)ctx; }
-
 // ---------------------------------------------------------------- the request
 
 typedef struct {
@@ -1237,8 +1235,8 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
         const int64_t forced = magma_rb_forced(&rb);
         uint32_t id;
         if (forced >= 0) {
-            uint32_t only = (uint32_t)forced;
-            id = magma_sample(&q.smp, &rng, logits, s->n_vocab, allow_one, &only, s->cand);
+            id = (uint32_t)forced;
+            (void)magma_mt_uniform(&rng);  // the draw the sampler takes for one candidate too
         } else {
             id = shared ? magma_sample_noise(&q.smp, noise, pos, logits, s->n_vocab, NULL, NULL, s->cand)
                         : magma_sample(&q.smp, &rng, logits, s->n_vocab, NULL, NULL, s->cand);
@@ -1291,7 +1289,8 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
         if (pos + 1 >= s->o->n_ctx) a.stop = STOP_LIMIT, more = 0;
         if (more && q.n_predict >= 0 && a.n_gen >= (size_t)q.n_predict) a.stop = STOP_LIMIT, more = 0;
         if (magma_tok_is_eog(s->tok, id)) a.stop = STOP_EOS, more = 0;
-        if (streaming && more && utf8_whole((const uint8_t *)text.text.p, text.text.n) == text.text.n) {
+        if (streaming && more && utf8_whole((const uint8_t *)text.text.p, text.text.n) == text.text.n &&
+            magma_reply_stream_due(&grown, text.text.p, text.text.n)) {
             const int prc = reply_parse_more(s, &text, &tools, &grown);
             if (prc < 0 || prc == 2) {
                 fail = prc < 0 ? "out of memory" : MAGMA_REPLY_DEEP;

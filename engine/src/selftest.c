@@ -6110,6 +6110,37 @@ static int stream_same(magma_chat_kind kind, const magma_tools *t, const char *t
     return ok;
 }
 
+// What a reader of closed calls gets from the parses magma_reply_stream_due asks for, against a parse
+// of every prefix: the same reasoning, content and closed calls at each. short_by drops bytes from the
+// window it looks back over, the planted defect. 1 when all are the same; *skipped counts the parses saved.
+static int due_same(magma_chat_kind kind, const magma_tools *t, const char *text, size_t n, const uint8_t *tag,
+                    size_t short_by, size_t *skipped) {
+    static const uint8_t len[] = {1, 11, 12, 7, 8};
+    magma_reply_stream all = {0}, due = {0};
+    int ok = 1;
+    for (size_t k = 0; ok && k <= n; k++) {
+        int cut = 0;
+        for (size_t j = k > 12 ? k - 12 : 0; tag && j < k; j++) cut |= tag[j] && k < j + len[tag[j]];
+        if (cut) continue;
+        const int ask = magma_reply_stream_due(&due, text, k);
+        due.seen += short_by;
+        const int a = magma_reply_stream_parse(&all, kind, text, k, tag, t);
+        if (ask) ok = magma_reply_stream_parse(&due, kind, text, k, tag, t) == a;
+        else ++*skipped;
+        uint32_t na = 0, nd = 0;
+        while (na < all.rep.n_call && all.rep.call[na].closed) na++;
+        while (nd < due.rep.n_call && due.rep.call[nd].closed) nd++;
+        ok = ok && na == nd && bytes_same(&all.rep.reasoning, &due.rep.reasoning) &&
+             bytes_same(&all.rep.content, &due.rep.content);
+        for (uint32_t i = 0; ok && i < na; i++)
+            ok = bytes_same(&all.rep.call[i].name, &due.rep.call[i].name) &&
+                 bytes_same(&all.rep.call[i].args, &due.rep.call[i].args);
+    }
+    magma_reply_stream_free(&all);
+    magma_reply_stream_free(&due);
+    return ok;
+}
+
 // A streamed reply's parse resumed after each token is the whole parse.
 static int test_reply_stream(const magma_tools *t, const magma_tools *t4) {
     int failed = 0;
@@ -6137,6 +6168,13 @@ static int test_reply_stream(const magma_tools *t, const magma_tools *t4) {
         ok &= stream_same(MAGMA_CHAT_QWEN35, t, called[i], strlen(called[i]), NULL) &&
               stream_same(MAGMA_CHAT_QWEN35, &par, called[i], strlen(called[i]), NULL);
     failed |= report(ok, "stream parse: Ornith's growing replies with calls as parsed whole, every prefix");
+    size_t skipped = 0, skip_short = 0;
+    int due = 1, due_short = 1;
+    for (size_t i = 0; i < sizeof called / sizeof *called; i++) {
+        due &= due_same(MAGMA_CHAT_QWEN35, t, called[i], strlen(called[i]), NULL, 0, &skipped) &&
+               due_same(MAGMA_CHAT_QWEN35, &par, called[i], strlen(called[i]), NULL, 0, &skipped);
+        due_short &= due_same(MAGMA_CHAT_QWEN35, t, called[i], strlen(called[i]), NULL, 1, &skip_short);
+    }
     static const char *const q4[] = {
         "\x03why \xC3\xA9\n\x04Hi there\n\n\x01\n<function=read>\n</function>\n\x02",
         "\x03 r\n\nmore\n\x04\n\ncontent \xff end",
@@ -6153,8 +6191,13 @@ static int test_reply_stream(const magma_tools *t, const magma_tools *t4) {
         const size_t n = q4_spell(q4[i], text, tag, sizeof text);
         ok &= n && stream_same(MAGMA_CHAT_QWEN4, NULL, text, n, tag) && stream_same(MAGMA_CHAT_QWEN4, t4, text, n, tag) &&
               stream_same(MAGMA_CHAT_QWEN4, &par4, text, n, tag);
+        due &= n && due_same(MAGMA_CHAT_QWEN4, NULL, text, n, tag, 0, &skipped) &&
+               due_same(MAGMA_CHAT_QWEN4, t4, text, n, tag, 0, &skipped) &&
+               due_same(MAGMA_CHAT_QWEN4, &par4, text, n, tag, 0, &skipped);
     }
     failed |= report(ok, "stream parse: Qwen4's growing replies, tags as tokens, as parsed whole, every prefix");
+    failed |= report(due && skipped > 100, "stream parse: the parses left out of an open call change nothing that is sent, every prefix");
+    failed |= report(!due_short, "stream parse: a planted window one byte short misses a call's end");
     // planted: a text that does not extend the last one leaves the resumed scan's stale bytes
     magma_reply_stream st = {0};
     magma_reply whole = {0};

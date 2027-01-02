@@ -279,6 +279,7 @@ enum { SP_START, SP_BLANK, SP_NL1, SP_NL2, SP_TABS };
 
 static const char LIT_OPEN[] = "<tool_call>\n";
 static const char LIT_CLOSE[] = "</tool_call>";
+static const char LIT_FN_END[] = "</function>\n";
 static const char LIT_TRUE[] = "true" DELIM;
 static const char LIT_FALSE[] = "false" DELIM;
 static const char LIT_NULL[] = "null" DELIM;
@@ -388,7 +389,7 @@ static int step(magma_tc *g, uint8_t c) {
             any |= m == 0;
         }
         if (popcount64(g->seen) == (int)t->n_required) {
-            const int m = match3(g->buf, g->n, "</function>\n", "", 0, "");
+            const int m = match3(g->buf, g->n, LIT_FN_END, "", 0, "");
             if (m == 1) {
                 enter_lit(g, LIT_CLOSE, sizeof LIT_CLOSE - 1, 0, PH_SPACE);
                 return 0;
@@ -1249,7 +1250,7 @@ static int parse_tool(const pctx *x, size_t *pos, const magma_tool *t, callbuf *
         }
         if (!found) break;
     }
-    if ((r = lit(x, &q, "</function>\n", 12)) != R_OK) return r;
+    if ((r = lit(x, &q, LIT_FN_END, sizeof LIT_FN_END - 1)) != R_OK) return r;
     if (b->quote) put(b, "\"", 1);
     b->quote = 0;
     close_braces(b);
@@ -1363,6 +1364,7 @@ static int parse(magma_chat_kind kind, const char *text, size_t n, const uint8_t
         const int u = q4 ? until_put(&x, pos, q4_starts, 3, &e, &out->content, cs, &oom)
                          : until_put(&x, pos, starts, 1, &e, &out->content, cs, &oom);
         if (u == U_MORE) goto done;
+        if (st && u == U_FOUND) st->in_calls = 1;  // a delimiter cut by the end may still be text
         pos = skip_space(&x, e);
         do r = parse_call(&x, &pos, out);
         while (r == R_OK && tools->parallel);
@@ -1394,6 +1396,13 @@ int magma_reply_stream_parse(magma_reply_stream *st, magma_chat_kind kind, const
     for (uint32_t i = 0; i < r->n_call; i++) call_free(&r->call[i]);
     r->n_call = 0;
     return parse(kind, text, n, tag, 0, tools, r, st);
+}
+
+int magma_reply_stream_due(magma_reply_stream *st, const char *text, size_t n) {
+    const size_t back = sizeof LIT_FN_END - 2;  // the line may have begun in the bytes already seen
+    const size_t from = st->seen > back ? st->seen - back : 0;
+    st->seen = n;
+    return !st->in_calls || memmem(text + from, n - from, LIT_FN_END, sizeof LIT_FN_END - 1) != NULL;
 }
 
 void magma_reply_stream_free(magma_reply_stream *st) {
