@@ -4756,16 +4756,20 @@ static int test_json_escape(void) {
 // The settings file: every option of serve written and read back into the same command line.
 static int test_settings(void) {
     const char *tmp = getenv("TMPDIR");
-    char dir[1024], path[1100], err[512] = "";
+    char dir[1024], path[1100], old[1100], err[512] = "";
     snprintf(dir, sizeof dir, "%s/magma-settings-XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(dir)) return report(0, "settings: a temporary directory");
     snprintf(path, sizeof path, "%s/a \"b\".json", dir);
+    snprintf(old, sizeof old, "%s/old.json", dir);
     char *argv[] = {"magma", "--cache", "6.5", "--experts", "4", "serve", "/m/a \"model\" \\ \xC3\xA9.gguf", "--ctx", "16384",
                     "--port", "8081", "--temp", "0.25", "--state-dir", "/tmp/x y", "--state-gb", "1.5", "--docker"};
     magma_args a, b;
     int argc = 0, ok = magma_args_parse((int)(sizeof argv / sizeof argv[0]), argv, &a) == 0;
     char **back = NULL;
     if (!ok) return report(0, "settings: a command line to write");
+    // The file replaced, not written in place: a second name of the old one still reads it whole.
+    FILE *f = fopen(path, "w");
+    const int linked = f && fputs("old", f) >= 0 && fclose(f) == 0 && link(path, old) == 0;
     ok = magma_settings_write(path, &a, err, sizeof err) == 0 &&
          magma_settings_argv(path, "magma", &argc, &back, err, sizeof err) == 0;
     int same = ok && magma_args_parse(argc, back, &b) == 0;
@@ -4783,6 +4787,12 @@ static int test_settings(void) {
     }
     if (!same) printf("  %s\n", err);
     int failed = report(same, "settings: a command line written to its file reads back the same");
+    size_t old_len = 0;
+    char *old_text = linked ? magma_file_read(old, 64, &old_len, err, sizeof err) : NULL;
+    failed |= report(old_text && old_len == 3 && !memcmp(old_text, "old", 3),
+                     "settings: the old file is replaced whole, never written over");
+    free(old_text);
+    unlink(old);
     for (int i = 0; back && i < argc; i++) free(back[i]);
     free(back);
     magma_args_free(&a);

@@ -891,20 +891,10 @@ int magma_settings_write(const char *path, const magma_args *a, char *err, size_
         }
     }
     bad = bad || put(&b, n ? "\n  }\n}\n" : "}\n}\n");
-    if (bad) {
-        free(b.p);
-        magma_errf(err, err_len, "out of memory");
-        return -1;
-    }
-    FILE *f = fopen(path, "w");
-    const int ok = f && fwrite(b.p, 1, b.n, f) == b.n;
-    const int closed = f && fclose(f) == 0;
+    if (bad) magma_errf(err, err_len, "out of memory");
+    const int rc = bad ? -1 : magma_file_replace(path, b.p, b.n, err, err_len);
     free(b.p);
-    if (!ok || !closed) {
-        magma_errf(err, err_len, "%s: %s", path, strerror(errno));
-        return -1;
-    }
-    return 0;
+    return rc;
 }
 
 magma_opt magma_opt_by_key(magma_cmd c, const char *key) {
