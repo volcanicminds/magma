@@ -175,7 +175,7 @@ typedef struct {
     uint64_t uses_steps;           // the expert cache's decode steps when its use profile was last written
     magma_http_req held;           // a request the warm took, for the loop to serve first
     int has_held;
-    double last_request, last_chat;  // when the last request and the last chat request ended (now_s)
+    double last_request, last_chat;  // when the last request and the last chat with a prompt ended (now_s)
     int kept;                        // the driver's keep holds the weights and the expert cache
 } server;
 
@@ -1059,6 +1059,9 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
     // the wait for the first token: its marks and when the prompt's start was found and computed
     io_mark io_start = {0}, io_first = {0};
     double t_begun = 0, t_computed = 0;
+    int begun = 0;            // the prompt's turn came: a request refused before it leaves a rested model at rest
+    size_t pos = 0;           // where the next token goes
+    int64_t last = -1;        // the pick not yet fed, for a forward queued ahead (magma_serve_driver's settle)
     const char *fail = NULL;  // a server error after the request was accepted
     a.fmt = fmt;
     const char *prefix = fmt == API_ANTHROPIC ? "msg_" : "chatcmpl-";
@@ -1128,6 +1131,7 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
     io_start = io_now(s);
     a.t_start = now_s();
     // A rested model's dropped weights are read back here, inside the wait for the first token.
+    begun = 1;
     keep_warm(s);
     a.n_prompt = n_ids;
     int roomed = !s->drv->room || s->drv->room(s->drv->ctx, (uint32_t)n_ids) == 0;
@@ -1192,8 +1196,8 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
             goto failed;
         }
         const size_t held = rc_prompt ? magma_fwd_position(s->f) : to;
-        for (size_t pos = from; pos < held; pos++)
-            if (cache_push(s, ids[pos])) {
+        for (size_t i = from; i < held; i++)
+            if (cache_push(s, ids[i])) {
                 fail = "out of memory";
                 goto failed;
             }
@@ -1224,8 +1228,7 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
         streaming = 1;
     }
     for (size_t i = 0; q.smp.pen && i < n_ids; i++) magma_pen_add(&q.pen, ids, i + 1);
-    size_t pos = n_ids;  // where the next token goes
-    int64_t last = -1;   // the pick not yet fed, for a forward queued ahead (magma_serve_driver's settle)
+    pos = n_ids;
     for (;;) {
         const float *logits = s->drv->logits(s->drv->ctx);
         // common_sampler_sample: the budget's forced token, else the chain, then the grammar's
@@ -1392,7 +1395,7 @@ gone:
 
 done:
     magma_awake_end();
-    s->last_chat = now_s();
+    if (begun) s->last_chat = now_s();
     // A forward queued ahead takes the last pick after the reply is out, the held tokens then ending
     // with it (a later prompt rendering the turn's end tag there reuses it); a failure, or a forward
     // that took no pick, leaves the forward to the reset below through finish.
