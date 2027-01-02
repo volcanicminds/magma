@@ -320,15 +320,37 @@ static int cmd_rows(const char *path, const char *prefix) {
     return ok ? 0 : 1;
 }
 
-// Text of a token from tokenizer.ggml.tokens, for display; "?" when absent.
-static magma_str token_text(const magma_gguf *g, uint32_t id) {
+// The address of every TEXT_MARK-th string of tokenizer.ggml.tokens, for token_text; NULL when it cannot be had.
+#define TEXT_MARK 64
+static const uint8_t **token_marks(const magma_gguf *g) {
+    uint64_t n;
+    const uint8_t *p;
+    char err[128];
+    if (magma_gguf_array(g, "tokenizer.ggml.tokens", MAGMA_V_STRING, &n, &p, err, sizeof err) != 0) return NULL;
+    const uint8_t **mark = calloc(n / TEXT_MARK + 1, sizeof *mark), *end = g->base + g->len;
+    for (uint64_t i = 0; mark && i < n; i++) {
+        uint64_t len;
+        if (i % TEXT_MARK == 0) mark[i / TEXT_MARK] = p;
+        if (end - p < 8 || (memcpy(&len, p, 8), (uint64_t)(end - p) - 8 < len)) {
+            free(mark);
+            return NULL;
+        }
+        p += 8 + len;
+    }
+    return mark;
+}
+
+// Text of a token from tokenizer.ggml.tokens, for display; "?" when absent. Walked from the nearest of
+// token_marks' addresses, from the first string with a NULL mark.
+static magma_str token_text(const magma_gguf *g, const uint8_t *const *mark, uint32_t id) {
     magma_str s = { "?", 1 };
     uint64_t n;
     const uint8_t *p;
     char err[128];
     if (magma_gguf_array(g, "tokenizer.ggml.tokens", MAGMA_V_STRING, &n, &p, err, sizeof err) != 0 || id >= n) return s;
     const uint8_t *end = g->base + g->len;
-    for (uint32_t i = 0;; i++) {
+    if (mark) p = mark[id / TEXT_MARK];
+    for (uint32_t i = mark ? id / TEXT_MARK * TEXT_MARK : 0;; i++) {
         uint64_t len;
         if (end - p < 8) return s;
         memcpy(&len, p, 8);
@@ -486,13 +508,13 @@ static int cmd_ref(const char *path, int trace, int like_cpu, int mtp, const mag
                     for (int q = 0; q < k; q++) taken |= top[q] == v;
                     if (!taken && (top[k] == UINT32_MAX || logits[v] > logits[top[k]])) top[k] = v;
                 }
-                const magma_str s = token_text(&m.gguf, top[k]);
+                const magma_str s = token_text(&m.gguf, NULL, top[k]);
                 printf("top %d: %u '%.*s' logit %.4f\n", k + 1, top[k], (int)s.len, s.ptr, logits[top[k]]);
             }
         }
         if (i + 1 >= (uint32_t)n_prompt) {
             if (gen == n_gen) break;
-            const magma_str s = token_text(&m.gguf, best);
+            const magma_str s = token_text(&m.gguf, NULL, best);
             printf("next %u '%.*s'\n", best, (int)s.len, s.ptr);
             fflush(stdout);
             if (++gen == n_gen) break;
@@ -552,6 +574,7 @@ typedef struct {
 // The model on the GPU with a forward of n_ctx positions.
 typedef struct {
     magma_model m;
+    const uint8_t **marks;  // token_marks, for the picks `generate` prints; NULL without
     int opened, mapped;
     magma_gpu *gpu;
     magma_weights w;
@@ -880,6 +903,7 @@ static void engine_close(engine *e) {
     t[3] = now();
     if (e->gpu) magma_gpu_close(e->gpu);
     t[4] = now();
+    free(e->marks);  // into the model's file
     if (e->opened) magma_model_close(&e->m);
     t[5] = now();
     if (ran)
@@ -1763,13 +1787,18 @@ static int engine_advance(engine *e, const uint32_t *before, uint32_t token, uin
 static const uint32_t DF_EXPLORE[] = {MAGMA_DF_BLOCK, 2, 1};
 #define DF_EXPLORE_EVERY 32
 
-// A step's ms at k rows: at 1 row its moving mean (a forward of its own, engine_step); from 2 rows
+// What df_cost_of answers from: at 1 row the moving mean (a forward of its own, engine_step); from 2 rows
 // up the line through the moving means of the counts timed, each weighing its steps up to
 // DF_COST_SPAN, so a count timed once, perhaps in a step that read many experts, moves it little
-// (from 2 to 8 rows the step's cost is linear: 42.09, 54.38, 65.85, 77.56 ms, 5.77t). -1 when
-// that cannot be had: 1 row not timed, or fewer than two counts from 2 up.
-static double df_cost_of(const engine *e, uint32_t k) {
-    if (k == 1) return e->df_seen[1] ? e->df_cost[1] : -1;
+// (from 2 to 8 rows the step's cost is linear: 42.09, 54.38, 65.85, 77.56 ms, 5.77t).
+typedef struct {
+    double one;  // -1: 1 row not timed
+    double at0, slope;
+    int line;  // 0: fewer than two counts from 2 up timed
+} df_costs;
+
+static df_costs df_costs_now(const engine *e) {
+    df_costs c = {.one = e->df_seen[1] ? e->df_cost[1] : -1};
     double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
     uint32_t counts = 0;
     for (uint32_t j = 2; j <= MAGMA_DF_BLOCK; j++) {
@@ -1782,9 +1811,17 @@ static double df_cost_of(const engine *e, uint32_t k) {
         sxy += w * j * e->df_cost[j];
         counts++;
     }
-    if (counts < 2) return -1;
-    const double slope = (sw * sxy - sx * sy) / (sw * sxx - sx * sx);
-    return (sy - slope * sx) / sw + slope * k;
+    if (counts < 2) return c;
+    c.line = 1;
+    c.slope = (sw * sxy - sx * sy) / (sw * sxx - sx * sx);
+    c.at0 = (sy - c.slope * sx) / sw;
+    return c;
+}
+
+// A step's ms at k rows, -1 when c cannot say.
+static double df_cost_of(const df_costs *c, uint32_t k) {
+    if (k == 1) return c->one;
+    return c->line ? c->at0 + c->slope * k : -1;
 }
 
 // The rows of a cycle whose draft proposed m tokens, est[i] the chance the target takes the first
@@ -1795,11 +1832,12 @@ static uint32_t df_rows_chosen(engine *e, uint32_t m, const float *est) {
     const uint32_t c = e->df_cycles++, turns = sizeof DF_EXPLORE / sizeof DF_EXPLORE[0];
     const uint32_t turn = c < turns ? c : c % DF_EXPLORE_EVERY == 0 ? (c / DF_EXPLORE_EVERY) % turns : turns;
     if (turn < turns && DF_EXPLORE[turn] <= m + 1) return DF_EXPLORE[turn];
+    const df_costs costs = df_costs_now(e);
     uint32_t best = m + 1;
     double best_rate = -1, expect = 1;
     for (uint32_t k = 1; k <= m + 1; k++) {
         if (k > 1) expect += est[k - 2];
-        const double cost = df_cost_of(e, k);
+        const double cost = df_cost_of(&costs, k);
         if (cost < 0) continue;
         const double rate = expect / (cost + e->df_draft);
         if (rate > best_rate) {
@@ -1832,7 +1870,8 @@ static void df_observe(engine *e, uint32_t r, uint32_t token) {
         e->df_refits++;
         e->df_refit_s += now() - t0;
     }
-    const double cost = df_cost_of(e, e->df_k), alone = df_cost_of(e, 1);
+    const df_costs costs = df_costs_now(e);
+    const double cost = df_cost_of(&costs, e->df_k), alone = df_cost_of(&costs, 1);
     if (e->df_cap || cost < 0 || alone < 0) return;
     e->df_yields++;
     const double w = e->df_yields < DF_YIELD_SPAN ? e->df_yields : DF_YIELD_SPAN;
@@ -2817,7 +2856,7 @@ static int print_pick(const engine *e, const float *logits, uint32_t pick, uint3
         fprintf(stderr, "position %u: the GPU picks token %u, the CPU %u\n", pos, pick, id[0]);
         return -1;
     }
-    const magma_str s = token_text(&e->m.gguf, id[0]);
+    const magma_str s = token_text(&e->m.gguf, e->marks, id[0]);
     printf("gen %u %u p %.6f second %u p %.6f '%.*s'\n", gen, id[0], p[0], id[1], p[1], (int)s.len, s.ptr);
     fflush(stdout);
     return 0;
@@ -3009,6 +3048,7 @@ static int cmd_generate(const char *path, uint32_t ctx, uint32_t n_gen, uint32_t
     const step_stats s0 = e.steps;
     const magma_fwd_ple_time p0 = magma_fwd_ple_waits(e.f);
     memset(e.steps.slowest, 0, sizeof e.steps.slowest);  // the generation's own slowest steps
+    if (ok) e.marks = token_marks(&e.m.gguf);
     ok = ok && print_pick(&e, magma_fwd_logits(e.f), magma_fwd_best(e.f), 0, n_prompt - 1) == 0;
     if (ok) hist[n_hist++] = gen_token(forced, 0, magma_fwd_best(e.f), &agree);
     pick_queue later = {.e = &e};

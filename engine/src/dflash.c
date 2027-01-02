@@ -881,13 +881,14 @@ static uint32_t row_top(const magma_dflash *d, magma_df_vocab vocab, const float
                           MAGMA_DF_TOP, n, val, id);
 }
 
-// The codebooks' edge from token prev to token id under selector row s.
-static float edge_of(const magma_dflash *d, uint32_t prev, const float *s, uint32_t id) {
+// The codebooks' edges from token prev to each of the n tokens at id under selector row s.
+static void edges_of(const magma_dflash *d, uint32_t prev, const float *s, const uint32_t *id, uint32_t n, float *edge) {
     const uint32_t R = d->hp.sel_rank;
-    float edge = 0.0f;
-    for (uint32_t r = 0; r < R; r++)
-        edge += bf16_at(d->pred, (uint64_t)prev * R + r) * s[r] * bf16_at(d->succ, (uint64_t)id * R + r);
-    return edge;
+    for (uint32_t i = 0; i < n; i++) edge[i] = 0.0f;
+    for (uint32_t r = 0; r < R; r++) {
+        const float half = bf16_at(d->pred, (uint64_t)prev * R + r) * s[r];
+        for (uint32_t i = 0; i < n; i++) edge[i] += half * bf16_at(d->succ, (uint64_t)id[i] * R + r);
+    }
 }
 
 void magma_dflash_candidates(const magma_dflash *d, magma_df_candidates *c) {
@@ -897,8 +898,7 @@ void magma_dflash_candidates(const magma_dflash *d, magma_df_candidates *c) {
         c->n[p] = row_top(d, d->vocab, logits, p, c->val[p], c->id[p]);
         const uint32_t parents = p ? c->n[p - 1] : 1;
         for (uint32_t j = 0; j < parents; j++)
-            for (uint32_t k = 0; k < c->n[p]; k++)
-                c->edge[p][j][k] = edge_of(d, p ? c->id[p - 1][j] : d->anchor, s, c->id[p][k]);
+            edges_of(d, p ? c->id[p - 1][j] : d->anchor, s, c->id[p], c->n[p], c->edge[p][j]);
     }
 }
 
@@ -957,11 +957,11 @@ void magma_dflash_chain(const magma_dflash *d, uint32_t anchor, magma_df_vocab v
     uint32_t prev = anchor;
     for (uint32_t p = 0; p < P; p++) {
         const float *s = sel + (uint64_t)p * R;
-        float score[MAGMA_DF_TOP];
+        float score[MAGMA_DF_TOP], edge[MAGMA_DF_TOP];
         const uint32_t n = cand[p];
+        edges_of(d, prev, s, id[p], n, edge);
         for (uint32_t i = 0; i < n; i++)
-            score[i] = text ? DF_LOGIT * val[p][i] + DF_EDGE * edge_of(d, prev, s, id[p][i])
-                            : val[p][i] + edge_of(d, prev, s, id[p][i]);
+            score[i] = text ? DF_LOGIT * val[p][i] + DF_EDGE * edge[i] : val[p][i] + edge[i];
         if (text) {
             uint32_t votes[MAGMA_DF_TOP][MAGMA_DRAFT_LENGTHS], all[MAGMA_DRAFT_LENGTHS];
             magma_draft_votes(&d->text, out, p, id[p], n, votes, all);
