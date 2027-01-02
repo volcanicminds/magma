@@ -105,17 +105,11 @@ int magma_benchmark_checks(const char *out, magma_benchmark_facts *f) {
     return f->n_check == MAGMA_CHECK_TEXTS || *f->not_checked ? 0 : -1;
 }
 
-void magma_benchmark_check_line(const magma_check_result *r, FILE *out) {
-    if (r->ok) fprintf(out, "- %s ok (KL %.6f)\n", r->name, r->kl);
-    else if (fabs(r->kl - r->want_kl) >= 5e-7) fprintf(out, "- %s differs (KL %.6f, expected %.6f)\n", r->name, r->kl, r->want_kl);
-    else fprintf(out, "- %s differs (same first choice %.1f%%, expected %.1f%%)\n", r->name, 100 * r->same, 100 * r->want_same);
-}
+// A KL's difference from the expected one in percent, to the tenth shown, so that none is "-0.0".
+static double off_percent(const magma_check_result *r) { return round(1000 * magma_check_off(r)) / 10 + 0.0; }
 
-// The texts whose results are as expected.
-static int checks_ok(const magma_benchmark_facts *f) {
-    int n = 0;
-    for (int k = 0; k < f->n_check; k++) n += f->check[k].ok;
-    return n;
+void magma_benchmark_check_line(const magma_check_result *r, FILE *out) {
+    fprintf(out, "- %s: KL %.6f, expected %.6f, difference %+.1f%%\n", r->name, r->kl, r->want_kl, off_percent(r));
 }
 
 static void means(const magma_benchmark_facts *f, double *read, double *decode) {
@@ -127,11 +121,12 @@ static void means(const magma_benchmark_facts *f, double *read, double *decode) 
 }
 
 void magma_benchmark_title(const magma_benchmark_facts *f, char out[256]) {
+    char said[MAGMA_CHECK_SAID];
     double read, decode;
     means(f, &read, &decode);
     snprintf(out, 256, "Benchmark: %s, %.0f GB, magma " MAGMA_VERSION ": %.0f read, %.0f written, results %s", f->chip,
              f->ram_bytes / 1073741824.0, read, decode,
-             !f->n_check ? "not checked" : checks_ok(f) == f->n_check ? "ok" : "differ");
+             !f->n_check ? "not checked" : magma_check_verdict(f->check, said) ? "within the limits" : "differ");
 }
 
 // A text's name as a title has it.
@@ -141,37 +136,34 @@ static const char *titled(const char *name, char out[16]) {
     return out;
 }
 
-// The report's first lines: the speeds, the results' verdict and the table of the texts.
-static int put_results(magma_bytes *b, const magma_benchmark_facts *f) {
-    char t[512], name[16];
+// The report's first lines: the speeds.
+static int put_speeds(magma_bytes *b, const magma_benchmark_facts *f) {
+    char t[128];
     double read, decode;
     means(f, &read, &decode);
-    const int n_ok = checks_ok(f);
-    snprintf(t, sizeof t, "**%.0f tok/s read, %.0f tok/s written, results ", read, decode);
-    int bad = magma_bytes_puts(b, t);
-    if (!f->n_check) snprintf(t, sizeof t, "not checked.**\n\nResults not checked: %s.\n\n", f->not_checked);
-    else if (n_ok == f->n_check) snprintf(t, sizeof t, "as expected on %d texts of %d.**\n\n", n_ok, f->n_check);
-    else snprintf(t, sizeof t, "different on %d of %d texts.**\n\n", f->n_check - n_ok, f->n_check);
-    bad = bad || magma_bytes_puts(b, t);
-    if (!f->n_check) return bad;
+    snprintf(t, sizeof t, "**%.0f tok/s read, %.0f tok/s written**\n\n", read, decode);
+    return magma_bytes_puts(b, t);
+}
+
+// The report's last lines: the results' figures on each text, then one verdict on them all.
+static int put_results(magma_bytes *b, const magma_benchmark_facts *f) {
+    char t[512], name[16], said[MAGMA_CHECK_SAID];
+    if (!f->n_check) {
+        snprintf(t, sizeof t, "\n**Results not checked: %s.**\n", f->not_checked);
+        return magma_bytes_puts(b, t);
+    }
+    int bad = magma_bytes_puts(b, "\n| Text | Same first choice | Expected | KL | Expected | Difference |\n"
+                                  "| --- | --- | --- | --- | --- | --- |\n");
     for (int k = 0; k < f->n_check && !bad; k++) {
         const magma_check_result *r = &f->check[k];
-        if (r->ok) continue;
-        snprintf(t, sizeof t, "Results differ on %s: same first choice %.1f%%, expected %.1f%%; KL %.6f, expected %.6f.\n",
-                 titled(r->name, name), 100 * r->same, 100 * r->want_same, r->kl, r->want_kl);
+        snprintf(t, sizeof t, "| %s | %.1f%% | %.1f%% | %.6f | %.6f | %+.1f%% |\n", titled(r->name, name), 100 * r->same,
+                 100 * r->want_same, r->kl, r->want_kl, off_percent(r));
         bad = magma_bytes_puts(b, t);
     }
-    if (n_ok < f->n_check)
-        bad = bad || magma_bytes_puts(b, "This Mac's GPU may compute something wrong: please share this report.\n\n");
-    bad = bad || magma_bytes_puts(b, "| Text | Same first choice | Expected | KL | Expected | |\n"
-                                   "| --- | --- | --- | --- | --- | --- |\n");
-    for (int k = 0; k < f->n_check && !bad; k++) {
-        const magma_check_result *r = &f->check[k];
-        snprintf(t, sizeof t, "| %s | %.1f%% | %.1f%% | %.6f | %.6f | %s |\n", titled(r->name, name), 100 * r->same,
-                 100 * r->want_same, r->kl, r->want_kl, r->ok ? "ok" : "**differs**");
-        bad = magma_bytes_puts(b, t);
-    }
-    return bad || magma_bytes_puts(b, "\n*Against a less compressed copy of the same model. KL: lower is closer.*\n\n");
+    const int within = magma_check_verdict(f->check, said);
+    snprintf(t, sizeof t, "\n*Against a less compressed copy of the same model. KL: lower is closer.*\n\n**%s**%s\n", said,
+             within ? "" : " This Mac's GPU may compute something wrong: please share this report.");
+    return bad || magma_bytes_puts(b, t);
 }
 
 int magma_benchmark_report(magma_bytes *b, const magma_benchmark_facts *f) {
@@ -199,14 +191,14 @@ int magma_benchmark_report(magma_bytes *b, const magma_benchmark_facts *f) {
              f->ple ? ", its n-gram table in a file of its own" : "", f->drafter ? "yes" : "no",
              *f->options ? f->options : "none", r->held, r->experts > 0 ? 100 * r->cached / r->experts : 100.0, b3, before,
              after, r->n_prompt, r->n_reply);
-    int bad = put_results(b, f) || magma_bytes_puts(b, t);
+    int bad = put_speeds(b, f) || magma_bytes_puts(b, t);
     for (int k = 0; k < MAGMA_BENCHMARK_ROUNDS && !bad; k++) {
         char kept[16] = "none";
         if (r[k].accepted >= 0) snprintf(kept, sizeof kept, "%.0f%%", 100 * r[k].accepted);
         snprintf(t, sizeof t, "| %d | %.0f tok/s | %.1f tok/s | %s |\n", k + 1, r[k].read, r[k].decode, kept);
         bad = magma_bytes_puts(b, t);
     }
-    return bad ? -1 : 0;
+    return bad || put_results(b, f) ? -1 : 0;
 }
 
 static void sysctl_text(const char *name, char *out, size_t len) {

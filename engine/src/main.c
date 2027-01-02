@@ -2785,15 +2785,20 @@ static int cmd_check(const char *path, int changed) {
         if (ok && !room) printf("results not checked: the expert cache is too small for them\n");
         const double t0 = now();
         uint32_t n = 0;
+        magma_check_result r[MAGMA_CHECK_TEXTS];
         for (int k = 0; ok && room && k < MAGMA_CHECK_TEXTS; k++) {
             magma_check_sum s = {0};
             if (!(ok = check_text(&e, &ref.text[k], &s) == 0)) break;
-            const magma_check_result r = magma_check_judge(&ref.text[k], &s, magma_check_expect(file, k));
-            magma_check_print(&r, stdout);
+            r[k] = magma_check_score(&ref.text[k], &s, magma_check_expect(file, k));
+            magma_check_print(&r[k], stdout);
             fflush(stdout);
             n += ref.text[k].n;
         }
-        if (ok && room) printf("%u tokens checked in %.1f s, %u experts held at 3 bits\n", n, now() - t0, e.n_b3);
+        if (ok && room) {
+            char said[MAGMA_CHECK_SAID];
+            magma_check_verdict(r, said);
+            printf("%u tokens checked in %.1f s, %u experts held at 3 bits\n%s\n", n, now() - t0, e.n_b3, said);
+        }
         engine_close(&e);
     }
     magma_check_ref_free(&ref);

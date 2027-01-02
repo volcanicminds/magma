@@ -12,6 +12,7 @@
 #define MAGMA_CHECK_TEXTS 5
 #define MAGMA_CHECK_TOP 20    // the likeliest tokens a scored position keeps, best first
 #define MAGMA_CHECK_CTX 8192  // the context the check opens, the benchmark's
+#define MAGMA_CHECK_SAID 160  // the bytes of the verdict's sentence
 
 typedef struct {
     uint32_t id;
@@ -63,13 +64,16 @@ const char *magma_check_ref_name(const magma_check_file *f);
 magma_check_want magma_check_expect(const magma_check_file *f, int k);
 uint32_t magma_check_b3(const magma_check_file *f);
 
-// A text's result as magma kl prints it and magma benchmark reads it.
+// A text's result as magma kl prints it and magma benchmark reads it: figures only, the verdict is on the five.
 typedef struct {
     char name[16];
     double same, want_same, kl, want_kl;
-    int ok;
 } magma_check_result;
-magma_check_result magma_check_judge(const magma_check_text *t, const magma_check_sum *s, magma_check_want want);
+magma_check_result magma_check_score(const magma_check_text *t, const magma_check_sum *s, magma_check_want want);
+// How far the KL is from the expected one, as a share of it: 0.1 for 10% over.
+double magma_check_off(const magma_check_result *r);
+// The verdict on the five texts in a sentence, and whether they are within the limits.
+int magma_check_verdict(const magma_check_result r[MAGMA_CHECK_TEXTS], char out[MAGMA_CHECK_SAID]);
 void magma_check_print(const magma_check_result *r, FILE *out);
 // The result on the line at s; 0, or -1 when the line is not one.
 int magma_check_parse(const char *s, magma_check_result *r);

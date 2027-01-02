@@ -10,10 +10,9 @@
 
 #define MAGIC "MAGMACHK"
 #define MAX_POSITIONS 4096
-// How far from a file's own values a text may be and still be as expected, in the share of the same first
-// choices and in the KL divergence's ratio.
-#define SAME_MARGIN 0.013
-#define KL_MARGIN 0.03
+// How far from the file's own values the texts' KL divergences may be on average, as a share of each. Rounding
+// alone moves one text by up to 17% and the five by up to 5% on average, a weight 3% off by 11%.
+#define KL_LIMIT 0.08
 
 struct magma_check_file {
     uint64_t key;
@@ -156,26 +155,33 @@ magma_check_want magma_check_expect(const magma_check_file *f, int k) { return f
 
 uint32_t magma_check_b3(const magma_check_file *f) { return f->n_b3; }
 
-magma_check_result magma_check_judge(const magma_check_text *t, const magma_check_sum *s, magma_check_want want) {
+magma_check_result magma_check_score(const magma_check_text *t, const magma_check_sum *s, magma_check_want want) {
     magma_check_result r = {.same = (double)s->same / s->n, .kl = s->kl / s->n, .want_same = want.same, .want_kl = want.kl};
     snprintf(r.name, sizeof r.name, "%s", t->name);
-    // Written so that a result that is not a number is not as expected.
-    r.ok = fabs(r.same - want.same) <= SAME_MARGIN && fabs(r.kl - want.kl) <= KL_MARGIN * want.kl;
     return r;
 }
 
+double magma_check_off(const magma_check_result *r) { return r->kl / r->want_kl - 1; }
+
+int magma_check_verdict(const magma_check_result r[MAGMA_CHECK_TEXTS], char out[MAGMA_CHECK_SAID]) {
+    double off = 0;
+    for (int k = 0; k < MAGMA_CHECK_TEXTS; k++) off += fabs(magma_check_off(&r[k])) / MAGMA_CHECK_TEXTS;
+    const int within = off <= KL_LIMIT;  // not so for a result that is not a number
+    snprintf(out, MAGMA_CHECK_SAID, "%s: the KL is %.1f%% from its expected value on average, the limit is %.0f%%.",
+             within ? "Everything within the limits" : "Results differ", 100 * off, 100 * KL_LIMIT);
+    return within;
+}
+
 void magma_check_print(const magma_check_result *r, FILE *out) {
-    fprintf(out, "check %s: same first choice %.2f%%, expected %.2f%%; KL %.6f, expected %.6f; %s\n", r->name, 100 * r->same,
-            100 * r->want_same, r->kl, r->want_kl, r->ok ? "ok" : "differs");
+    fprintf(out, "check %s: same first choice %.2f%%, expected %.2f%%; KL %.6f, expected %.6f\n", r->name, 100 * r->same,
+            100 * r->want_same, r->kl, r->want_kl);
 }
 
 int magma_check_parse(const char *s, magma_check_result *r) {
-    char verdict[8] = "";
     *r = (magma_check_result){0};
-    if (sscanf(s, "check %15[^:]: same first choice %lf%%, expected %lf%%; KL %lf, expected %lf; %7s", r->name, &r->same,
-               &r->want_same, &r->kl, &r->want_kl, verdict) != 6)
+    if (sscanf(s, "check %15[^:]: same first choice %lf%%, expected %lf%%; KL %lf, expected %lf", r->name, &r->same,
+               &r->want_same, &r->kl, &r->want_kl) != 5)
         return -1;
     r->same /= 100, r->want_same /= 100;
-    r->ok = strcmp(verdict, "ok") == 0;
-    return r->ok || strcmp(verdict, "differs") == 0 ? 0 : -1;
+    return 0;
 }

@@ -43,7 +43,7 @@ int magma_benchmark_parse(const char *out, magma_benchmark_round *r);
 // Reads the results' check from magma kl's output: every text's, or the reason it gives for none. 0, or -1
 // when neither is there.
 int magma_benchmark_checks(const char *out, magma_benchmark_facts *f);
-// A text's line on the terminal, "- italian ok (KL 0.186981)".
+// A text's line on the terminal, "- italian: KL 0.186981, expected 0.186981, difference +0.0%".
 void magma_benchmark_check_line(const magma_check_result *r, FILE *out);
 
 // The name of the file at path for the report, its folders left out; when it holds one of the n words
