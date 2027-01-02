@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <stdio.h>
@@ -158,11 +159,29 @@ static int json_type(const char *v) {
     return !*s || *s == ';';
 }
 
-static int refuse(magma_http_req *r, int status, const char *why, char *err, size_t err_len) {
-    char body[256];
+static int send_reply(int fd, int status, const char *content_type, const char *body, size_t n) {
+    char head[256];
+    const int h = snprintf(head, sizeof head,
+                           "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                           status, reason(status), content_type, n);
+    return write_all(fd, head, (size_t)h) == 0 && write_all(fd, body, n) == 0 ? 0 : -1;
+}
+
+// How long a refused request's unread rest is read for, at most, and never past the request's deadline.
+#define DRAIN_S 1.0
+
+// Answers a request refused before it was read whole. A close with bytes unread resets the connection, and a
+// client still sending loses the answer: the rest is read and dropped first, until the client closes.
+static int refuse(magma_http_req *r, double deadline, int status, const char *why, char *err, size_t err_len) {
+    char body[256], rest[16384];
     const int n = snprintf(body, sizeof body, "{\"error\":{\"code\":%d,\"message\":\"%s\",\"type\":\"invalid_request_error\"}}",
                            status, why);
-    magma_http_reply(r, status, "application/json; charset=utf-8", body, (size_t)n);
+    if (send_reply(r->fd, status, "application/json; charset=utf-8", body, (size_t)n) == 0 && shutdown(r->fd, SHUT_WR) == 0) {
+        const double by = fmin(deadline, now_s() + DRAIN_S);
+        while (read_by(r->fd, rest, sizeof rest, by) > 0) {}
+    }
+    close(r->fd);
+    r->fd = -1;
     magma_errf(err, err_len, "%s", why);
     return -1;
 }
@@ -184,9 +203,9 @@ static int read_request(const magma_http_server *srv, magma_http_req *r, char *e
     size_t n = 0;
     char *end = NULL;
     while (!end) {
-        if (n == MAGMA_HTTP_MAX_HEADER) return refuse(r, 431, "request header too large", err, err_len);
+        if (n == MAGMA_HTTP_MAX_HEADER) return refuse(r, deadline, 431, "request header too large", err, err_len);
         const ssize_t got = read_by(r->fd, buf + n, MAGMA_HTTP_MAX_HEADER - n, deadline);
-        if (got == -2) return refuse(r, 408, too_slow, err, err_len);
+        if (got == -2) return refuse(r, deadline, 408, too_slow, err, err_len);
         if (got <= 0) return magma_errf(err, err_len, "connection closed before the request was read"), -1;
         n += (size_t)got;
         buf[n] = 0;
@@ -194,42 +213,42 @@ static int read_request(const magma_http_server *srv, magma_http_req *r, char *e
     }
     char target[1024];
     if (sscanf(buf, "%7s %1023s HTTP/1.%*c", r->method, target) != 2)
-        return refuse(r, 400, "malformed request line", err, err_len);
+        return refuse(r, deadline, 400, "malformed request line", err, err_len);
     target[strcspn(target, "?")] = 0;
-    if (strlen(target) >= sizeof r->path) return refuse(r, 404, "path too long", err, err_len);
+    if (strlen(target) >= sizeof r->path) return refuse(r, deadline, 404, "path too long", err, err_len);
     strcpy(r->path, target);
     end[2] = 0;  // the header block ends at its last CRLF
     char value[256];
     if (header(buf, "Host", value, sizeof value) != 0 || !host_ok(srv, value))
-        return refuse(r, 400, "the Host header must name the server's address or localhost "
+        return refuse(r, deadline, 400, "the Host header must name the server's address or localhost "
                               "(host.docker.internal needs serve --docker)", err, err_len);
     if (header(buf, "Transfer-Encoding", value, sizeof value) == 0)
-        return refuse(r, 411, "chunked request bodies are not supported: send Content-Length", err, err_len);
+        return refuse(r, deadline, 411, "chunked request bodies are not supported: send Content-Length", err, err_len);
     const int post = strcmp(r->method, "POST") == 0;
     if (post && (header(buf, "Content-Type", value, sizeof value) != 0 || !json_type(value)))
-        return refuse(r, 415, "POST bodies must be sent as Content-Type: application/json", err, err_len);
+        return refuse(r, deadline, 415, "POST bodies must be sent as Content-Type: application/json", err, err_len);
     unsigned long long len = 0;
     if (header(buf, "Content-Length", value, sizeof value) == 0) {
         char *e;
         errno = 0;
         len = strtoull(value, &e, 10);
         if (errno || e == value || *e || !isdigit((unsigned char)value[0]))
-            return refuse(r, 400, "invalid Content-Length", err, err_len);
+            return refuse(r, deadline, 400, "invalid Content-Length", err, err_len);
     } else if (post) {
-        return refuse(r, 411, "POST without Content-Length", err, err_len);
+        return refuse(r, deadline, 411, "POST without Content-Length", err, err_len);
     }
-    if (len > MAGMA_HTTP_MAX_BODY) return refuse(r, 413, "request body too large", err, err_len);
+    if (len > MAGMA_HTTP_MAX_BODY) return refuse(r, deadline, 413, "request body too large", err, err_len);
     if (header(buf, "Expect", value, sizeof value) == 0 && strcasecmp(value, "100-continue") == 0 &&
         write_all(r->fd, "HTTP/1.1 100 Continue\r\n\r\n", 25) != 0)
         return magma_errf(err, err_len, "connection closed before the request was read"), -1;
     const size_t head = (size_t)(end + 4 - buf), have = n - head;
-    if (!(r->body = malloc(len + 1))) return refuse(r, 500, "out of memory", err, err_len);
+    if (!(r->body = malloc(len + 1))) return refuse(r, deadline, 500, "out of memory", err, err_len);
     const size_t first = have < len ? have : (size_t)len;  // a client sending more than it declared: cut
     memcpy(r->body, buf + head, first);
     r->body_n = first;
     while (r->body_n < len) {
         const ssize_t got = read_by(r->fd, r->body + r->body_n, (size_t)len - r->body_n, deadline);
-        if (got == -2) return refuse(r, 408, too_slow, err, err_len);
+        if (got == -2) return refuse(r, deadline, 408, too_slow, err, err_len);
         if (got <= 0)
             return magma_errf(err, err_len, "connection closed before the body was read (%zu of %llu bytes)", r->body_n,
                             len), -1;
@@ -265,11 +284,7 @@ int magma_http_next(const magma_http_server *srv, magma_http_req *r, char *err, 
 }
 
 int magma_http_reply(magma_http_req *r, int status, const char *content_type, const char *body, size_t n) {
-    char head[256];
-    const int h = snprintf(head, sizeof head,
-                           "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-                           status, reason(status), content_type, n);
-    const int rc = r->fd >= 0 && write_all(r->fd, head, (size_t)h) == 0 && write_all(r->fd, body, n) == 0 ? 0 : -1;
+    const int rc = r->fd >= 0 ? send_reply(r->fd, status, content_type, body, n) : -1;
     if (r->fd >= 0) close(r->fd);
     r->fd = -1;
     return rc;

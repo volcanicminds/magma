@@ -6699,10 +6699,12 @@ static int test_reply(void) {
 typedef struct {
     int port;
     const char *msg;
+    size_t more;  // bytes sent after msg, in one write
     double gap_s;
     int half_close;
     int status;  // the response's status, 0 when none came
     int closed;  // the server closed the connection within the wait
+    int reset;   // it was reset while msg or more was written, or while the answer was read
 } http_client;
 
 static void *http_client_run(void *p) {
@@ -6720,6 +6722,16 @@ static void *http_client_run(void *p) {
             i += (size_t)w;
             if (c->gap_s > 0) nanosleep(&(struct timespec){0, (long)(c->gap_s * 1e9)}, NULL);
         }
+        char *more = c->more ? calloc(1, c->more) : NULL;
+        for (size_t i = 0; more && i < c->more;) {
+            const ssize_t w = write(fd, more + i, c->more - i);
+            if (w <= 0) {
+                c->reset = 1;
+                break;
+            }
+            i += (size_t)w;
+        }
+        free(more);
         if (c->half_close) shutdown(fd, SHUT_WR);
         char buf[4096], sink[512];
         size_t got = 0;
@@ -6728,6 +6740,7 @@ static void *http_client_run(void *p) {
             const ssize_t r = got < sizeof buf - 1 ? read(fd, buf + got, sizeof buf - 1 - got) : read(fd, sink, sizeof sink);
             if (r <= 0) {  // end of stream, or a reset after the server closed with bytes unread
                 c->closed = 1;
+                c->reset |= r < 0;
                 break;
             }
             if (got < sizeof buf - 1) got += (size_t)r;
@@ -6821,6 +6834,40 @@ static int test_http(void) {
         failed |= report(ok, cases[i].what);
     }
     failed |= report(gone_ok && gone_seen == gone_want, "http: a client waiting for its answer is open, one that closed is gone");
+    // Refused on the header alone with the body on its way: a close with bytes unread is a reset, and a
+    // client that fails in its write, or in a read, drops the answer.
+    static const struct {
+        const char *fmt;
+        int status;
+    } refused[] = {
+        {"POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Type: text/plain\r\nContent-Length: 90000\r\n\r\n", 415},
+        {"POST /v1/models HTTP/1.1\r\nHost: host.docker.internal:%d\r\nContent-Length: 90000\r\n\r\n", 400},
+        {"POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\n"
+         "Content-Length: 99999999\r\n\r\n", 413},
+    };
+    static const size_t more[] = {90000, 900000};  // past one read of the header; the second past a socket's room too
+
+    int told = 1;
+    srv.docker = 0;
+    for (size_t k = 0; k < 2 * (sizeof refused / sizeof refused[0]); k++) {
+        const size_t i = k / 2;
+        char msg[512];
+        snprintf(msg, sizeof msg, refused[i].fmt, p);
+        http_client c = {.port = p, .msg = msg, .more = more[k % 2]};
+        pthread_t th;
+        if (pthread_create(&th, NULL, http_client_run, &c) != 0) return report(0, "http: client thread");
+        magma_http_req r;
+        const double t0 = now();
+        const int rc = magma_http_next(&srv, &r, err, sizeof err);
+        const double took = now() - t0;
+        pthread_join(th, NULL);
+        const int ok = rc == -1 && r.fd == -1 && c.status == refused[i].status && !c.reset && took < 1.5;
+        if (!ok)
+            printf("  rc %d, status %d in place of %d, %s, %.2f s\n", rc, c.status, refused[i].status,
+                   c.reset ? "reset" : "not reset", took);
+        told &= ok;
+    }
+    failed |= report(told, "http: a request refused with its body unread gets the answer, not a reset");
     magma_http_close(&srv);
     return failed;
 }
