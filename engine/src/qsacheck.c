@@ -106,7 +106,8 @@ static int check_pool(magma_qsa_check *c, uint32_t il, const magma_fwd_qsa *s, u
     double top = 0, worst = 0;
     uint32_t at = 0;
     for (uint32_t i = 0; i < n; i++) {
-        const double d = fabs((double)c->out[i] - (double)s->pooled[(size_t)p * n + i]);
+        double d = fabs((double)c->out[i] - (double)s->pooled[(size_t)p * n + i]);
+        if (isnan(d)) d = INFINITY;  // a NaN passes every comparison below
         if (fabs(c->out[i]) > top) top = fabs(c->out[i]);
         if (d > worst) {
             worst = d;
@@ -164,7 +165,9 @@ static int check_sparse(magma_qsa_check *c, uint32_t il, const magma_fwd_qsa *s,
             for (uint32_t i = 0; i < n; i++) b += fabs((double)c->q[h * n + i] * c->pooled[(size_t)p * n + i]);
         b *= scale;
         if (b > bound_max) bound_max = b;
-        const double d = fabs((double)s->score[p] - (double)c->score[p]), rel = b > 0 ? d / b : d;
+        double d = fabs((double)s->score[p] - (double)c->score[p]);
+        if (isnan(d)) d = INFINITY;  // as in check_pool
+        const double rel = b > 0 ? d / b : d;
         if (rel > c->score_err) {
             c->score_err = rel;
             c->score_err_pos = pos;
