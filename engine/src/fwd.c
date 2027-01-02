@@ -2496,7 +2496,6 @@ int magma_fwd_state_read(magma_fwd *f, const magma_fwd_state_pos *s, magma_fwd_s
         f->mtp_done = s->mtp_done;
         f->mtp_src = s->mtp_has_h ? MTP_H_ROWS : MTP_H_NONE;
     }
-    f->seq++;
     return 0;
 }
 
@@ -5613,6 +5612,7 @@ int magma_fwd_prompt(magma_fwd *f, const uint32_t *tokens, uint32_t n, uint32_t 
     f->p = f->p_held ? f->p_prompt : f->p_step;
     char ret_err[512];
     if (f->x && magma_experts_return(f->x, ret_err, sizeof ret_err) && rc >= 0) {
+        magma_fwd_reset(f);
         magma_errf(err, err_len, "%s", ret_err);
         return -1;
     }

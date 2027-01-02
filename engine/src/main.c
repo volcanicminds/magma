@@ -4650,6 +4650,17 @@ static int cmd_restorecheck(const char *path, const char *ids_path) {
                        (unsigned long long)diff, (unsigned long long)ROWS * nv, (unsigned long long)diff_pool);
             n_diff += diff + diff_pool;
         }
+        // A reset voids every checkpoint, one taken after a state read back too.
+        if (ok) {
+            magma_fwd_reset(e.f);
+            st.at = 0;
+            st.out = 1;
+            ok = magma_fwd_state_read(e.f, &at, mem_part, &st, err, sizeof err) == 0 && save_said(e.f, c);
+            magma_fwd_reset(e.f);
+            const int stale = ok && magma_fwd_restore(e.f, c, err, sizeof err) == 0;
+            if (stale) printf("position %u: a checkpoint of before the reset is restored\n", n);
+            n_diff += (uint64_t)stale;
+        }
         if (ok) printf("position %u: a state of %llu bytes\n", n, (unsigned long long)st.len);
         free(st.p);
     }
