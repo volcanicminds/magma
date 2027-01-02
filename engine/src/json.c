@@ -159,11 +159,15 @@ static magma_json *parse_string(parser *p) {
         const unsigned char c = p->s[p->i];
         if (c < 0x20) return fail(p, "control character in a string");
         if (c != '\\') {
-            const size_t k = utf8_len(p->s + p->i, p->n - p->i);
-            if (!k) return fail(p, "invalid UTF-8 in a string");
-            memcpy(out + len, p->s + p->i, k);
-            len += k;
-            p->i += k;
+            // A run up to the next escape, control character or quote, the closing one at the latest.
+            const size_t from = p->i;
+            while (p->s[p->i] >= 0x20 && p->s[p->i] != '"' && p->s[p->i] != '\\') {
+                const size_t k = utf8_len(p->s + p->i, p->n - p->i);
+                if (!k) return fail(p, "invalid UTF-8 in a string");
+                p->i += k;
+            }
+            memcpy(out + len, p->s + from, p->i - from);
+            len += p->i - from;
             continue;
         }
         const unsigned char e = p->s[++p->i];
@@ -486,9 +490,11 @@ static int dump_string(magma_bytes *o, const char *s, size_t n) {
 }
 
 int magma_json_escape(magma_bytes *o, const char *s, size_t n) {
+    size_t from = 0;  // the first byte not written yet
     for (size_t i = 0; i < n; i++) {
         const unsigned char c = (unsigned char)s[i];
-        const char *esc = NULL;
+        if (c >= 0x20 && c != '"' && c != '\\') continue;
+        const char *esc;
         char u[8];
         switch (c) {
         case '"': esc = "\\\""; break;
@@ -498,15 +504,12 @@ int magma_json_escape(magma_bytes *o, const char *s, size_t n) {
         case '\n': esc = "\\n"; break;
         case '\r': esc = "\\r"; break;
         case '\t': esc = "\\t"; break;
-        default:
-            if (c < 0x20) {
-                snprintf(u, sizeof u, "\\u%04x", c);
-                esc = u;
-            }
+        default: snprintf(u, sizeof u, "\\u%04x", c); esc = u;
         }
-        if (esc ? magma_bytes_puts(o, esc) : magma_bytes_put(o, &s[i], 1)) return -1;
+        if (magma_bytes_put(o, s + from, i - from) || magma_bytes_puts(o, esc)) return -1;
+        from = i + 1;
     }
-    return 0;
+    return magma_bytes_put(o, s + from, n - from);
 }
 
 // tojson's text, or with compact set nlohmann's dump().

@@ -12,6 +12,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -57,16 +58,25 @@ void magma_http_close(magma_http_server *srv) {
     srv->fd = -1;
 }
 
-static int write_all(int fd, const char *p, size_t n) {
+// The n parts of v in order, in as few packets as they fit: one call for all of them, more only after
+// a short write. Changes v.
+static int write_parts(int fd, struct iovec *v, int n) {
     while (n) {
-        const ssize_t w = write(fd, p, n);
+        ssize_t w = v->iov_len ? writev(fd, v, n) : 0;
         if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) return -1;  // the client is gone, or stopped reading for the write timeout
-        p += w;
-        n -= (size_t)w;
+        if (w < 0 || (w == 0 && v->iov_len)) return -1;  // the client is gone, or stopped reading for the write timeout
+        for (; n && (size_t)w >= v->iov_len; v++, n--) w -= (ssize_t)v->iov_len;
+        if (n) {
+            v->iov_base = (char *)v->iov_base + w;
+            v->iov_len -= (size_t)w;
+        }
     }
     return 0;
 }
+
+static struct iovec part(const char *p, size_t n) { return (struct iovec){(void *)(uintptr_t)p, n}; }
+
+static int write_all(int fd, const char *p, size_t n) { return write_parts(fd, (struct iovec[]){part(p, n)}, 1); }
 
 static const char *reason(int status) {
     switch (status) {
@@ -164,7 +174,7 @@ static int send_reply(int fd, int status, const char *content_type, const char *
     const int h = snprintf(head, sizeof head,
                            "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
                            status, reason(status), content_type, n);
-    return write_all(fd, head, (size_t)h) == 0 && write_all(fd, body, n) == 0 ? 0 : -1;
+    return write_parts(fd, (struct iovec[]){part(head, (size_t)h), part(body, n)}, 2);
 }
 
 // How long a refused request's unread rest is read for, at most, and never past the request's deadline.
@@ -300,10 +310,11 @@ int magma_http_sse_send(magma_http_req *r, const char *payload, size_t n) { retu
 
 int magma_http_sse_event(magma_http_req *r, const char *event, const char *payload, size_t n) {
     if (r->fd < 0) return -1;
-    if (event && (write_all(r->fd, "event: ", 7) || write_all(r->fd, event, strlen(event)) || write_all(r->fd, "\n", 1)))
-        return -1;
-    return write_all(r->fd, "data: ", 6) == 0 && write_all(r->fd, payload, n) == 0 && write_all(r->fd, "\n\n", 2) == 0 ? 0
-                                                                                                                       : -1;
+    struct iovec v[] = {part("event: ", 7), part(event, event ? strlen(event) : 0), part("\ndata: ", 7), part(payload, n),
+                        part("\n\n", 2)};
+    if (event) return write_parts(r->fd, v, 5);
+    v[2] = part("data: ", 6);
+    return write_parts(r->fd, v + 2, 3);
 }
 
 int magma_http_gone(const magma_http_req *r) {

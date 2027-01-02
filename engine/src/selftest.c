@@ -60,6 +60,7 @@
 #include "syscheck.h"
 #include "paths.h"
 #include "tokenizer.h"
+#include "unicode.h"
 #include "version.h"
 #include "wizard.h"
 
@@ -431,6 +432,19 @@ static int test_tok_latin(void) {
     ok = ok && magma_tok_latin(&g, N + 1, got, err, sizeof err) != 0;
     magma_gguf_close(&g);
     return report(ok, "tokens: the drafter's list keeps Latin text and drops other scripts, cut characters too");
+}
+
+// The flags of every code point, as one hash of the values the tables of llama.cpp's source gave when the
+// whitespace was a list of its own; one code point's flags changed must change it.
+static int test_unicode_flags(void) {
+    uint64_t h[2] = {0xcbf29ce484222325ull, 0xcbf29ce484222325ull};
+    for (uint32_t c = 0; c < 0x110000; c++) {
+        const uint16_t f = magma_unicode_flags(c);
+        h[0] = (h[0] ^ f) * 0x100000001b3ull;
+        h[1] = (h[1] ^ (c == 0x3000 ? f & ~MAGMA_U_WHITESPACE : f)) * 0x100000001b3ull;
+    }
+    return report(h[0] == 0x97c824eb121f319full && h[1] != h[0] && magma_unicode_flags(0x110000) == MAGMA_U_UNDEFINED,
+                  "unicode: the flags of every code point");
 }
 
 // A request's text cannot name a special token: both templates mark what they take from the
@@ -6976,6 +6990,67 @@ static int test_http(void) {
     return failed;
 }
 
+// The reading end of test_http_events: everything sent to fd, from its first read after wait_s on.
+typedef struct {
+    int fd;
+    double wait_s;
+    magma_bytes got;
+} slow_reader;
+
+static void *slow_read(void *p) {
+    slow_reader *r = p;
+    usleep((useconds_t)(r->wait_s * 1e6));
+    char buf[16384];
+    for (ssize_t n; (n = read(r->fd, buf, sizeof buf)) > 0;)
+        if (magma_bytes_put(&r->got, buf, (size_t)n)) break;
+    return NULL;
+}
+
+// The bytes of an answer, a stream's head and its events, named, unnamed and empty, one past the socket's
+// room to a client that starts reading after the write's own limit: that write comes back short and goes on.
+static int test_http_events(void) {
+    enum { LONG = 900000 };
+    static const struct timeval limit = {0, 200000};
+    int fd[2];
+    char *text = malloc(LONG);
+    if (!text || socketpair(AF_UNIX, SOCK_STREAM, 0, fd) != 0) {
+        free(text);
+        return report(0, "http events: no socket pair");
+    }
+    for (size_t i = 0; i < LONG; i++) text[i] = (char)('a' + i % 23);
+    slow_reader r = {.fd = fd[1], .wait_s = 0.3};
+    pthread_t th;
+    int ok = setsockopt(fd[0], SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit) == 0 &&
+             pthread_create(&th, NULL, slow_read, &r) == 0;
+    if (!ok) {
+        close(fd[0]);
+        close(fd[1]);
+        free(text);
+        return report(0, "http events: no reader");
+    }
+    magma_http_req q = {.fd = fd[0]};
+    const double t0 = now();
+    ok = magma_http_sse_begin(&q) == 0 && magma_http_sse_event(&q, "named", text, LONG) == 0;
+    const double took = now() - t0;
+    ok &= magma_http_sse_send(&q, "{}", 2) == 0 && magma_http_sse_event(&q, "empty", "", 0) == 0 &&
+          magma_http_reply(&q, 200, "text/plain", text, 5) == 0;
+    magma_http_done(&q);
+    pthread_join(th, NULL);
+    close(fd[1]);
+    magma_bytes want = {0};
+    ok &= !magma_bytes_puts(&want, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                                   "Connection: close\r\n\r\nevent: named\ndata: ") &&
+          !magma_bytes_put(&want, text, LONG) &&
+          !magma_bytes_puts(&want, "\n\ndata: {}\n\nevent: empty\ndata: \n\n"
+                                   "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n"
+                                   "Connection: close\r\n\r\nabcde");
+    ok = ok && r.got.n == want.n && memcmp(r.got.p, want.p, want.n) == 0;
+    magma_bytes_free(&want);
+    magma_bytes_free(&r.got);
+    free(text);
+    return report(ok && took > 0.25, "http events: a stream's bytes whole through a write that comes back short");
+}
+
 // The thermal state a check plants with the rule on it, and the power assertion as the system
 // lists it.
 static int test_thermal_awake(void) {
@@ -7140,6 +7215,7 @@ int magma_selftest(void) {
     failed |= test_grammar();
     failed |= test_reply();
     failed |= test_http();
+    failed |= test_http_events();
     failed |= test_limit();
     failed |= test_wired();
     failed |= test_mem_lock();
@@ -7164,6 +7240,7 @@ int magma_selftest(void) {
     failed |= test_penalties();
     failed |= test_gguf();
     failed |= test_tokenizer();
+    failed |= test_unicode_flags();
     failed |= test_plain_text();
     failed |= test_tok_latin();
     failed |= test_effort();

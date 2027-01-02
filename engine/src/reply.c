@@ -709,18 +709,19 @@ static int until(const pctx *x, size_t pos, const char *const *delims, size_t nd
 // Appends s[a..b) with each invalid sequence as U+FFFD (sanitized_text); returns whether any was.
 static int put_sanitized(magma_bytes *o, const uint8_t *s, size_t a, size_t b, int *oom) {
     int bad = 0;
+    size_t from = a;  // the first byte not written yet
     while (a < b) {
         size_t len;
         const int st = cp_at(s, b, a, &len);
         if (st != 0) {
             bad = 1;
-            if (o && magma_bytes_put(o, "\xEF\xBF\xBD", 3)) *oom = 1;
+            if (o && (magma_bytes_put(o, s + from, a - from) || magma_bytes_put(o, "\xEF\xBF\xBD", 3))) *oom = 1;
             if (st == 1) len = b - a;  // its bad byte lies at b, where the scan stopped
-        } else if (o && magma_bytes_put(o, s + a, len)) {
-            *oom = 1;
+            from = a + len;
         }
         a += len;
     }
+    if (o && magma_bytes_put(o, s + from, a - from)) *oom = 1;
     return bad;
 }
 
