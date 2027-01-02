@@ -571,8 +571,25 @@ typedef struct {
     uint64_t read[MAGMA_FWD_MAX_STEP + 1], waits[MAGMA_FWD_MAX_STEP + 1];
 } step_stats;
 
+// What a caller of engine_open asks for beyond the model and the context; all zero is the plain engine.
+// What it sets up on the forward comes before the budget's plan, so the fixed part counts it.
+typedef struct {
+    uint32_t step;  // steps of up to that many tokens (magma_fwd_set_step), 0 for none
+    uint32_t seqs;  // sequences (magma_fwd_set_seqs), 0 for one
+    int mtp;        // the MTP draft
+    const char *dflash;  // the DFlash 2 drafter's file (engine_drafter), NULL for none
+    int screen;     // the output head's codes in the fast mode (engine_screen_open), for who reads the best few logits
+    // A KV cache of KV_STEP positions that grows with the conversation up to the whole context (engine_room);
+    // not with --whole-kv, a context of one step, a cache the user sized (--cache) or --follow-wobble's check.
+    int grow;
+    int no_fill;  // a cache that streams stays empty: serve fills it after its listen (uses_warm in server.c)
+    int b3_capped;  // at most b3_most experts held at 3 bits (b3.h)
+    uint32_t b3_most;
+} open_opts;
+
 // The model on the GPU with a forward of n_ctx positions.
 typedef struct {
+    open_opts open;
     magma_model m;
     const uint8_t **marks;  // token_marks, for the picks `generate` prints; NULL without
     int opened, mapped;
@@ -616,8 +633,8 @@ typedef struct {
     uint32_t draft;
     mtp_stats st;
     step_stats steps;
-    magma_headscreen *screen;  // the output head's codes (open_screen), or NULL
-    // The DFlash 2 drafter (open_dflash), fed by the forward's captures, or NULL. When pending, the
+    magma_headscreen *screen;  // the output head's codes (open_opts.screen), or NULL
+    // The DFlash 2 drafter (open_opts.dflash), fed by the forward's captures, or NULL. When pending, the
     // last verify step's df_rows tokens: the anchor, then the drafted ones (engine_advance_dflash).
     magma_dflash *df;
     uint32_t df_tok[MAGMA_DF_BLOCK], df_rows;
@@ -720,30 +737,10 @@ static uint64_t follow_wobble;
 #define MAGMA_FOLLOW_EVERY 0.5
 #define MAGMA_FOLLOW_SETTLE 1.0
 #define MAGMA_FOLLOW_GROW_QUIET 30.0
-// What engine_open sets up on the forward before planning the budget, so the fixed part counts it
-// (magma_fwd_bytes): steps of open_step tokens (0: none) and the MTP draft, for generate's --draft
-// and --mtp, and open_seqs sequences (0: one; magma_fwd_set_seqs). open_b3: the most experts it holds at 3 bits (b3.h).
-static uint32_t open_step;
-static uint32_t open_b3 = UINT32_MAX;
-static int open_mtp;
-static uint32_t open_seqs;
-// The DFlash 2 drafter's file engine_open opens beside the forward, its bytes in the
-// budget's fixed part, for generate's and serve's drafter (engine_drafter); NULL for none.
-static const char *open_dflash;
-// 1: engine_open makes the output head's codes in the fast mode (engine_screen_open), for generate
-// and serve, which read the best few logits of a row; unless --whole-head.
-static int open_screen;
-static int whole_head_opt;
-// 1: engine_open makes a KV cache of KV_STEP positions that grows with the conversation up to the
-// whole context (engine_room), for serve, whose context is what a conversation may reach; unless
-// --whole-kv, a context of one step, a cache the user sized (--cache) or --follow-wobble's check.
-static int open_grow;
+static int whole_head_opt;  // --whole-head, --whole-kv: no open_opts.screen, no open_opts.grow
 static int whole_kv_opt;
 // The positions the KV cache grows and shrinks by: 0.38 GB at 8 bits on Qwen4-35B-A3B.
 #define KV_STEP 32768u
-// 1: engine_open fills a cache that streams with whole layers (magma_experts_fill); serve sets 0, as
-// it fills after its listen (uses_warm in server.c).
-static int open_fill = 1;
 // --ahead <n>: the most guessed experts streaming reads ahead per layer (magma_fwd_set_ahead), 0 for
 // none; -1 keeps the forward's default. --ahead-wide <n>: the same for a step of more tokens
 // (magma_fwd_set_ahead_wide).
@@ -925,7 +922,7 @@ static uint64_t cache_most_now(const engine *e) {
 
 // Plans the memory budget of budget_opt once the weights are mapped and the forward is built (the
 // fixed part), makes the expert cache it leaves (reading every expert when it holds them all) and
-// prints the budget to stderr. With a KV cache that grows (open_grow) the plan counts the whole
+// prints the budget to stderr. With a KV cache that grows (open_opts.grow) the plan counts the whole
 // context's, so what opens can also fill its context, and the expert cache takes what the
 // conversation has not reached. 0, or -1 with the reason in err.
 static int engine_budget(engine *e, const char *path, const magma_profile *prof, uint32_t fill_threads, char *err,
@@ -951,8 +948,8 @@ static int engine_budget(engine *e, const char *path, const magma_profile *prof,
     // The experts at 3 bits beside the cache, where the file has them: memory no conversation takes back.
     uint32_t n_b3;
     uint64_t b3;
-    if (magma_b3_budget(&e->m, &budget_opt, prof, c, e->free_percent, fixed, later, experts, cache_floor, lend, open_b3, &b,
-                      &n_b3, &b3, err, err_len) != 0)
+    if (magma_b3_budget(&e->m, &budget_opt, prof, c, e->free_percent, fixed, later, experts, cache_floor, lend,
+                      e->open.b3_capped ? e->open.b3_most : UINT32_MAX, &b, &n_b3, &b3, err, err_len) != 0)
         return -1;
     fixed += b3;
     e->n_b3 = n_b3;
@@ -1174,10 +1171,6 @@ static int engine_room(engine *e, uint64_t positions, int may_shrink) {
     return 0;
 }
 
-// Opens the model, maps its weights, builds the forward, makes the expert cache the memory budget
-// leaves (engine_budget) and hands it to the forward, which streams with a partial cache or with
-// cache_pauses; prints the budget, the cache and Metal's allocation to stderr, the reason on
-// failure.
 // Gives the forward the read-ahead's matrices: --ahead-fit's file, else the model
 // file's path with .ahead added when that file exists, unless --no-ahead-fit. A file found there
 // that does not fit the model stops the open as a given one does, rather than guessing with the
@@ -1207,8 +1200,8 @@ static int engine_ahead_fit(engine *e, const char *path, char *err, size_t err_l
 // wizard's wrong offer.
 static int engine_plan_check(engine *e, uint32_t n_ctx, uint64_t max_buffer, char *err, size_t err_len) {
     uint64_t fwd, lend, weights;
-    if (magma_fwd_plan_bytes(&e->m, n_ctx, magma_fwd_kv_q8(e->f), open_step, open_mtp, *e->ahead_fit != 0, open_seqs,
-                             dense_attention, &fwd, &lend, err, err_len) != 0 ||
+    if (magma_fwd_plan_bytes(&e->m, n_ctx, magma_fwd_kv_q8(e->f), e->open.step, e->open.mtp, *e->ahead_fit != 0,
+                             e->open.seqs, dense_attention, &fwd, &lend, err, err_len) != 0 ||
         magma_weights_plan_bytes(&e->m, max_buffer, &weights, err, err_len) != 0)
         return -1;
     // The plan is the whole context's; a KV cache that grows has only its first positions now.
@@ -1229,13 +1222,13 @@ static char dflash_beside[1024];
 // --draft-ranges: the drafter's vocabulary without its listed tokens (magma_dflash_use_listed).
 static int draft_ranges_opt;
 
-// Opens open_dflash's drafter on the forward, which then feeds it its captures. 0, or -1 with the
+// Opens open_opts.dflash's drafter on the forward, which then feeds it its captures. 0, or -1 with the
 // reason in err. A drafter found beside the model that does not fit stops the open as a given one
 // does, as the read-ahead's file found there (engine_ahead_fit).
 static int engine_dflash_open(engine *e, char *err, size_t err_len) {
-    if (!(e->df = magma_dflash_open(e->gpu, open_dflash, &e->m, magma_fwd_output_arg(e->f), err, err_len))) {
+    if (!(e->df = magma_dflash_open(e->gpu, e->open.dflash, &e->m, magma_fwd_output_arg(e->f), err, err_len))) {
         const size_t used = strlen(err);
-        if (strcmp(open_dflash, dflash_beside) == 0 && used < err_len)
+        if (strcmp(e->open.dflash, dflash_beside) == 0 && used < err_len)
             snprintf(err + used, err_len - used, "; it sits beside the model: --no-draft leaves it out");
         return -1;
     }
@@ -1246,11 +1239,11 @@ static int engine_dflash_open(engine *e, char *err, size_t err_len) {
     return magma_fwd_set_dflash(e->f, e->df, err, err_len);
 }
 
-// The output head's codes on the forward (open_screen), when the head can have them: their bytes go
+// The output head's codes on the forward (open_opts.screen), when the head can have them: their bytes go
 // in the budget's fixed part. The head stays whole until magma_fwd_set_top. 0, or -1 with the reason
 // in err.
 static int engine_screen_open(engine *e, char *err, size_t err_len) {
-    if (!open_screen || !fast_opt || whole_head_opt || !magma_headscreen_has(&e->m)) return 0;
+    if (!e->open.screen || !fast_opt || whole_head_opt || !magma_headscreen_has(&e->m)) return 0;
     if (!(e->screen = magma_headscreen_new(e->gpu, &e->m, magma_fwd_output_arg(e->f), err, err_len))) return -1;
     magma_fwd_set_screen(e->f, e->screen);
     return 0;
@@ -1276,10 +1269,6 @@ static const char *engine_drafter(const magma_args *a, const char *path, const c
     return d;
 }
 
-// The drafter's proposals for the tokens after anchor, the target's pick at pos, before[0..pos) the
-// tokens before it: one draft in a batch of its own (magma_dflash_draft, which first commits the
-// rows the last step kept) over magma_dflash_vocab's vocabulary, at most n of its MAGMA_DF_BLOCK - 1
-// tokens written to out. How many, or -1 with the reason printed.
 // A cost's moving mean in ms: the plain mean of its first DF_COST_SPAN samples, then each new one
 // weighing 1 / DF_COST_SPAN, so it follows the context's growth.
 #define DF_COST_SPAN 16
@@ -1293,12 +1282,23 @@ static void cost_add(double *mean, uint32_t *seen, double ms) {
 // reason printed by the work.
 static int engine_deferred(engine *e) { return e->deferred && e->deferred(e->deferred_ctx) != 0 ? -1 : 0; }
 
-// Drafts the tokens after anchor at pos into out, at most n of them, and when est is not NULL the
-// chance the target takes each prefix of them (magma_dflash_propose). How many, or -1 with the
-// reason printed.
+// Ends b, which frees it even after a failure of the encoding (rc not 0): 0, or -1 with the encoding's
+// reason left in err, else the end's.
+static int batch_finish(magma_batch *b, int rc, char *err, size_t err_len) {
+    char end_err[512];
+    const int rc_end = magma_batch_end(b, end_err, sizeof end_err);
+    if (!rc && rc_end) snprintf(err, err_len, "%s", end_err);
+    return rc || rc_end ? -1 : 0;
+}
+
+// The drafter's proposals for the tokens after anchor, the target's pick at pos, before[0..pos) the
+// tokens before it: one draft in a batch of its own (magma_dflash_draft, which first commits the
+// rows the last step kept) over magma_dflash_vocab's vocabulary, at most n of its MAGMA_DF_BLOCK - 1
+// tokens written to out, and when est is not NULL the chance the target takes each prefix of them
+// (magma_dflash_propose). How many, or -1 with the reason printed.
 static int engine_dflash(engine *e, const uint32_t *before, uint32_t anchor, uint32_t pos, uint32_t n, uint32_t *out,
                          float *est) {
-    char err[512], end_err[512];
+    char err[512];
     const double t0 = now();
     const uint32_t s = magma_dflash_vocab(e->df, before, pos, anchor);
     magma_batch *b = magma_batch_begin(e->gpu);
@@ -1310,10 +1310,10 @@ static int engine_dflash(engine *e, const uint32_t *before, uint32_t anchor, uin
     // The deferred work runs while the GPU drafts: the host waits for the draft otherwise.
     if (!rc && e->deferred) rc = magma_batch_commit(b, err, sizeof err);
     const int rc_work = rc ? 0 : engine_deferred(e);
-    const int rc_end = magma_batch_end(b, end_err, sizeof end_err);  // frees the batch even after a failure
+    rc = batch_finish(b, rc, err, sizeof err);
     if (rc_work) return -1;
-    if (rc || rc_end) {
-        fprintf(stderr, "the draft at position %u: %s\n", pos, rc ? err : end_err);
+    if (rc) {
+        fprintf(stderr, "the draft at position %u: %s\n", pos, err);
         return -1;
     }
     const double t1 = now();
@@ -1331,9 +1331,14 @@ static int engine_dflash(engine *e, const uint32_t *before, uint32_t anchor, uin
     return (int)k;
 }
 
-static int engine_open(engine *e, const char *path, uint32_t n_ctx) {
+// Opens the model, maps its weights, builds the forward, makes the expert cache the memory budget
+// leaves (engine_budget) and hands it to the forward, which streams with a partial cache or with
+// cache_pauses; prints the budget, the cache and Metal's allocation to stderr, the reason on
+// failure. NULL options are the plain engine's.
+static int engine_open(engine *e, const char *path, uint32_t n_ctx, const open_opts *o) {
     char err[512];
     memset(e, 0, sizeof *e);
+    if (o) e->open = *o;
     e->row = -1;
     const double t_open = now();
     // No floor on Metal's working set: the budget stays within it (engine_budget).
@@ -1365,18 +1370,18 @@ static int engine_open(engine *e, const char *path, uint32_t n_ctx) {
     } else {
         e->mapped = 1;
         t_weights = now();
-        const uint32_t kv_first = open_grow && !whole_kv_opt && n_ctx > KV_STEP && budget_opt.mode != MAGMA_BUDGET_CACHE &&
+        const uint32_t kv_first = e->open.grow && !whole_kv_opt && n_ctx > KV_STEP && budget_opt.mode != MAGMA_BUDGET_CACHE &&
                                           !follow_wobble ? KV_STEP : 0;
         if ((e->f = magma_fwd_new(e->gpu, &e->m, &e->w, NULL, n_ctx, kv_first, kv_q8_pick(&e->m.hp, n_ctx), err,
                                   sizeof err)) &&
-            (!open_step || magma_fwd_set_step(e->f, open_step, err, sizeof err) == 0) &&
-            (!open_mtp || magma_fwd_set_mtp(e->f, err, sizeof err) == 0) &&
+            (!e->open.step || magma_fwd_set_step(e->f, e->open.step, err, sizeof err) == 0) &&
+            (!e->open.mtp || magma_fwd_set_mtp(e->f, err, sizeof err) == 0) &&
             engine_ahead_fit(e, path, err, sizeof err) == 0 &&
-            (open_seqs < 2 || magma_fwd_set_seqs(e->f, open_seqs, err, sizeof err) == 0) &&
+            (e->open.seqs < 2 || magma_fwd_set_seqs(e->f, e->open.seqs, err, sizeof err) == 0) &&
             // Before the budget, which counts the mask rows dense mode adds (magma_fwd_bytes).
             (!dense_attention || magma_fwd_set_dense(e->f, 1, err, sizeof err) == 0) &&
             engine_plan_check(e, n_ctx, prof.gpu_max_buffer_bytes, err, sizeof err) == 0 &&
-            (!open_dflash || engine_dflash_open(e, err, sizeof err) == 0) &&
+            (!e->open.dflash || engine_dflash_open(e, err, sizeof err) == 0) &&
             engine_screen_open(e, err, sizeof err) == 0 && (t_fwd = now(), 1) &&
             engine_budget(e, path, &prof, fill_threads, err, sizeof err) == 0 &&
             magma_fwd_set_experts(e->f, e->x, err, sizeof err) == 0 &&
@@ -1426,7 +1431,7 @@ static int engine_open(engine *e, const char *path, uint32_t n_ctx) {
                 fprintf(stderr, "read-ahead: none, as nothing streams, so the matrices of %s go unused\n", e->ahead_fit);
             }
             const double t_fill = now();
-            if (open_fill && e->x) {
+            if (!e->open.no_fill && e->x) {
                 uint64_t bytes;
                 const int64_t n = magma_experts_fill(e->x, NULL, NULL, &bytes, err, sizeof err);
                 if (n < 0) {
@@ -1594,7 +1599,7 @@ static int engine_step_queued(engine *e, uint32_t token, uint32_t pos, uint32_t 
 // Runs the whole forward of token at pos in one batch, with the next-layer predictor when
 // predict; the logits are then magma_fwd_logits's.
 static int engine_step(engine *e, uint32_t token, uint32_t pos, int predict) {
-    char err[512], end_err[512];
+    char err[512];
     if (engine_settle(e) != 0) return -1;
     const double t0 = now();
     if (engine_room(e, (uint64_t)pos + 1, 0) != 0 || engine_follow(e, 1) != 0) return -1;
@@ -1604,14 +1609,14 @@ static int engine_step(engine *e, uint32_t token, uint32_t pos, int predict) {
         fprintf(stderr, "out of memory\n");
         return -1;
     }
-    const int rc = magma_fwd_token(e->f, b, token, pos, predict, err, sizeof err);
+    int rc = magma_fwd_token(e->f, b, token, pos, predict, err, sizeof err);
     // The deferred work runs while the GPU runs the layers: the head, which overwrites the logits it
     // reads, is committed only by the batch's end (magma_fwd_token).
     const int rc_work = rc ? 0 : engine_deferred(e);
-    const int rc_end = magma_batch_end(b, end_err, sizeof end_err);  // frees the batch even after a failure
+    rc = batch_finish(b, rc, err, sizeof err);
     if (rc_work) return -1;
-    if (rc || rc_end || magma_fwd_stream_status(e->f, err, sizeof err)) {
-        fprintf(stderr, "position %u: %s\n", pos, rc || !rc_end ? err : end_err);
+    if (rc || magma_fwd_stream_status(e->f, err, sizeof err)) {
+        fprintf(stderr, "position %u: %s\n", pos, err);
         return -1;
     }
     magma_fwd_head_settle(e->f, 1);
@@ -1626,7 +1631,7 @@ static int engine_step(engine *e, uint32_t token, uint32_t pos, int predict) {
 
 // Runs a speculative step of the n tokens at pos onward in one batch (magma_fwd_steps).
 static int engine_steps(engine *e, const uint32_t *tokens, uint32_t n, uint32_t pos) {
-    char err[512], end_err[512];
+    char err[512];
     if (engine_settle(e) != 0) return -1;
     if (engine_deferred(e) != 0) return -1;  // the step overwrites the logits it reads
     const double t0 = now();
@@ -1638,9 +1643,8 @@ static int engine_steps(engine *e, const uint32_t *tokens, uint32_t n, uint32_t 
         return -1;
     }
     const int rc = magma_fwd_steps(e->f, b, tokens, n, pos, err, sizeof err);
-    const int rc_end = magma_batch_end(b, end_err, sizeof end_err);  // frees the batch even after a failure
-    if (rc || rc_end || magma_fwd_stream_status(e->f, err, sizeof err)) {
-        fprintf(stderr, "a step of %u tokens at position %u: %s\n", n, pos, rc || !rc_end ? err : end_err);
+    if (batch_finish(b, rc, err, sizeof err) != 0 || magma_fwd_stream_status(e->f, err, sizeof err)) {
+        fprintf(stderr, "a step of %u tokens at position %u: %s\n", n, pos, err);
         return -1;
     }
     magma_fwd_head_settle(e->f, n);
@@ -1652,7 +1656,7 @@ static int engine_steps(engine *e, const uint32_t *tokens, uint32_t n, uint32_t 
 // Runs one token of each of n sequences in one batch (magma_fwd_seqs_step): token
 // t, tokens[t], is sequence seqs[t]'s, its logits then magma_fwd_step_logits(t)'s.
 static int engine_seqs_step(engine *e, const uint32_t *seqs, const uint32_t *tokens, uint32_t n) {
-    char err[512], end_err[512];
+    char err[512];
     if (engine_settle(e) != 0) return -1;
     if (engine_deferred(e) != 0) return -1;  // the step overwrites the logits it reads
     if (engine_follow(e, 1) != 0) return -1;
@@ -1662,9 +1666,8 @@ static int engine_seqs_step(engine *e, const uint32_t *seqs, const uint32_t *tok
         return -1;
     }
     const int rc = magma_fwd_seqs_step(e->f, b, seqs, tokens, n, err, sizeof err);
-    const int rc_end = magma_batch_end(b, end_err, sizeof end_err);  // frees the batch even after a failure
-    if (rc || rc_end || magma_fwd_stream_status(e->f, err, sizeof err)) {
-        fprintf(stderr, "a step of %u sequences: %s\n", n, rc || !rc_end ? err : end_err);
+    if (batch_finish(b, rc, err, sizeof err) != 0 || magma_fwd_stream_status(e->f, err, sizeof err)) {
+        fprintf(stderr, "a step of %u sequences: %s\n", n, err);
         return -1;
     }
     wired_sample(e);
@@ -1692,7 +1695,7 @@ static int engine_keep(engine *e, uint32_t k, char *err, size_t err_len) {
 // its own (magma_fwd_mtp_next). Its pick into *pick, its top probability into *conf when the floor
 // asks for it (1 otherwise), its wall time with that softmax added to the driver's.
 static int engine_mtp(engine *e, uint32_t token, uint32_t *pick, double *conf) {
-    char err[512], end_err[512];
+    char err[512];
     const double t0 = now();
     const uint32_t pos = magma_fwd_position(e->f);
     magma_batch *b = magma_batch_begin(e->gpu);
@@ -1701,9 +1704,8 @@ static int engine_mtp(engine *e, uint32_t token, uint32_t *pick, double *conf) {
         return -1;
     }
     const int rc = magma_fwd_mtp_next(e->f, b, token, err, sizeof err);
-    const int rc_end = magma_batch_end(b, end_err, sizeof end_err);  // frees the batch even after a failure
-    if (rc || rc_end) {
-        fprintf(stderr, "the MTP draft at position %u: %s\n", pos, rc || !rc_end ? err : end_err);
+    if (batch_finish(b, rc, err, sizeof err) != 0) {
+        fprintf(stderr, "the MTP draft at position %u: %s\n", pos, err);
         return -1;
     }
     *pick = magma_fwd_mtp_best(e->f);
@@ -1772,16 +1774,6 @@ static int engine_advance(engine *e, const uint32_t *before, uint32_t token, uin
     return 0;
 }
 
-// engine_advance with the DFlash driver. While the last verify step is pending,
-// token, picked from its row e->row, is checked against the step's next drafted token: equal, that
-// row is token's and no forward runs. Otherwise the step keeps its rows through the one token was
-// picked from (magma_fwd_step_keep), and the drafter proposes the tokens after token, at most left - 1
-// of them, the first of which are checked with token in one step, as many as df_cap allows or
-// df_rows_chosen picks (none: token goes alone, the draft unused); with one token left, or while the
-// drafted cycles yield less than tokens alone (df_observe), token goes alone. Any sampler thus
-// gets plain decoding's logits at every position. With df_sweep every token goes alone after its
-// draft, whose candidates (magma_dflash_candidates) are written after the position and the token
-// as uint32_t, so a tree's yield can be priced on the whole text.
 // The counts of rows the exploration checks by turn, so each count between them has costs timed
 // on both sides: the first cycles take them in order, then every DF_EXPLORE_EVERY-th cycle the next.
 static const uint32_t DF_EXPLORE[] = {MAGMA_DF_BLOCK, 2, 1};
@@ -1894,6 +1886,16 @@ static void df_observe(engine *e, uint32_t r, uint32_t token) {
 #define DF_COPY_NEAR 16
 #define DF_COPY_MATCH 32
 
+// engine_advance with the DFlash driver. While the last verify step is pending,
+// token, picked from its row e->row, is checked against the step's next drafted token: equal, that
+// row is token's and no forward runs. Otherwise the step keeps its rows through the one token was
+// picked from (magma_fwd_step_keep), and the drafter proposes the tokens after token, at most left - 1
+// of them, the first of which are checked with token in one step, as many as df_cap allows or
+// df_rows_chosen picks (none: token goes alone, the draft unused); with one token left, or while the
+// drafted cycles yield less than tokens alone (df_observe), token goes alone. Any sampler thus
+// gets plain decoding's logits at every position. With df_sweep every token goes alone after its
+// draft, whose candidates (magma_dflash_candidates) are written after the position and the token
+// as uint32_t, so a tree's yield can be priced on the whole text.
 static int engine_advance_dflash(engine *e, const uint32_t *before, uint32_t token, uint32_t pos, uint32_t left) {
     char err[512];
     if (e->df_sweep) {
@@ -2098,7 +2100,7 @@ static int cmd_kl(const char *path, const char *base_path, uint32_t max_chunks, 
     const uint32_t n_chunk = max_chunks && max_chunks < base.n_chunk ? max_chunks : base.n_chunk;
     engine e;
     magma_model rm;
-    if (reference ? magma_model_open(&rm, path, err, sizeof err) != 0 : engine_open(&e, path, n_ctx) != 0) {
+    if (reference ? magma_model_open(&rm, path, err, sizeof err) != 0 : engine_open(&e, path, n_ctx, NULL) != 0) {
         if (err[0]) fprintf(stderr, "%s\n", err);
         magma_kld_base_close(&base);
         return 1;
@@ -2352,7 +2354,7 @@ static int cmd_prefillcheck(const char *path, const char *base_path, uint32_t n,
         return 1;
     }
     engine e;
-    if (engine_open(&e, path, n + PREFILL_CHECK_DECODE) != 0) {
+    if (engine_open(&e, path, n + PREFILL_CHECK_DECODE, NULL) != 0) {
         magma_kld_base_close(&base);
         return 1;
     }
@@ -2653,6 +2655,21 @@ static uint32_t *read_ids(const char *path, uint32_t *n) {
     return ids;
 }
 
+// The token ids of ids_path, at least need of them, and the engine open on path; NULL with the reason
+// printed and nothing open otherwise.
+static uint32_t *open_with_ids(engine *e, const char *path, const char *ids_path, uint32_t need, uint32_t n_ctx,
+                               const open_opts *o) {
+    uint32_t n;
+    uint32_t *ids = read_ids(ids_path, &n);
+    if (!ids) return NULL;
+    if (n < need) fprintf(stderr, "%s: %u tokens, this run needs %u\n", ids_path, n, need);
+    if (n < need || engine_open(e, path, n_ctx, o) != 0) {
+        free(ids);
+        return NULL;
+    }
+    return ids;
+}
+
 // magma [--kv-q8 | --kv-f16] kvkl <gguf> <token ids file> <depth> <window> <records file> write | score
 // measures what an engine option changes in the predictions at a depth, the 8-bit KV
 // cache's first. One pass over the file's first depth + window tokens: a prompt of depth tokens,
@@ -2679,7 +2696,7 @@ static int cmd_kvkl(const char *path, const char *ids_path, uint32_t depth, uint
     int ok = kld_values && p_diff_values;
     if (!ok) fprintf(stderr, "out of memory\n");
     engine e;
-    if (ok && engine_open(&e, path, end) != 0) ok = 0;
+    if (ok && engine_open(&e, path, end, NULL) != 0) ok = 0;
     if (ok) {
         const uint32_t n_vocab = e.m.hp.n_vocab;
         const size_t rec_len = magma_kld_record_len(n_vocab);
@@ -2772,11 +2789,8 @@ static int cmd_check(const char *path, int changed) {
         return 1;
     }
     engine e;
-    open_step = MAGMA_FWD_MAX_STEP;
-    open_b3 = magma_check_b3(file);
-    int ok = engine_open(&e, path, MAGMA_CHECK_CTX) == 0;
-    open_step = 0;
-    open_b3 = UINT32_MAX;
+    int ok = engine_open(&e, path, MAGMA_CHECK_CTX,
+                         &(open_opts){.step = MAGMA_FWD_MAX_STEP, .b3_capped = 1, .b3_most = magma_check_b3(file)}) == 0;
     if (ok) {
         if (ref.n_vocab != e.m.hp.n_vocab) {
             fprintf(stderr, "%s: a vocabulary of %u tokens, the model's has %u\n", ref_path, ref.n_vocab, e.m.hp.n_vocab);
@@ -2915,6 +2929,40 @@ static uint32_t gen_token(const uint32_t *forced, uint32_t i, uint32_t pick, uin
     return forced[i];
 }
 
+// What the DFlash drafter did in a generation: its drafts, the first misses by rank, the cycles by their
+// rows with the steps' costs, and the acceptance model.
+static void dflash_print(const engine *e, const mtp_stats *st) {
+    printf("%u DFlash drafts in %.2f s of the generation's, %.2f ms each, %.3f of them the chain on the host; "
+           "vocabulary: %u narrow, %u listed, %u wide, %u whole\n",
+           st->drafts, st->t, st->drafts ? 1e3 * st->t / st->drafts : 0,
+           st->drafts ? 1e3 * st->t_host / st->drafts : 0, st->vocab[0], st->vocab[1], st->vocab[2], st->vocab[3]);
+    printf("%u steps of tokens copied from the text, %u of them accepted\n", st->copies, st->copied);
+    uint32_t misses = 0, deep = 0;
+    for (uint32_t k = 0; k <= MAGMA_DF_TOP; k++) misses += st->rank[k];
+    for (uint32_t k = 4; k < MAGMA_DF_TOP; k++) deep += st->rank[k];
+    printf("%u first misses, the target's pick the drafter's candidate by logit: 1st %u (the edge turned "
+           "from it), 2nd %u, 3rd %u, 4th %u, 5th to %uth %u, none %u; %u accepted proposals the edge "
+           "turned to\n",
+           misses, st->rank[0], st->rank[1], st->rank[2], st->rank[3], MAGMA_DF_TOP, deep, st->rank[MAGMA_DF_TOP],
+           st->turned);
+    printf("cycles by their step's rows (1: the draft unchecked):");
+    for (uint32_t k = 1; k <= MAGMA_DF_BLOCK; k++) printf(" %u %u%s", k, st->rows[k], k < MAGMA_DF_BLOCK ? "," : "");
+    printf("; the moving ms of a step by its rows:");
+    for (uint32_t k = 1; k <= MAGMA_DF_BLOCK; k++)
+        if (e->df_seen[k]) printf(" %u %.2f (%u),", k, e->df_cost[k], e->df_seen[k]);
+    printf(" a draft %.2f\n", e->df_draft);
+    const double *t = magma_dflash_model(e->df);
+    printf("the acceptance model after %u refits (%.2f ms in all): slope %.4f, intercepts by row", e->df_refits,
+           1e3 * e->df_refit_s, t[0]);
+    for (uint32_t k = 1; k < MAGMA_DF_BLOCK; k++) printf(" %.4f", t[k]);
+    printf("\n");
+    if (!e->df_cap)
+        printf("the draft skipped for %u tokens; drafted cycles at the end %.4f tokens a ms (moving means over %u), a "
+               "token alone %.4f\n",
+               e->df_skipped, e->df_yields ? e->df_yield_tok / e->df_yield_ms : 0.0, e->df_yields,
+               e->df_seen[1] ? 1 / e->df_cost[1] : 0.0);
+}
+
 // Runs the prompt token ids of ids_path through the GPU forward (engine_prompt), then n_gen greedy
 // tokens, with a context of ctx positions (prompt and generation when 0); prints each generated
 // token with its probability and the runner-up's, then the times. With draft > 0 it decodes
@@ -2934,66 +2982,50 @@ static uint32_t gen_token(const uint32_t *forced, uint32_t i, uint32_t pick, uin
 // no draft is checked; df_rows, from 2 to MAGMA_DF_BLOCK (0 for all), caps a cycle's verify rows,
 // the anchor's included. With force_path, an ids file, the generated tokens are its first n_gen
 // rather than the picks (gen_token), so a draft is scored against that text.
-static int cmd_generate(const char *path, uint32_t ctx, uint32_t n_gen, uint32_t draft, int mtp, uint32_t mtp_head,
-                        double mtp_floor, const char *mtp_trace, const char *mtp_sweep, const char *dflash,
-                        const char *df_sweep, uint32_t df_rows, const char *force_path, const char *ids_path) {
+static int cmd_generate(const magma_args *a, const char *path, uint32_t n_gen, const char *ids_path) {
+    uint32_t ctx = (uint32_t)magma_args_num(a, MAGMA_OPT_GEN_CTX);
+    const uint32_t draft = (uint32_t)magma_args_num(a, MAGMA_OPT_DRAFT),
+                   mtp_head = (uint32_t)magma_args_num(a, MAGMA_OPT_MTP_HEAD),
+                   df_rows = (uint32_t)magma_args_num(a, MAGMA_OPT_DFLASH_ROWS);
+    const int mtp = magma_args_has(a, MAGMA_OPT_MTP);
+    const double mtp_floor = magma_args_num(a, MAGMA_OPT_MTP_FLOOR);
+    const char *mtp_trace = magma_args_text(a, MAGMA_OPT_MTP_TRACE), *mtp_sweep = magma_args_text(a, MAGMA_OPT_MTP_SWEEP),
+               *dflash = engine_drafter(a, path, ""), *df_sweep = magma_args_text(a, MAGMA_OPT_DFLASH_SWEEP),
+               *force_path = magma_args_text(a, MAGMA_OPT_FORCE);
     uint32_t n_prompt, n_forced = 0;
-    uint32_t *prompt = read_ids(ids_path, &n_prompt);
-    if (!prompt) return 1;
+    uint32_t *hist = read_ids(ids_path, &n_prompt);  // the prompt, then every pick
+    if (!hist) return 1;
     // With --force, the generated tokens are the file's rather than the picks, so a draft is scored
     // against another engine's text: the picks are still made and counted.
     uint32_t *forced = force_path ? read_ids(force_path, &n_forced) : NULL;
-    if (force_path && (!forced || n_forced < n_gen)) {
-        if (forced) fprintf(stderr, "%s: %u tokens, fewer than the %u to generate\n", force_path, n_forced, n_gen);
-        free(forced);
-        free(prompt);
-        return 1;
-    }
+    int ok = !force_path || (forced && n_forced >= n_gen);
+    if (forced && !ok)
+        fprintf(stderr, "%s: %u tokens, fewer than the %u to generate\n", force_path, n_forced, n_gen);
     const uint64_t need = (uint64_t)n_prompt + n_gen;
     if (ctx == 0) ctx = need <= UINT32_MAX ? (uint32_t)need : 0;
-    if (ctx == 0 || ctx < need) {
+    if (ok && (ctx == 0 || ctx < need)) {
         fprintf(stderr, "%u prompt and %u generated tokens do not fit a context of %u\n", n_prompt, n_gen, ctx);
-        free(forced);
-        free(prompt);
-        return 1;
+        ok = 0;
     }
-    uint32_t *hist = malloc((size_t)need * sizeof *hist);  // the prompt, then every pick
-    if (!hist) {
+    uint32_t *more = ok ? realloc(hist, (size_t)need * sizeof *hist) : NULL;
+    if (more) hist = more;
+    else if (ok) {
         fprintf(stderr, "out of memory\n");
-        free(forced);
-        free(prompt);
-        return 1;
-    }
-    memcpy(hist, prompt, (size_t)n_prompt * sizeof *hist);
-    // The MTP draft's cache is filled by the batched prompt (magma_fwd_prompt), not token by token.
-    if (mtp && token_prefill) {
-        fprintf(stderr, "--mtp needs the batched prompt, without --token-prefill\n");
-        free(hist);
-        free(forced);
-        free(prompt);
-        return 1;
+        ok = 0;
     }
     // The steps' states, the MTP layer and the drafter go in the budget's fixed part (engine_open).
-    open_step = dflash ? MAGMA_DF_BLOCK : draft || mtp ? (mtp ? MAGMA_FWD_MTP_STEP : draft + 1) : 0;
-    open_mtp = mtp;
-    open_dflash = dflash;
-    open_screen = 1;
     engine e;
-    const int opened = engine_open(&e, path, ctx);
-    open_step = 0;
-    open_mtp = 0;
-    open_dflash = NULL;
-    open_screen = 0;
-    // The pick alone: a floor low enough for every runner-up print_pick prints lists many more rows.
-    if (opened == 0) magma_fwd_set_top(e.f, 1);
-    if (opened != 0) {
+    const int opened = ok && engine_open(&e, path, ctx, &(open_opts){
+        .step = dflash ? MAGMA_DF_BLOCK : mtp ? MAGMA_FWD_MTP_STEP : draft ? draft + 1 : 0,
+        .mtp = mtp, .dflash = dflash, .screen = 1}) == 0;
+    if (!opened) {
         free(hist);
         free(forced);
-        free(prompt);
         return 1;
     }
+    // The pick alone: a floor low enough for every runner-up print_pick prints lists many more rows.
+    magma_fwd_set_top(e.f, 1);
     char err[512];
-    int ok = 1;
     if (mtp && magma_fwd_set_mtp_head(e.f, mtp_head < e.m.hp.n_vocab ? mtp_head : e.m.hp.n_vocab, err, sizeof err) != 0) {
         fprintf(stderr, "%s\n", err);
         ok = 0;
@@ -3036,7 +3068,7 @@ static int cmd_generate(const char *path, uint32_t ctx, uint32_t n_gen, uint32_t
     if (ok) magma_fwd_prompt_times(e.f, &pt);  // zeroes them
     const load_mark l0 = load_now(&e);
     const double t0 = now();
-    ok = ok && engine_prompt(&e, prompt, n_prompt, 0) == 0;
+    ok = ok && engine_prompt(&e, hist, n_prompt, 0) == 0;
     const double t_prompt = now() - t0;
     const load_mark l1 = load_now(&e);
     if (ok && !token_prefill) {
@@ -3131,37 +3163,7 @@ static int cmd_generate(const char *path, uint32_t ctx, uint32_t n_gen, uint32_t
                    n_steps, n_drafted, n_accepted, n_drafted ? 100.0 * n_accepted / n_drafted : 0,
                    n_steps ? (double)(n_gen - 1) / n_steps : 0);
         if (mtp) printf("%u MTP drafts in %.2f s of the generation's, %u under the floor\n", st.drafts, st.t, st.floor);
-        if (e.df) {
-            printf("%u DFlash drafts in %.2f s of the generation's, %.2f ms each, %.3f of them the chain on the host; "
-                   "vocabulary: %u narrow, %u listed, %u wide, %u whole\n",
-                   st.drafts, st.t, st.drafts ? 1e3 * st.t / st.drafts : 0,
-                   st.drafts ? 1e3 * st.t_host / st.drafts : 0, st.vocab[0], st.vocab[1], st.vocab[2], st.vocab[3]);
-            printf("%u steps of tokens copied from the text, %u of them accepted\n", st.copies, st.copied);
-            uint32_t misses = 0, deep = 0;
-            for (uint32_t k = 0; k <= MAGMA_DF_TOP; k++) misses += st.rank[k];
-            for (uint32_t k = 4; k < MAGMA_DF_TOP; k++) deep += st.rank[k];
-            printf("%u first misses, the target's pick the drafter's candidate by logit: 1st %u (the edge turned "
-                   "from it), 2nd %u, 3rd %u, 4th %u, 5th to %uth %u, none %u; %u accepted proposals the edge "
-                   "turned to\n",
-                   misses, st.rank[0], st.rank[1], st.rank[2], st.rank[3], MAGMA_DF_TOP, deep, st.rank[MAGMA_DF_TOP],
-                   st.turned);
-            printf("cycles by their step's rows (1: the draft unchecked):");
-            for (uint32_t k = 1; k <= MAGMA_DF_BLOCK; k++) printf(" %u %u%s", k, st.rows[k], k < MAGMA_DF_BLOCK ? "," : "");
-            printf("; the moving ms of a step by its rows:");
-            for (uint32_t k = 1; k <= MAGMA_DF_BLOCK; k++)
-                if (e.df_seen[k]) printf(" %u %.2f (%u),", k, e.df_cost[k], e.df_seen[k]);
-            printf(" a draft %.2f\n", e.df_draft);
-            const double *t = magma_dflash_model(e.df);
-            printf("the acceptance model after %u refits (%.2f ms in all): slope %.4f, intercepts by row", e.df_refits,
-                   1e3 * e.df_refit_s, t[0]);
-            for (uint32_t k = 1; k < MAGMA_DF_BLOCK; k++) printf(" %.4f", t[k]);
-            printf("\n");
-            if (!e.df_cap)
-                printf("the draft skipped for %u tokens; drafted cycles at the end %.4f tokens a ms (moving means over %u), a "
-                       "token alone %.4f\n",
-                       e.df_skipped, e.df_yields ? e.df_yield_tok / e.df_yield_ms : 0.0, e.df_yields,
-                       e.df_seen[1] ? 1 / e.df_cost[1] : 0.0);
-        }
+        if (e.df) dflash_print(&e, &st);
         // Where the generation's time went: the rest is the picks printed and host work.
         double rest = t_gen - (s1.t_keep - s0.t_keep) - st.t;
         printf("generation's time:");
@@ -3210,13 +3212,84 @@ static int cmd_generate(const char *path, uint32_t ctx, uint32_t n_gen, uint32_t
     engine_close(&e);
     free(hist);
     free(forced);
-    free(prompt);
     return ok ? 0 : 1;
 }
 
 #define SPEED_WINDOW 64    // timed steps at each depth
 #define SPEED_PROFILED 8   // profiled steps after them
 #define SPEED_PROGRESS 4096
+
+static const char *const kind_name[MAGMA_SEG_N] = {"DeltaNet mixers", "attention indexer", "attention rest",
+                                                 "flash attention", "MoE blocks",        "output head"};
+
+// The sums of a window of cmd_speed, in seconds where not counts.
+typedef struct {
+    // The step, its encoding (early commits included), from the end of encoding to the end of the wait,
+    // reading the pick, the GPU's span from the first command buffer's start to the last one's end, its
+    // busy time, the command buffers' times summed, and the bytes the expert reads asked of the SSD.
+    double wall, encode, run, pick, gpu, busy, cpu, expert_bytes;
+    sys_use sys;
+    // Where the step's time beyond the span sits (magma_batch_clock): from the step's start to the
+    // first commit, from the commit to the driver, from the driver to the GPU's start, and from the
+    // GPU's end to the host's return; then the GPU's idle time before each command buffer.
+    double to_commit, to_driver, to_start, to_woke, idle[MAGMA_BATCH_MAX_SEGMENTS];
+    // With two segments or more: the first flush's own time, the host's encoding of the second
+    // segment, and the second's commit after the first one's end on the GPU (negative: before).
+    double flush1, encode2, late2;
+    uint32_t n_cb;
+    uint64_t waits, reads, guessed, dispatches, slept, late;
+    double over;  // the service thread's wakes after their timers
+    // The profiled steps: the segments' GPU times, and the spans from the first segment's start to the
+    // last one's end, gaps included.
+    double prof_total, prof_span, prof_kind[MAGMA_SEG_N];
+    uint32_t prof_count[MAGMA_SEG_N], n_seg_last;
+} speed_window;
+
+static void speed_print(const speed_window *w, uint32_t depth, uint32_t best, int streaming) {
+    const double ms = 1e3 * w->wall / SPEED_WINDOW, gpu_ms = 1e3 * w->gpu / SPEED_WINDOW;
+    const char *thermal = magma_thermal_name(magma_thermal_state());
+    printf("depth %u (best token %u): %.2f ms per step, %.1f tok/s, %.2f waits per step, thermal state %s\n",
+           depth, best, ms, 1e3 / ms, (double)w->waits / SPEED_WINDOW, thermal ? thermal : "unknown");
+    printf("  per step: encoding %.2f ms, end of encoding to end of wait %.2f, GPU span %.2f (busy %.2f in "
+           "%u command buffers), reading the pick %.3f\n",
+           1e3 * w->encode / SPEED_WINDOW, 1e3 * w->run / SPEED_WINDOW, gpu_ms, 1e3 * w->busy / SPEED_WINDOW, w->n_cb,
+           1e3 * w->pick / SPEED_WINDOW);
+    printf("  per step beyond the span: start to first commit %.2f ms, commit to driver %.2f, driver to GPU "
+           "start %.2f, GPU end to host return %.2f\n",
+           1e3 * w->to_commit / SPEED_WINDOW, 1e3 * w->to_driver / SPEED_WINDOW, 1e3 * w->to_start / SPEED_WINDOW,
+           1e3 * w->to_woke / SPEED_WINDOW);
+    printf("  per step, the GPU idle before command buffer 2 to %u, ms:", w->n_cb);
+    for (uint32_t i = 1; i < w->n_cb; i++) printf(" %.2f", 1e3 * w->idle[i] / SPEED_WINDOW);
+    printf("; the first flush %.2f, encoding the second command buffer %.2f, its commit %.2f after the "
+           "first one's end\n", 1e3 * w->flush1 / SPEED_WINDOW, 1e3 * w->encode2 / SPEED_WINDOW,
+           1e3 * w->late2 / SPEED_WINDOW);
+    printf("  per step: CPU time of the process %.2f ms, experts read %.2f (%.2f of them read ahead), "
+           "dispatches %.1f\n",
+           1e3 * w->cpu / SPEED_WINDOW, (double)w->reads / SPEED_WINDOW, (double)w->guessed / SPEED_WINDOW,
+           (double)w->dispatches / SPEED_WINDOW);
+    if (streaming)
+        printf("  per step, the service thread: slept in %.1f of the waits for a pause and woke %.0f us after "
+               "its timer on average, with the GPU already at the pause in %.2f\n",
+               (double)w->slept / SPEED_WINDOW, w->slept > 0 ? 1e6 * w->over / (double)w->slept : 0.0,
+               (double)w->late / SPEED_WINDOW);
+    printf("  per step, the system's part: %.2f ms of that CPU time in the kernel, %.1f page faults (%.2f "
+           "that waited on the disk), %.1f times a thread lost its core with work left\n",
+           1e3 * w->sys.kernel_s / SPEED_WINDOW, (double)w->sys.faults / SPEED_WINDOW,
+           (double)w->sys.disk_faults / SPEED_WINDOW, (double)w->sys.preempted / SPEED_WINDOW);
+    printf("  per step, the disk: %.3f MB delivered to the process, %.3f MB of them by the expert reads\n",
+           w->sys.disk_read / SPEED_WINDOW / 1e6, w->expert_bytes / SPEED_WINDOW / 1e6);
+    // Gaps between segments may lower the GPU's clock (gpu.h): the ratio to the plain GPU
+    // time tells how far the segments ran slower than the timed steps.
+    const double seg_ms = 1e3 * w->prof_total / SPEED_PROFILED;
+    printf("  profiled, %u steps of %u segments, per step: segments %.2f ms, %.2f times the plain GPU time; "
+           "span with gaps %.2f\n", SPEED_PROFILED, w->n_seg_last, seg_ms, seg_ms / gpu_ms,
+           1e3 * w->prof_span / SPEED_PROFILED);
+    for (int k = 0; k < MAGMA_SEG_N; k++) {
+        const double each = w->prof_count[k] ? 1e3 * w->prof_kind[k] / w->prof_count[k] : 0;
+        printf("    %-17s %2u x %.3f = %6.2f ms, %4.1f%%\n", kind_name[k], w->prof_count[k] / SPEED_PROFILED, each,
+               1e3 * w->prof_kind[k] / SPEED_PROFILED, 100 * w->prof_kind[k] / w->prof_total);
+    }
+}
 
 // Decode speed. Feeds the token ids of ids_path one at a time, each step
 // as a greedy decoder's: the forward with its argmax on the GPU, in command buffers of 1, 2, 4
@@ -3232,22 +3305,10 @@ static int cmd_generate(const char *path, uint32_t ctx, uint32_t n_gen, uint32_t
 // with prefill 2 (--prefill-kinds) the GPU time by layer kind, a command buffer per segment.
 static int cmd_speed(const char *path, const char *ids_path, uint32_t split, int prefill, const uint32_t *depths,
                      int n_depths) {
-    static const char *const kind_name[MAGMA_SEG_N] = {"DeltaNet mixers", "attention indexer", "attention rest",
-                                                     "flash attention", "MoE blocks",        "output head"};
     const uint32_t per_depth = SPEED_WINDOW + SPEED_PROFILED, end = depths[n_depths - 1] + per_depth;
-    uint32_t n_ids;
-    uint32_t *ids = read_ids(ids_path, &n_ids);
-    if (!ids) return 1;
-    if (n_ids < end) {
-        fprintf(stderr, "%s: %u tokens, the deepest window needs %u\n", ids_path, n_ids, end);
-        free(ids);
-        return 1;
-    }
     engine e;
-    if (engine_open(&e, path, end) != 0) {
-        free(ids);
-        return 1;
-    }
+    uint32_t *ids = open_with_ids(&e, path, ids_path, end, end, NULL);
+    if (!ids) return 1;
     magma_fwd_set_split(e.f, split);
     printf("%u steps, context %u, windows of %u timed and %u profiled steps, command buffers of 1, 2, 4 and up "
            "to %u layers (0: one per token)\n", end, end, SPEED_WINDOW, SPEED_PROFILED, split);
@@ -3256,25 +3317,8 @@ static int cmd_speed(const char *path, const char *ids_path, uint32_t split, int
     // One step before the clock starts builds the pipelines, then the sequence starts afresh.
     int ok = engine_step(&e, ids[0], 0, 0) == 0, d = 0;
     magma_fwd_reset(e.f);
-    // Per window, in seconds: the step, its encoding (early commits included), from the end of
-    // encoding to the end of the wait, reading the pick, the GPU's span from the first command
-    // buffer's start to the last one's end, and its busy time, the command buffers' times summed.
-    // Then where the step's time beyond the span sits (magma_batch_clock): from the step's start to
-    // the first commit, from the commit to the driver, from the driver to the GPU's start, and from
-    // the GPU's end to the host's return. Last, the bytes the expert reads asked of the SSD.
-    double wall = 0, encode = 0, run = 0, pick = 0, gpu = 0, busy = 0, cpu = 0, expert_bytes = 0;
-    sys_use sys = {0};
-    double to_commit = 0, to_driver = 0, to_start = 0, to_woke = 0, idle[MAGMA_BATCH_MAX_SEGMENTS] = {0};
-    // With two segments or more: the first flush's own time, the host's encoding of the second
-    // segment, and the second's commit after the first one's end on the GPU (negative: before).
-    double flush1 = 0, encode2 = 0, late2 = 0;
-    uint32_t n_cb = 0;
-    // Per window of profiled steps: the segments' GPU times, and the spans from the first segment's
-    // start to the last one's end, gaps included.
-    double prof_total = 0, prof_span = 0, prof_kind[MAGMA_SEG_N] = {0}, t_progress = now();
-    uint32_t prof_count[MAGMA_SEG_N] = {0}, n_seg_last = 0;
-    uint64_t waits = 0, reads = 0, guessed = 0, dispatches = 0, slept = 0, late = 0;
-    double over = 0;  // the service thread's wakes after their timers, seconds
+    speed_window w = {0};
+    double t_progress = now();
     for (uint32_t pos = 0; ok && pos < end; pos++) {
         while (d < n_depths && pos >= depths[d] + per_depth) d++;
         if (prefill && d < n_depths && pos < depths[d]) {
@@ -3347,41 +3391,41 @@ static int cmd_speed(const char *path, const char *ids_path, uint32_t split, int
             break;
         }
         if (in_window) {
-            wall += t1 - t0;
-            encode += t_encoded - t0;
-            run += t_ran - t_encoded;
-            pick += t1 - t_ran;
-            gpu += seg_end[n_seg - 1];
-            for (uint32_t i = 0; i < n_seg; i++) busy += seg_end[i] - seg_start[i];
-            to_commit += clock.commit[0] - host0;
-            to_driver += clock.kernel - clock.commit[0];
+            w.wall += t1 - t0;
+            w.encode += t_encoded - t0;
+            w.run += t_ran - t_encoded;
+            w.pick += t1 - t_ran;
+            w.gpu += seg_end[n_seg - 1];
+            for (uint32_t i = 0; i < n_seg; i++) w.busy += seg_end[i] - seg_start[i];
+            w.to_commit += clock.commit[0] - host0;
+            w.to_driver += clock.kernel - clock.commit[0];
             if (n_seg > 1) {
-                flush1 += clock.flushed - clock.commit[0];
-                encode2 += clock.commit[1] - clock.flushed;
-                late2 += clock.commit[1] - (clock.start + seg_end[0]);
+                w.flush1 += clock.flushed - clock.commit[0];
+                w.encode2 += clock.commit[1] - clock.flushed;
+                w.late2 += clock.commit[1] - (clock.start + seg_end[0]);
             }
-            to_start += clock.start - clock.kernel;
-            to_woke += clock.woke - clock.end;
-            for (uint32_t i = 1; i < n_seg; i++) idle[i] += seg_start[i] - seg_end[i - 1];
-            n_cb = n_seg;
-            waits += magma_gpu_waits(e.gpu) - w0;
-            dispatches += magma_gpu_dispatches(e.gpu) - disp0;
-            cpu += cpu1 - cpu0;
-            sys.kernel_s += sys1.kernel_s - sys0.kernel_s;
-            sys.faults += sys1.faults - sys0.faults;
-            sys.disk_faults += sys1.disk_faults - sys0.disk_faults;
-            sys.preempted += sys1.preempted - sys0.preempted;
-            sys.disk_read += sys1.disk_read - sys0.disk_read;
+            w.to_start += clock.start - clock.kernel;
+            w.to_woke += clock.woke - clock.end;
+            for (uint32_t i = 1; i < n_seg; i++) w.idle[i] += seg_start[i] - seg_end[i - 1];
+            w.n_cb = n_seg;
+            w.waits += magma_gpu_waits(e.gpu) - w0;
+            w.dispatches += magma_gpu_dispatches(e.gpu) - disp0;
+            w.cpu += cpu1 - cpu0;
+            w.sys.kernel_s += sys1.kernel_s - sys0.kernel_s;
+            w.sys.faults += sys1.faults - sys0.faults;
+            w.sys.disk_faults += sys1.disk_faults - sys0.disk_faults;
+            w.sys.preempted += sys1.preempted - sys0.preempted;
+            w.sys.disk_read += sys1.disk_read - sys0.disk_read;
             const magma_experts_stats x1 = magma_experts_load_stats(e.x);
-            reads += x1.experts - x0.experts;
-            expert_bytes += (double)(x1.bytes - x0.bytes);
-            guessed += x1.prefetched - x0.prefetched;
+            w.reads += x1.experts - x0.experts;
+            w.expert_bytes += (double)(x1.bytes - x0.bytes);
+            w.guessed += x1.prefetched - x0.prefetched;
             uint64_t slept1, late1;
             double over1;
             magma_fwd_pause_stats(e.f, &slept1, &late1, &over1);
-            slept += slept1 - slept0;
-            late += late1 - late0;
-            over += over1 - over0;
+            w.slept += slept1 - slept0;
+            w.late += late1 - late0;
+            w.over += over1 - over0;
         } else if (profiled) {
             uint32_t n_kinds;
             const magma_fwd_seg *kinds = magma_fwd_segments(e.f, &n_kinds);
@@ -3391,12 +3435,12 @@ static int cmd_speed(const char *path, const char *ids_path, uint32_t split, int
                 break;
             }
             for (uint32_t i = 0; i < n_seg; i++) {
-                prof_kind[kinds[i]] += seg_end[i] - seg_start[i];
-                prof_count[kinds[i]]++;
-                prof_total += seg_end[i] - seg_start[i];
+                w.prof_kind[kinds[i]] += seg_end[i] - seg_start[i];
+                w.prof_count[kinds[i]]++;
+                w.prof_total += seg_end[i] - seg_start[i];
             }
-            prof_span += seg_end[n_seg - 1];
-            n_seg_last = n_seg;
+            w.prof_span += seg_end[n_seg - 1];
+            w.n_seg_last = n_seg;
         }
         if (!prefill && (pos + 1) % SPEED_PROGRESS == 0) {
             const double t = now();
@@ -3406,58 +3450,8 @@ static int cmd_speed(const char *path, const char *ids_path, uint32_t split, int
             t_progress = t;
         }
         if (d < n_depths && pos + 1 == depths[d] + per_depth) {
-            const double ms = 1e3 * wall / SPEED_WINDOW, gpu_ms = 1e3 * gpu / SPEED_WINDOW;
-            const char *thermal = magma_thermal_name(magma_thermal_state());
-            printf("depth %u (best token %u): %.2f ms per step, %.1f tok/s, %.2f waits per step, thermal state %s\n",
-                   depths[d], best, ms, 1e3 / ms, (double)waits / SPEED_WINDOW, thermal ? thermal : "unknown");
-            printf("  per step: encoding %.2f ms, end of encoding to end of wait %.2f, GPU span %.2f (busy %.2f in "
-                   "%u command buffers), reading the pick %.3f\n",
-                   1e3 * encode / SPEED_WINDOW, 1e3 * run / SPEED_WINDOW, gpu_ms, 1e3 * busy / SPEED_WINDOW, n_cb,
-                   1e3 * pick / SPEED_WINDOW);
-            printf("  per step beyond the span: start to first commit %.2f ms, commit to driver %.2f, driver to GPU "
-                   "start %.2f, GPU end to host return %.2f\n",
-                   1e3 * to_commit / SPEED_WINDOW, 1e3 * to_driver / SPEED_WINDOW, 1e3 * to_start / SPEED_WINDOW,
-                   1e3 * to_woke / SPEED_WINDOW);
-            printf("  per step, the GPU idle before command buffer 2 to %u, ms:", n_cb);
-            for (uint32_t i = 1; i < n_cb; i++) printf(" %.2f", 1e3 * idle[i] / SPEED_WINDOW);
-            printf("; the first flush %.2f, encoding the second command buffer %.2f, its commit %.2f after the "
-                   "first one's end\n", 1e3 * flush1 / SPEED_WINDOW, 1e3 * encode2 / SPEED_WINDOW,
-                   1e3 * late2 / SPEED_WINDOW);
-            printf("  per step: CPU time of the process %.2f ms, experts read %.2f (%.2f of them read ahead), "
-                   "dispatches %.1f\n",
-                   1e3 * cpu / SPEED_WINDOW, (double)reads / SPEED_WINDOW, (double)guessed / SPEED_WINDOW,
-                   (double)dispatches / SPEED_WINDOW);
-            if (magma_fwd_streaming(e.f))
-                printf("  per step, the service thread: slept in %.1f of the waits for a pause and woke %.0f us after "
-                       "its timer on average, with the GPU already at the pause in %.2f\n",
-                       (double)slept / SPEED_WINDOW, slept > 0 ? 1e6 * over / (double)slept : 0.0,
-                       (double)late / SPEED_WINDOW);
-            printf("  per step, the system's part: %.2f ms of that CPU time in the kernel, %.1f page faults (%.2f "
-                   "that waited on the disk), %.1f times a thread lost its core with work left\n",
-                   1e3 * sys.kernel_s / SPEED_WINDOW, (double)sys.faults / SPEED_WINDOW,
-                   (double)sys.disk_faults / SPEED_WINDOW, (double)sys.preempted / SPEED_WINDOW);
-            printf("  per step, the disk: %.3f MB delivered to the process, %.3f MB of them by the expert reads\n",
-                   sys.disk_read / SPEED_WINDOW / 1e6, expert_bytes / SPEED_WINDOW / 1e6);
-            // Gaps between segments may lower the GPU's clock (gpu.h): the ratio to the plain GPU
-            // time tells how far the segments ran slower than the timed steps.
-            const double seg_ms = 1e3 * prof_total / SPEED_PROFILED;
-            printf("  profiled, %u steps of %u segments, per step: segments %.2f ms, %.2f times the plain GPU time; "
-                   "span with gaps %.2f\n", SPEED_PROFILED, n_seg_last, seg_ms, seg_ms / gpu_ms,
-                   1e3 * prof_span / SPEED_PROFILED);
-            for (int k = 0; k < MAGMA_SEG_N; k++) {
-                const double each = prof_count[k] ? 1e3 * prof_kind[k] / prof_count[k] : 0;
-                printf("    %-17s %2u x %.3f = %6.2f ms, %4.1f%%\n", kind_name[k], prof_count[k] / SPEED_PROFILED, each,
-                       1e3 * prof_kind[k] / SPEED_PROFILED, 100 * prof_kind[k] / prof_total);
-            }
-            fflush(stdout);
-            wall = encode = run = pick = gpu = busy = prof_total = prof_span = cpu = expert_bytes = 0;
-            sys = (sys_use){0};
-            to_commit = to_driver = to_start = to_woke = flush1 = encode2 = late2 = 0;
-            memset(idle, 0, sizeof idle);
-            waits = reads = guessed = dispatches = slept = late = 0;
-            over = 0;
-            memset(prof_kind, 0, sizeof prof_kind);
-            memset(prof_count, 0, sizeof prof_count);
+            speed_print(&w, depths[d], best, magma_fwd_streaming(e.f));
+            w = (speed_window){0};
         }
     }
     engine_close(&e);
@@ -3498,19 +3492,9 @@ static int cmd_stepcost(const char *path, const char *ids_path, uint32_t depth) 
     // Kind 0: the decode step; kind k: the prompt path with stepcost_n[k - 1] tokens.
     enum { KINDS = 1 + STEPCOST_SIZES };
     const uint32_t pos = depth + STEPCOST_WARM, end = pos + stepcost_n[STEPCOST_SIZES - 1];
-    uint32_t n_ids;
-    uint32_t *ids = read_ids(ids_path, &n_ids);
-    if (!ids) return 1;
-    if (n_ids < end) {
-        fprintf(stderr, "%s: %u tokens, the timed position needs %u\n", ids_path, n_ids, end);
-        free(ids);
-        return 1;
-    }
     engine e;
-    if (engine_open(&e, path, end) != 0) {
-        free(ids);
-        return 1;
-    }
+    uint32_t *ids = open_with_ids(&e, path, ids_path, end, end, NULL);
+    if (!ids) return 1;
     magma_fwd_checkpoint *c = magma_fwd_checkpoint_new(e.f);
     if (!c) fprintf(stderr, "out of memory\n");
     // One step before the clock starts builds the pipelines, then the sequence starts afresh.
@@ -3615,6 +3599,34 @@ static int cmp_kernel_time(const void *a, const void *b) {
     return (x < y) - (x > y);  // the longest first
 }
 
+// The times by kernel and grid of the dispatches timed since magma_gpu_time_dispatches, timed of them, the
+// longest first, and their sum; -1 with the reason printed when a dispatch is missing.
+typedef struct {
+    magma_kernel_time t[MAGMA_TIMING_KEYS];
+    uint32_t n;
+    uint64_t bad;  // invalid stamps
+    double rate, total;
+} kernel_times;
+
+static int kernel_times_read(magma_gpu *gpu, uint64_t timed, kernel_times *k) {
+    uint64_t calls = 0;
+    k->bad = 0;
+    k->rate = k->total = 0;
+    k->n = magma_gpu_kernel_times(gpu, k->t, &k->bad, &k->rate);
+    for (uint32_t i = 0; i < k->n; i++) {
+        calls += k->t[i].calls;
+        k->total += k->t[i].seconds;
+    }
+    // Every timed dispatch is counted once, as a call or as an invalid stamp.
+    if (k->n == 0 || calls + k->bad != timed) {
+        fprintf(stderr, "dispatch timing: %llu calls and %llu invalid stamps for %llu dispatches\n",
+                (unsigned long long)calls, (unsigned long long)k->bad, (unsigned long long)timed);
+        return -1;
+    }
+    qsort(k->t, k->n, sizeof k->t[0], cmp_kernel_time);
+    return 0;
+}
+
 // Per one of `per` steps (or drafts): GPU time, share of total, calls, time a call.
 static void print_kernel_times(const magma_kernel_time *t, uint32_t n, double total, uint32_t per, int grids) {
     for (uint32_t i = 0; i < n; i++) {
@@ -3662,7 +3674,7 @@ static int mtp_cells_check(engine *e, const uint32_t *ids, uint32_t n, uint32_t 
     float *hs = malloc((size_t)n_all * hl * sizeof(float));
     uint32_t *tok = malloc((size_t)n_all * sizeof *tok);
     _Float16 *cell[4] = {NULL};
-    char err[512], end_err[512];
+    char err[512];
     int rc = hs && tok ? 0 : -1;
     if (rc) fprintf(stderr, "out of memory\n");
     for (uint32_t p = 0; !rc && p < n_all; p++) tok[p] = ids[p < n ? p : (p - n) % n];
@@ -3697,9 +3709,8 @@ static int mtp_cells_check(engine *e, const uint32_t *ids, uint32_t n, uint32_t 
             break;
         }
         const int rc_next = magma_fwd_mtp_next(e->f, b, tok[pos], err, sizeof err);
-        const int rc_end = magma_batch_end(b, end_err, sizeof end_err);
-        if (rc_next || rc_end) {
-            fprintf(stderr, "the draft at position %u: %s\n", pos, rc_next ? err : end_err);
+        if (batch_finish(b, rc_next, err, sizeof err) != 0) {
+            fprintf(stderr, "the draft at position %u: %s\n", pos, err);
             rc = -1;
             break;
         }
@@ -3748,9 +3759,8 @@ static int mtp_cells_check(engine *e, const uint32_t *ids, uint32_t n, uint32_t 
             break;
         }
         const int rc_mtp = magma_fwd_mtp(e->f, b, t ? hs + (size_t)(t - 1) * hl : NULL, tok[t], t, err, sizeof err);
-        const int rc_end = magma_batch_end(b, end_err, sizeof end_err);
-        if (rc_mtp || rc_end) {
-            fprintf(stderr, "draft at position %u: %s\n", t, rc_mtp ? err : end_err);
+        if (batch_finish(b, rc_mtp, err, sizeof err) != 0) {
+            fprintf(stderr, "draft at position %u: %s\n", t, err);
             rc = -1;
         }
     }
@@ -3798,21 +3808,13 @@ static int cmd_mtpcheck(const char *path, const char *ids_path, uint32_t n_gen) 
     uint32_t n_ids;
     uint32_t *ids = read_ids(ids_path, &n_ids);
     if (!ids) return 1;
-    if (n_ids == 0 || n_gen == 0) {
-        fprintf(stderr, "%s: %u tokens, and %u to generate: the check needs one of each\n", ids_path, n_ids, n_gen);
-        free(ids);
-        return 1;
-    }
     const uint32_t n_ctx = n_ids + n_gen;
     engine e;
-    open_step = MAGMA_FWD_MAX_STEP;  // mtp_cells_check's steps
-    const int opened = engine_open(&e, path, n_ctx);
-    open_step = 0;
-    if (opened != 0) {
+    if (engine_open(&e, path, n_ctx, &(open_opts){.step = MAGMA_FWD_MAX_STEP}) != 0) {  // mtp_cells_check's steps
         free(ids);
         return 1;
     }
-    char err[512], end_err[512];
+    char err[512];
     const uint32_t nv = e.m.hp.n_vocab, n = magma_hidden_len(&e.m.hp);
     float *gpu_logits = malloc((size_t)nv * sizeof(float)), *ref_logits = malloc((size_t)nv * sizeof(float)),
           *h = calloc(n, sizeof(float)), *ref_h = malloc((size_t)n * sizeof(float));
@@ -3846,9 +3848,8 @@ static int cmd_mtpcheck(const char *path, const char *ids_path, uint32_t n_gen) 
             break;
         }
         const int rc = magma_fwd_mtp(e.f, b, i ? h : NULL, token, i, err, sizeof err);
-        const int rc_end = magma_batch_end(b, end_err, sizeof end_err);
-        if (rc || rc_end) {
-            fprintf(stderr, "position %u: %s\n", i, rc ? err : end_err);
+        if (batch_finish(b, rc, err, sizeof err) != 0) {
+            fprintf(stderr, "position %u: %s\n", i, err);
             ok = 0;
             break;
         }
@@ -3934,7 +3935,7 @@ static void vocab_name(const magma_dflash *d, magma_df_vocab v, char *out, size_
 // block over the same context, so the repeats leave the drafter as one draft would. Returns 0, or
 // -1 with the reason printed.
 static int dflash_kernel_times(engine *e, magma_dflash *d, uint32_t anchor, uint32_t pos, magma_df_vocab v) {
-    char err[512], end_err[512];
+    char err[512];
     double wall = 0, chain = 0;
     uint64_t timed = 0;
     int ok = 1;
@@ -3952,18 +3953,18 @@ static int dflash_kernel_times(engine *e, magma_dflash *d, uint32_t anchor, uint
             }
             const uint64_t d0 = magma_gpu_dispatches(e->gpu);
             const double t0 = now();
-            const int rc = magma_dflash_draft(d, b, anchor, pos, v, err, sizeof err);
-            const int rc_end = magma_batch_end(b, end_err, sizeof end_err);
+            int rc = magma_dflash_draft(d, b, anchor, pos, v, err, sizeof err);
+            rc = batch_finish(b, rc, err, sizeof err);
             if (k == 0) {
                 const double t1 = now();
                 uint32_t p[MAGMA_DF_BLOCK - 1];
-                if (!rc && !rc_end) magma_dflash_propose(d, p, NULL);
+                if (!rc) magma_dflash_propose(d, p, NULL);
                 wall += t1 - t0;
                 chain += now() - t1;
             } else
                 timed += magma_gpu_dispatches(e->gpu) - d0;
-            if (rc || rc_end) {
-                fprintf(stderr, "the timed draft at position %u: %s\n", pos, rc ? err : end_err);
+            if (rc) {
+                fprintf(stderr, "the timed draft at position %u: %s\n", pos, err);
                 ok = 0;
             }
         }
@@ -3972,30 +3973,16 @@ static int dflash_kernel_times(engine *e, magma_dflash *d, uint32_t anchor, uint
             ok = 0;
         }
     }
-    static magma_kernel_time t[MAGMA_TIMING_KEYS];
-    uint64_t bad = 0, calls = 0;
-    double rate = 0, total = 0;
-    const uint32_t n_t = magma_gpu_kernel_times(e->gpu, t, &bad, &rate);
-    if (!ok) return -1;
-    for (uint32_t i = 0; i < n_t; i++) {
-        calls += t[i].calls;
-        total += t[i].seconds;
-    }
-    // Every timed dispatch is counted once, as a call or as an invalid stamp.
-    if (n_t == 0 || calls + bad != timed) {
-        fprintf(stderr, "dispatch timing: %llu calls and %llu invalid stamps for %llu dispatches\n",
-                (unsigned long long)calls, (unsigned long long)bad, (unsigned long long)timed);
-        return -1;
-    }
-    qsort(t, n_t, sizeof t[0], cmp_kernel_time);
+    static kernel_times k;
+    if (!ok || kernel_times_read(e->gpu, timed, &k) != 0) return -1;
     char over[96];
     vocab_name(d, v, over, sizeof over);
     printf("%u drafts at position %u over %s: wall time %.3f ms a draft, then %.3f ms "
            "of chain on the host; %.1f dispatches a draft, their timed GPU time %.3f ms; %llu invalid stamps\n",
            DFCHECK_TIMED, pos, over, wall / DFCHECK_TIMED * 1e3, chain / DFCHECK_TIMED * 1e3,
-           (double)timed / DFCHECK_TIMED, total / DFCHECK_TIMED * 1e3, (unsigned long long)bad);
+           (double)timed / DFCHECK_TIMED, k.total / DFCHECK_TIMED * 1e3, (unsigned long long)k.bad);
     printf("by kernel and grid, per draft: GPU time, share of the timed total, calls, time a call\n");
-    print_kernel_times(t, n_t, total, DFCHECK_TIMED, 1);
+    print_kernel_times(k.t, k.n, k.total, DFCHECK_TIMED, 1);
     return 0;
 }
 // The draft over each of the drafter's subsets at (anchor, pos), after the whole vocabulary's draft
@@ -4005,7 +3992,7 @@ static int dflash_kernel_times(engine *e, magma_dflash *d, uint32_t anchor, uint
 // returns how many subsets failed, or -1 when a draft failed (the reason printed).
 static int dflash_subset_check(engine *e, magma_dflash *d, uint32_t anchor, uint32_t pos, const float *whole_l,
                                const uint32_t *whole_p, float *pack) {
-    char err[512], end_err[512];
+    char err[512];
     const uint32_t V = magma_dflash_hparams(d)->n_vocab, B = MAGMA_DF_BLOCK;
     int fails = 0;
     uint32_t n_list = 0;
@@ -4019,11 +4006,11 @@ static int dflash_subset_check(engine *e, magma_dflash *d, uint32_t anchor, uint
             return -1;
         }
         const double t0 = now();
-        const int rc = magma_dflash_draft(d, b, anchor, pos, v, err, sizeof err);
-        const int rc_end = magma_batch_end(b, end_err, sizeof end_err);
+        int rc = magma_dflash_draft(d, b, anchor, pos, v, err, sizeof err);
+        rc = batch_finish(b, rc, err, sizeof err);
         const double t_gpu = now() - t0;
-        if (rc || rc_end) {
-            fprintf(stderr, "the draft over subset %u at position %u: %s\n", s, pos, rc ? err : end_err);
+        if (rc) {
+            fprintf(stderr, "the draft over subset %u at position %u: %s\n", s, pos, err);
             return -1;
         }
         const float *gl, *gs;
@@ -4042,14 +4029,13 @@ static int dflash_subset_check(engine *e, magma_dflash *d, uint32_t anchor, uint
             memcpy(pack + (uint64_t)(B - 1) * lead + (uint64_t)p * tail, w + v.trail, (size_t)tail * sizeof(float));
         }
         const uint64_t n = (uint64_t)(B - 1) * (v.listed ? n_list : lead + tail);
-        uint64_t differ = 0, off = 0;
-        for (uint64_t i = 0; i < n; i++) differ += memcmp(gl + i, pack + i, sizeof(float)) != 0;
+        uint64_t differ = count_diff(gl, pack, n), off = 0;
         // one token off: each token's value against the whole head's for the token after it
         if (v.listed) {
             for (uint32_t i = 0; i < n_list; i++)
                 off += list[i] + 1 < V && memcmp(gl + i, whole_l + list[i] + 1, sizeof(float)) != 0;
         } else
-            for (uint64_t i = 0; i + 1 < (uint64_t)lead; i++) off += memcmp(gl + i, whole_l + i + 1, sizeof(float)) != 0;
+            off = lead ? count_diff(gl, whole_l + 1, lead - 1) : 0;
         magma_dflash_chain(d, anchor, v, pack, gs, 0, NULL, 0, cp, NULL, NULL);
         uint32_t chain = 0, moved = 0;
         for (uint32_t p = 0; p + 1 < B; p++) {
@@ -4151,21 +4137,13 @@ static int cmd_dflashcheck(const char *path, const char *draft_path, const char 
     uint32_t n_ids;
     uint32_t *ids = read_ids(ids_path, &n_ids);
     if (!ids) return 1;
-    if (n_ids == 0) {
-        fprintf(stderr, "%s: no tokens\n", ids_path);
-        free(ids);
-        return 1;
-    }
     const uint32_t B = MAGMA_DF_BLOCK, n_ctx = n_ids + 2 * B;
     engine e;
-    open_step = MAGMA_FWD_MAX_STEP;  // the verify step
-    const int opened = engine_open(&e, path, n_ctx);
-    open_step = 0;
-    if (opened != 0) {
+    if (engine_open(&e, path, n_ctx, &(open_opts){.step = MAGMA_FWD_MAX_STEP}) != 0) {  // the verify step
         free(ids);
         return 1;
     }
-    char err[512], end_err[512];
+    char err[512];
     const uint64_t held = magma_gpu_allocated(e.gpu);
     magma_dflash *d = magma_dflash_open(e.gpu, draft_path, &e.m, magma_fwd_output_arg(e.f), err, sizeof err);
     int ok = d && magma_dflash_debug(d, n_ctx, err, sizeof err) == 0;
@@ -4202,11 +4180,11 @@ static int cmd_dflashcheck(const char *path, const char *draft_path, const char 
             break;
         }
         const double t0 = now();
-        const int rc = magma_dflash_draft(d, b, anchor, pos, whole, err, sizeof err);
-        const int rc_end = magma_batch_end(b, end_err, sizeof end_err);
+        int rc = magma_dflash_draft(d, b, anchor, pos, whole, err, sizeof err);
+        rc = batch_finish(b, rc, err, sizeof err);
         const double t_gpu = now() - t0;
-        if (rc || rc_end) {
-            fprintf(stderr, "the draft at position %u: %s\n", pos, rc ? err : end_err);
+        if (rc) {
+            fprintf(stderr, "the draft at position %u: %s\n", pos, err);
             ok = 0;
             break;
         }
@@ -4299,19 +4277,7 @@ static int cmd_dflashcheck(const char *path, const char *draft_path, const char 
     return ok ? 0 : 1;
 }
 
-// magma stepcheck: speculative steps (magma_fwd_steps, magma_fwd_step_keep) against the
-// same tokens one at a time. For each prefix, a batched prompt then the ops below, run twice from
-// a reset: first as steps, then one token at a time, a step's n tokens decoded from a checkpoint
-// that is then restored and its kept tokens decoded again. Every token's logits and pick of the
-// two runs must agree bit for bit. Each op takes n fresh tokens of the ids file
-// while the position advances by its kept count, so the next op writes other tokens over the
-// rejected positions; a single token after a step keeping one reads the rejected cells only if
-// magma_fwd_step_keep left them visible. In the fast mode, whose shared experts round by the step's
-// tokens, the picks alone must agree. With a cache that lacks experts both runs stream, a step
-// loading the union of its tokens' experts; the steps run first, so that they find the experts of
-// their tokens uncached rather than left by the other run. Prints per op the differing values and the wall times,
-// exit 1 on one that must not be.
-#define STEPCHECK_CTX 2112
+#define STEPCHECK_CTX 2112  // queuecheck's and stepcheck's context
 // The queue's check: from each prefix, QUEUECHECK_N tokens teacher-forced one at a
 // time through engine_step with the queue off, then through engine_step_queued, logits and picks
 // compared bit for bit. The queued run goes in parts: the last step of each queues nothing, so the
@@ -4324,19 +4290,9 @@ static int cmd_queuecheck(const char *path, const char *ids_path) {
     static const uint32_t parts[] = {17, 1, 22};  // queued, plain, queued
     enum { N_PREFIX = sizeof prefixes / sizeof prefixes[0], N_PARTS = sizeof parts / sizeof parts[0] };
     _Static_assert(17 + 1 + 22 == QUEUECHECK_N, "queuecheck's parts cover its tokens");
-    uint32_t n_ids;
-    uint32_t *ids = read_ids(ids_path, &n_ids);
-    if (!ids) return 1;
-    if (n_ids < prefixes[N_PREFIX - 1] + QUEUECHECK_N) {
-        fprintf(stderr, "%s: %u tokens, the check needs %u\n", ids_path, n_ids, prefixes[N_PREFIX - 1] + QUEUECHECK_N);
-        free(ids);
-        return 1;
-    }
     engine e;
-    if (engine_open(&e, path, STEPCHECK_CTX) != 0) {
-        free(ids);
-        return 1;
-    }
+    uint32_t *ids = open_with_ids(&e, path, ids_path, prefixes[N_PREFIX - 1] + QUEUECHECK_N, STEPCHECK_CTX, NULL);
+    if (!ids) return 1;
     char err[512];
     const uint32_t nv = e.m.hp.n_vocab, n = QUEUECHECK_N;
     float *ref = malloc((size_t)n * nv * sizeof *ref), *got = malloc((size_t)n * nv * sizeof *got);
@@ -4422,6 +4378,18 @@ static int cmd_queuecheck(const char *path, const char *ids_path) {
     return ok && n_diff == 0 && n_pick_diff == 0 ? 0 : 1;
 }
 
+// magma stepcheck: speculative steps (magma_fwd_steps, magma_fwd_step_keep) against the
+// same tokens one at a time. For each prefix, a batched prompt then the ops below, run twice from
+// a reset: first as steps, then one token at a time, a step's n tokens decoded from a checkpoint
+// that is then restored and its kept tokens decoded again. Every token's logits and pick of the
+// two runs must agree bit for bit. Each op takes n fresh tokens of the ids file
+// while the position advances by its kept count, so the next op writes other tokens over the
+// rejected positions; a single token after a step keeping one reads the rejected cells only if
+// magma_fwd_step_keep left them visible. In the fast mode, whose shared experts round by the step's
+// tokens, the picks alone must agree. With a cache that lacks experts both runs stream, a step
+// loading the union of its tokens' experts; the steps run first, so that they find the experts of
+// their tokens uncached rather than left by the other run. Prints per op the differing values and the wall times,
+// exit 1 on one that must not be.
 static int cmd_stepcheck(const char *path, const char *ids_path) {
     // Crossing a block of 32; past 2048, the long kernels; steps across qwen4exp's first sparse
     // position, 2051, whose earlier tokens attend densely.
@@ -4433,20 +4401,11 @@ static int cmd_stepcheck(const char *path, const char *ids_path) {
                {8, 3}, {5, 5}, {8, 8}, {6, 1}, {7, 7}, {8, 1}};
     _Static_assert(MAGMA_FWD_MAX_STEP >= 8, "stepcheck's ops take steps of up to 8 tokens");
     enum { N_OPS = sizeof ops / sizeof ops[0] };
-    uint32_t n_ids, n_src = 0;
+    uint32_t n_src = 0;
     for (int o = 0; o < N_OPS; o++) n_src += ops[o].n;
-    uint32_t *ids = read_ids(ids_path, &n_ids);
-    if (!ids) return 1;
-    if (n_ids < prefixes[N_PREFIX - 1] + n_src) {
-        fprintf(stderr, "%s: %u tokens, the check needs %u\n", ids_path, n_ids, prefixes[N_PREFIX - 1] + n_src);
-        free(ids);
-        return 1;
-    }
     engine e;
-    if (engine_open(&e, path, STEPCHECK_CTX) != 0) {
-        free(ids);
-        return 1;
-    }
+    uint32_t *ids = open_with_ids(&e, path, ids_path, prefixes[N_PREFIX - 1] + n_src, STEPCHECK_CTX, NULL);
+    if (!ids) return 1;
     char err[512];
     const uint32_t nv = e.m.hp.n_vocab;
     float *ref = malloc((size_t)n_src * nv * sizeof *ref), *got = malloc((size_t)n_src * nv * sizeof *got),
@@ -4608,19 +4567,9 @@ static int cmd_restorecheck(const char *path, const char *ids_path) {
     static const char *const run_name[RUNS] = {"straight on", "restored", "read back"};
     _Static_assert(RESTORE_OVER > MAGMA_FWD_UBATCH && RESTORE_NEXT + RESTORE_STEPS < RESTORE_OVER, "the ring is overwritten");
     const uint32_t need = prefixes[N_PREFIX - 1] + RESTORE_OVER;
-    uint32_t n_ids;
-    uint32_t *ids = read_ids(ids_path, &n_ids);
-    if (!ids) return 1;
-    if (n_ids < need) {
-        fprintf(stderr, "%s: %u tokens, the check needs %u\n", ids_path, n_ids, need);
-        free(ids);
-        return 1;
-    }
     engine e;
-    if (engine_open(&e, path, need + 1) != 0) {
-        free(ids);
-        return 1;
-    }
+    uint32_t *ids = open_with_ids(&e, path, ids_path, need, need + 1, NULL);
+    if (!ids) return 1;
     char err[512];
     const uint32_t nv = e.m.hp.n_vocab, nl = e.m.hp.n_layer;
     int ok = 1;
@@ -4674,7 +4623,7 @@ static int cmd_restorecheck(const char *path, const char *ids_path) {
                 if (!ok) break;
                 const float *l = magma_fwd_logits(e.f);
                 if (r == 0) memcpy(ref + (size_t)t * nv, l, nv * sizeof *l);
-                for (uint32_t v = 0; r && v < nv; v++) diff += memcmp(&l[v], &ref[(size_t)t * nv + v], sizeof *l) != 0;
+                if (r) diff += count_diff(l, ref + (size_t)t * nv, nv);
                 if (t) continue;
                 for (uint32_t il = 0; il <= nl; il++) {
                     magma_fwd_qsa q;
@@ -4733,24 +4682,12 @@ static int cmd_seqcheck(const char *path, const char *ids_path) {
     static const uint32_t prompt[] = {29, 2045, 2050, 517}, turns[] = {4, 4, 2, 4, 1, 3, 4, 2};
     enum { S = MAGMA_FWD_MAX_SEQS, G = SEQCHECK_GEN, TURNS = sizeof turns / sizeof turns[0] };
     _Static_assert(sizeof prompt / sizeof prompt[0] == S, "a prompt for each sequence");
-    uint32_t n_ids, need = 0;
+    uint32_t need = 0;
     for (uint32_t s = 0; s < S; s++)
         if (SEQ_SHIFT * s + prompt[s] > need) need = SEQ_SHIFT * s + prompt[s];
-    uint32_t *ids = read_ids(ids_path, &n_ids);
-    if (!ids) return 1;
-    if (n_ids < need) {
-        fprintf(stderr, "%s: %u tokens, the check needs %u\n", ids_path, n_ids, need);
-        free(ids);
-        return 1;
-    }
     engine e;
-    open_seqs = S;
-    const int opened = engine_open(&e, path, SEQCHECK_CTX);
-    open_seqs = 0;
-    if (opened != 0) {
-        free(ids);
-        return 1;
-    }
+    uint32_t *ids = open_with_ids(&e, path, ids_path, need, SEQCHECK_CTX, &(open_opts){.seqs = S});
+    if (!ids) return 1;
     char err[512];
     const uint32_t nv = e.m.hp.n_vocab;
     float *got = malloc((size_t)S * G * nv * sizeof *got);
@@ -4859,22 +4796,9 @@ static int cmd_seqcheck(const char *path, const char *ids_path) {
 static int cmd_seqspeed(const char *path, const char *ids_path, uint32_t depth, uint32_t n) {
     const uint32_t need = SEQ_SHIFT * (n - 1) + depth,
                    ctx = depth + SEQSPEED_WARM + SEQSPEED_BLOCKS * SEQSPEED_STEPS;  // sequence 0's steps
-    uint32_t n_ids;
-    uint32_t *ids = read_ids(ids_path, &n_ids);
-    if (!ids) return 1;
-    if (n_ids < need) {
-        fprintf(stderr, "%s: %u tokens, %u sequences to depth %u need %u\n", ids_path, n_ids, n, depth, need);
-        free(ids);
-        return 1;
-    }
     engine e;
-    open_seqs = n;
-    const int opened = engine_open(&e, path, ctx);
-    open_seqs = 0;
-    if (opened != 0) {
-        free(ids);
-        return 1;
-    }
+    uint32_t *ids = open_with_ids(&e, path, ids_path, need, ctx, &(open_opts){.seqs = n});
+    if (!ids) return 1;
     fprintf(stderr, "%u sequences: ", n);
     print_held(&e, "");
     fprintf(stderr, "\n");
@@ -4939,19 +4863,9 @@ static int cmd_seqspeed(const char *path, const char *ids_path, uint32_t depth, 
 // speculative step of the n tokens from its position, keeping the first.
 static int cmd_kerneltime(const char *path, const char *ids_path, uint32_t depth, uint32_t n) {
     const uint32_t pos = depth + KERNELTIME_WARM, end = pos + KERNELTIME_STEPS + n - 1;
-    uint32_t n_ids;
-    uint32_t *ids = read_ids(ids_path, &n_ids);
-    if (!ids) return 1;
-    if (n_ids < end) {
-        fprintf(stderr, "%s: %u tokens, the measured positions need %u\n", ids_path, n_ids, end);
-        free(ids);
-        return 1;
-    }
     engine e;
-    if (engine_open(&e, path, end) != 0) {
-        free(ids);
-        return 1;
-    }
+    uint32_t *ids = open_with_ids(&e, path, ids_path, end, end, NULL);
+    if (!ids) return 1;
     char err[512];
     int ok = 1;
     if (n > 1 && magma_fwd_set_step(e.f, n, err, sizeof err) != 0) {
@@ -5004,30 +4918,21 @@ static int cmd_kerneltime(const char *path, const char *ids_path, uint32_t depth
             ok = 0;
         }
     }
-    static magma_kernel_time t[MAGMA_TIMING_KEYS], by_name[MAGMA_TIMING_KEYS];
-    uint64_t bad = 0, calls = 0;
-    double rate = 0, total = 0;
-    const uint32_t n_t = ok ? magma_gpu_kernel_times(e.gpu, t, &bad, &rate) : 0;
+    static kernel_times k;
+    static magma_kernel_time by_name[MAGMA_TIMING_KEYS];
+    if (ok && kernel_times_read(e.gpu, timed_dispatches, &k) != 0) ok = 0;
     uint32_t n_name = 0;
-    for (uint32_t i = 0; i < n_t; i++) {
-        calls += t[i].calls;
-        total += t[i].seconds;
+    for (uint32_t i = 0; ok && i < k.n; i++) {
         uint32_t j = 0;
-        while (j < n_name && strcmp(by_name[j].kernel, t[i].kernel) != 0) j++;
+        while (j < n_name && strcmp(by_name[j].kernel, k.t[i].kernel) != 0) j++;
         if (j == n_name) {
-            by_name[n_name] = t[i];
+            by_name[n_name] = k.t[i];
             memset(by_name[n_name].grid, 0, sizeof by_name[n_name].grid);
             by_name[n_name].calls = 0;
             by_name[n_name++].seconds = 0;
         }
-        by_name[j].calls += t[i].calls;
-        by_name[j].seconds += t[i].seconds;
-    }
-    // Every timed dispatch is counted once, as a call or as an invalid stamp.
-    if (ok && (n_t == 0 || calls + bad != timed_dispatches)) {
-        fprintf(stderr, "dispatch timing: %llu calls and %llu invalid stamps for %llu dispatches\n",
-                (unsigned long long)calls, (unsigned long long)bad, (unsigned long long)timed_dispatches);
-        ok = 0;
+        by_name[j].calls += k.t[i].calls;
+        by_name[j].seconds += k.t[i].seconds;
     }
     if (ok) {
         const double plain = span[0] / KERNELTIME_STEPS, timed = span[1] / KERNELTIME_STEPS;
@@ -5036,15 +4941,14 @@ static int cmd_kerneltime(const char *path, const char *ids_path, uint32_t depth
         if (n > 1) printf("each step decodes %u tokens from its position and keeps the first\n", n);
         printf("GPU span per step: plain %.3f ms, timed %.3f ms (%+.1f%%); %.1f dispatches per step, their timed "
                "GPU time %.3f ms; %llu invalid stamps; GPU clock %.6g ticks a second\n", plain * 1e3, timed * 1e3,
-               100 * (timed / plain - 1), (double)timed_dispatches / KERNELTIME_STEPS, total / KERNELTIME_STEPS * 1e3,
-               (unsigned long long)bad, rate);
+               100 * (timed / plain - 1), (double)timed_dispatches / KERNELTIME_STEPS, k.total / KERNELTIME_STEPS * 1e3,
+               (unsigned long long)k.bad, k.rate);
         qsort(by_name, n_name, sizeof by_name[0], cmp_kernel_time);
-        qsort(t, n_t, sizeof t[0], cmp_kernel_time);
         printf("by kernel, per step: GPU time, share of the timed total, calls, time a call\n");
-        print_kernel_times(by_name, n_name, total, KERNELTIME_STEPS, 0);
-        const uint32_t top = n_t < 30 ? n_t : 30;
-        printf("by kernel and grid, the %u longest of %u\n", top, n_t);
-        print_kernel_times(t, top, total, KERNELTIME_STEPS, 1);
+        print_kernel_times(by_name, n_name, k.total, KERNELTIME_STEPS, 0);
+        const uint32_t top = k.n < 30 ? k.n : 30;
+        printf("by kernel and grid, the %u longest of %u\n", top, k.n);
+        print_kernel_times(k.t, top, k.total, KERNELTIME_STEPS, 1);
     }
     magma_fwd_checkpoint_free(c);
     engine_close(&e);
@@ -5161,7 +5065,7 @@ static int cmd_replay(const char *path, const char *stream_path, const char *tra
                 : hidden_path && !hidden ? hidden_path
                 : times_path && !times   ? times_path
                                          : head_path);
-    if (ok && engine_open(&e, path, n_ctx) != 0) {
+    if (ok && engine_open(&e, path, n_ctx, NULL) != 0) {
         ok = 0;
     } else if (ok && !(c = magma_fwd_checkpoint_new(e.f))) {
         fprintf(stderr, "out of memory\n");
@@ -5241,95 +5145,89 @@ static int cmd_replay(const char *path, const char *stream_path, const char *tra
     return ok ? 0 : 1;
 }
 
-// Reads 16 bytes at the start and at the end of every bound tensor through its Metal buffer and
-// compares them with the file; then compares against a planted reference rotated by one probe.
-static int probe(magma_gpu *gpu, const magma_model *m, const magma_weights *w, size_t *n_probes, size_t *bad,
-                 size_t *planted, char *err, size_t err_len) {
-    const uint32_t n = m->n_bound;
-    magma_buf *offs = magma_buf_new(gpu, 2 * n * sizeof(uint64_t)), *out = magma_buf_new(gpu, 2 * n * 16);
-    uint8_t *want = malloc(2 * (size_t)n * 16 + 1);
-    int rc = -1;
-    *n_probes = *bad = *planted = 0;
-    if (!offs || !out || !want) {
+// Reads of 16 bytes through a Metal buffer against the file's: the callers put the k offsets in at and
+// the bytes the file has there in want, 2 per tensor or expert.
+typedef struct {
+    magma_gpu *gpu;
+    magma_buf *offs, *out;
+    uint64_t *at;
+    uint8_t *want;
+    size_t n, bad, planted;  // the reads done, those that differ, those that differ from a reference one read off
+} probes;
+
+static void probes_free(probes *p) {
+    magma_buf_free(p->offs);
+    magma_buf_free(p->out);
+    free(p->want);
+}
+
+// Room for most reads; probes_free also after a failure.
+static int probes_new(probes *p, magma_gpu *gpu, uint32_t most, char *err, size_t err_len) {
+    *p = (probes){.gpu = gpu, .offs = magma_buf_new(gpu, most * sizeof(uint64_t)), .out = magma_buf_new(gpu, most * 16),
+                  .want = malloc((size_t)most * 16 + 1)};
+    if (!p->offs || !p->out || !p->want) {
         magma_errf(err, err_len, "out of memory");
-        goto done;
+        return -1;
     }
+    p->at = magma_buf_ptr(p->offs);
+    return 0;
+}
+
+static int probes_run(probes *p, magma_buf *buf, uint32_t k, char *err, size_t err_len) {
+    magma_buf *bufs[3] = {buf, p->offs, p->out};
+    if (magma_gpu_run(p->gpu, "probe_bytes", bufs, 3, &k, sizeof k, (size_t)k * 16, err, err_len) != 0) return -1;
+    const uint8_t *got = magma_buf_ptr(p->out);
+    for (uint32_t j = 0; j < k; j++) {
+        p->bad += memcmp(got + (size_t)j * 16, p->want + (size_t)j * 16, 16) != 0;
+        p->planted += memcmp(got + (size_t)j * 16, p->want + (size_t)((j + 1) % k) * 16, 16) != 0;
+    }
+    p->n += k;
+    return 0;
+}
+
+// The start and the end of every bound tensor.
+static int probe_weights(probes *p, const magma_model *m, const magma_weights *w, char *err, size_t err_len) {
     for (int r = 0; r < w->n; r++) {
-        uint64_t *o = magma_buf_ptr(offs);
         uint32_t k = 0;
-        for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t i = 0; i < m->n_bound; i++) {
             if (w->range_of[i] != r || m->bound[i]->size < 16) continue;
             uint64_t at;
             magma_weights_at(w, m, i, &at);
-            o[k++] = at;
-            o[k++] = at + m->bound[i]->size - 16;
+            p->at[k++] = at;
+            p->at[k++] = at + m->bound[i]->size - 16;
         }
-        for (uint32_t j = 0; j < k; j++) memcpy(want + (size_t)j * 16, m->gguf.base + w->ranges[r].start + o[j], 16);
-        magma_buf *bufs[3] = { w->bufs[r], offs, out };
-        if (magma_gpu_run(gpu, "probe_bytes", bufs, 3, &k, sizeof k, (size_t)k * 16, err, err_len) != 0) goto done;
-        const uint8_t *got = magma_buf_ptr(out);
-        for (uint32_t j = 0; j < k; j++) {
-            *bad += memcmp(got + (size_t)j * 16, want + (size_t)j * 16, 16) != 0;
-            *planted += memcmp(got + (size_t)j * 16, want + (size_t)((j + 1) % k) * 16, 16) != 0;
-        }
-        *n_probes += k;
+        for (uint32_t j = 0; j < k; j++)
+            memcpy(p->want + (size_t)j * 16, m->gguf.base + w->ranges[r].start + p->at[j], 16);
+        if (probes_run(p, w->bufs[r], k, err, err_len) != 0) return -1;
     }
-    rc = 0;
-done:
-    magma_buf_free(offs);
-    magma_buf_free(out);
-    free(want);
-    return rc;
+    return 0;
 }
 
-// As probe for the expert cache holding every expert: reads 16 bytes at the start and at the end
-// of each expert's slice of each projection through its pool, at the slot the slot table gives, and
-// compares them with the file; counts and the planted reference as for probe.
-static int probe_experts(magma_gpu *gpu, const magma_model *m, const magma_experts *x, size_t *n_probes, size_t *bad,
-                         size_t *planted, char *err, size_t err_len) {
+// The start and the end of each expert's slice of each projection, in an expert cache that holds every
+// expert, through its pool at the slot the slot table gives.
+static int probe_experts(probes *p, const magma_model *m, const magma_experts *x, char *err, size_t err_len) {
     const magma_cache *c = magma_experts_cache(x);
     const uint32_t ne = m->hp.n_expert;
-    magma_buf *offs = magma_buf_new(gpu, 2 * ne * sizeof(uint64_t)), *out = magma_buf_new(gpu, 2 * ne * 16);
-    uint8_t *want = malloc(2 * (size_t)ne * 16);
-    int rc = -1;
-    *n_probes = *bad = *planted = 0;
-    if (!offs || !out || !want) {
-        magma_errf(err, err_len, "out of memory");
-        goto done;
-    }
     for (uint32_t il = 0; il < m->hp.n_layer; il++) {
-        for (int p = 0; p < MAGMA_N_PROJ; p++) {
-            const uint64_t eb = m->layers[il].expert_bytes[p];
-            uint64_t *o = magma_buf_ptr(offs);
+        for (int proj = 0; proj < MAGMA_N_PROJ; proj++) {
+            const uint64_t eb = m->layers[il].expert_bytes[proj];
             uint32_t k = 0;
             for (uint32_t e = 0; e < ne; e++) {
                 const int32_t s = c->slot[il * ne + e];
                 if (s < 0) {
                     magma_errf(err, err_len, "blk.%u expert %u has no slot", il, e);
-                    goto done;
+                    return -1;
                 }
-                const uint8_t *file = m->gguf.base + magma_expert_offset(m, il, p, e);
-                memcpy(want + (size_t)k * 16, file, 16);
-                o[k++] = (uint64_t)s * eb;
-                memcpy(want + (size_t)k * 16, file + eb - 16, 16);
-                o[k++] = (uint64_t)s * eb + eb - 16;
+                const uint8_t *file = m->gguf.base + magma_expert_offset(m, il, proj, e);
+                memcpy(p->want + (size_t)k * 16, file, 16);
+                p->at[k++] = (uint64_t)s * eb;
+                memcpy(p->want + (size_t)k * 16, file + eb - 16, 16);
+                p->at[k++] = (uint64_t)s * eb + eb - 16;
             }
-            magma_buf *bufs[3] = {magma_experts_pool(x, il, p).buf, offs, out};
-            if (magma_gpu_run(gpu, "probe_bytes", bufs, 3, &k, sizeof k, (size_t)k * 16, err, err_len) != 0) goto done;
-            const uint8_t *got = magma_buf_ptr(out);
-            for (uint32_t j = 0; j < k; j++) {
-                *bad += memcmp(got + (size_t)j * 16, want + (size_t)j * 16, 16) != 0;
-                *planted += memcmp(got + (size_t)j * 16, want + (size_t)((j + 1) % k) * 16, 16) != 0;
-            }
-            *n_probes += k;
+            if (probes_run(p, magma_experts_pool(x, il, proj).buf, k, err, err_len) != 0) return -1;
         }
     }
-    rc = 0;
-done:
-    magma_buf_free(offs);
-    magma_buf_free(out);
-    free(want);
-    return rc;
+    return 0;
 }
 
 static int cmd_load(const char *path) {
@@ -5366,21 +5264,23 @@ static int cmd_load(const char *path) {
         }
         printf(" (%.3f GB, the routed experts left to the expert cache), largest allowed %.3f GB\n", total / 1e9,
                magma_gpu_max_buffer(gpu) / 1e9);
-        size_t n_probes, bad, planted;
+        probes pw = {0}, px = {0};
         magma_experts *x = NULL;
-        if (probe(gpu, &m, &w, &n_probes, &bad, &planted, err, sizeof err) != 0) {
+        if (probes_new(&pw, gpu, 2 * m.n_bound, err, sizeof err) != 0 ||
+            probe_weights(&pw, &m, &w, err, sizeof err) != 0) {
             fprintf(stderr, "%s\n", err);
         } else {
             double t3 = now();
-            failed = bad != 0 || planted == 0;
+            failed = pw.bad != 0 || pw.planted == 0;
             printf("%s GPU read %zu probes of 16 bytes: %zu differ from the file; a planted rotated reference "
-                   "differs in %zu\n", failed ? "FAIL" : "ok", n_probes, bad, planted);
+                   "differs in %zu\n", failed ? "FAIL" : "ok", pw.n, pw.bad, pw.planted);
             printf("time: parse and bind %.2f s, wrap %.2f s, first GPU pass over all buffers %.2f s\n", t1 - t0,
                    t2 - t1, t3 - t2);
             if (!(x = magma_experts_new(gpu, &m, UINT64_MAX, 0, fill_threads, err, sizeof err))) {
                 fprintf(stderr, "%s\n", err);
                 failed = 1;
-            } else if (probe_experts(gpu, &m, x, &n_probes, &bad, &planted, err, sizeof err) != 0) {
+            } else if (probes_new(&px, gpu, 2 * m.hp.n_expert, err, sizeof err) != 0 ||
+                       probe_experts(&px, &m, x, err, sizeof err) != 0) {
                 fprintf(stderr, "%s\n", err);
                 failed = 1;
             } else {
@@ -5388,15 +5288,17 @@ static int cmd_load(const char *path) {
                 uint64_t bytes;
                 double s;
                 magma_experts_fill_stats(x, &bytes, &s);
-                const int bad_x = bad != 0 || planted == 0;
+                const int bad_x = px.bad != 0 || px.planted == 0;
                 failed |= bad_x;
                 printf("expert cache: %u classes of slots, %.3f GB of pools for %.3f GB of experts, read in %.2f s "
                        "(%.2f GB/s)\n", c->n_class, magma_cache_slot_bytes(c) / 1e9, magma_cache_expert_bytes(c) / 1e9, s,
                        bytes / 1e9 / s);
                 printf("%s GPU read %zu probes of 16 bytes through the slot table: %zu differ from the file; a "
-                       "planted rotated reference differs in %zu\n", bad_x ? "FAIL" : "ok", n_probes, bad, planted);
+                       "planted rotated reference differs in %zu\n", bad_x ? "FAIL" : "ok", px.n, px.bad, px.planted);
             }
         }
+        probes_free(&pw);
+        probes_free(&px);
         magma_experts_free(x);
         magma_weights_unmap(&w);
     }
@@ -5540,7 +5442,8 @@ typedef struct {
 } cache_run;
 
 // Replays s through the expert cache's bookkeeping c at budget (made here, freed by the caller),
-// starting as the engine does: full when the cache holds every expert, empty otherwise. With
+// starting full when the cache holds every expert, else empty, where the engine opens filled with whole
+// layers (magma_experts_fill). With
 // resplit above 0, every resplit steps the slots are split between classes again by the uses so far
 // (magma_cache_resize at the same budget). table holds n_layer * n_expert int32. 0,
 // or -1 after printing the reason.
@@ -5642,7 +5545,7 @@ done:
 }
 
 #define RECOMMEND_STEPS 512           // decode steps timed per cache
-#define RECOMMEND_WARM 64             // steps left out of the price: the partial cache fills from empty
+#define RECOMMEND_WARM 64             // steps left out of the price: the partial cache settles on the text's experts
 // The partial cache's share of the experts: small enough for waits that add several ms to a step, since a
 // price resting on less than one, as at three quarters, swings with whatever else the Mac is doing.
 #define RECOMMEND_PART 0.5
@@ -5698,7 +5601,7 @@ static int cmd_overhead(const char *path, const char *ids_path) {
     int ok = n_ids >= n;
     if (!ok) fprintf(stderr, "%s: %u tokens, the run needs %u\n", ids_path, n_ids, n);
     engine e;
-    if (ok && engine_open(&e, path, n) == 0) {
+    if (ok && engine_open(&e, path, n, NULL) == 0) {
         ok = engine_prompt(&e, ids, MAGMA_FWD_UBATCH, 0) == 0;
         for (uint32_t pos = MAGMA_FWD_UBATCH; ok && pos < n; pos++) ok = engine_step(&e, ids[pos], pos, 0) == 0;
         ok = ok && gpu_overhead(&e, "this run", &overhead) == 0;
@@ -5824,7 +5727,7 @@ static int cmd_recommend(const char *path, const char *trace_path, const char *i
         budget_opt = (magma_budget_opt){MAGMA_BUDGET_CACHE, run == 0 ? UINT64_MAX : (uint64_t)(RECOMMEND_PART * experts)};
         cache_pauses = run == 0;
         engine e;
-        ok = engine_open(&e, path, RECOMMEND_STEPS) == 0;
+        ok = engine_open(&e, path, RECOMMEND_STEPS, NULL) == 0;
         if (!ok) break;
         if (run == 0) experts = magma_expert_total(&e.m);
         // The GPU overhead from the first run, not the second: that one shares its Metal device,
@@ -5928,36 +5831,12 @@ done:
     return rc;
 }
 
-// Reads a whole file. NULL with the reason printed; an empty file gives a 1-byte buffer.
+// magma_file_read without a limit, the reason printed.
 static uint8_t *read_file(const char *path, size_t *len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "cannot open %s: %s\n", path, strerror(errno));
-        return NULL;
-    }
-    size_t cap = 1 << 16, n = 0;
-    uint8_t *data = malloc(cap);
-    while (data) {
-        n += fread(data + n, 1, cap - n, f);
-        if (n < cap) break;
-        uint8_t *more = realloc(data, 2 * cap);
-        if (!more) {
-            free(data);
-            data = NULL;
-            break;
-        }
-        data = more;
-        cap *= 2;
-    }
-    const int bad = !data || ferror(f);
-    fclose(f);
-    if (bad) {
-        fprintf(stderr, "%s: %s\n", path, data ? "read error" : "out of memory");
-        free(data);
-        return NULL;
-    }
-    *len = n;
-    return data;
+    char err[512];
+    char *data = magma_file_read(path, SIZE_MAX, len, err, sizeof err);
+    if (!data) fprintf(stderr, "%s\n", err);
+    return (uint8_t *)data;
 }
 
 // Opens only the vocabulary of the model file: no weights, no GPU.
@@ -6133,7 +6012,7 @@ static int cmd_ahead(const char *path, const char *text_path, const char *out, c
     const uint32_t n_rows = (n + AHEAD_EVERY - 1) / AHEAD_EVERY, n_held = n_rows / 8;
     engine e;
     no_ahead_fit_opt = 1;  // a prompt reads ahead by its own routes, and a file of another model must not stop it
-    if (engine_open(&e, path, n) != 0) {
+    if (engine_open(&e, path, n, NULL) != 0) {
         free(ids);
         return 1;
     }
@@ -6454,21 +6333,11 @@ static int cmd_serve(const char *path, const magma_args *a) {
     // The MTP step's states and the MTP layer go in the budget's fixed part (engine_open); magma
     // wizard plans the same (wizard_plan). The DFlash drafter, its 8-row step and the output head's
     // codes too, which the wizard does not plan.
-    open_step = dflash ? MAGMA_DF_BLOCK : mtp ? MAGMA_FWD_MTP_STEP : 0;
-    open_mtp = mtp;
-    open_dflash = dflash;
-    open_screen = 1;
-    open_grow = 1;
     engine e;
-    open_fill = 0;
-    const int opened = engine_open(&e, path, o.n_ctx);
-    open_grow = 0;
-    open_step = 0;
-    open_mtp = 0;
-    open_dflash = NULL;
-    open_screen = 0;
-    open_fill = 1;
-    if (opened != 0) return 1;
+    if (engine_open(&e, path, o.n_ctx, &(open_opts){
+            .step = dflash ? MAGMA_DF_BLOCK : mtp ? MAGMA_FWD_MTP_STEP : 0,
+            .mtp = mtp, .dflash = dflash, .screen = 1, .grow = 1, .no_fill = 1}) != 0)
+        return 1;
     if (e.df)
         printf("serve: drafting %u tokens a cycle with the DFlash 2 drafter of %s, %.3f GB in the budget's fixed part\n",
                MAGMA_DF_BLOCK - 1, dflash, magma_dflash_bytes(e.df) / 1e9);
@@ -6650,13 +6519,7 @@ static int run_command(const magma_args *a, const char *argv0) {
         break;
     case MAGMA_CMD_GENERATE:
         if (parse_count(P[1], 1 << 16, &count) && count)
-            return cmd_generate(P[0], (uint32_t)magma_args_num(a, MAGMA_OPT_GEN_CTX), count,
-                                (uint32_t)magma_args_num(a, MAGMA_OPT_DRAFT), magma_args_has(a, MAGMA_OPT_MTP),
-                                (uint32_t)magma_args_num(a, MAGMA_OPT_MTP_HEAD), magma_args_num(a, MAGMA_OPT_MTP_FLOOR),
-                                magma_args_text(a, MAGMA_OPT_MTP_TRACE), magma_args_text(a, MAGMA_OPT_MTP_SWEEP),
-                                engine_drafter(a, P[0], ""), magma_args_text(a, MAGMA_OPT_DFLASH_SWEEP),
-                                (uint32_t)magma_args_num(a, MAGMA_OPT_DFLASH_ROWS), magma_args_text(a, MAGMA_OPT_FORCE),
-                                P[2]);
+            return cmd_generate(a, P[0], count, P[2]);
         break;
     case MAGMA_CMD_SPEED: {
         uint32_t depths[MAGMA_SPEED_DEPTHS];
