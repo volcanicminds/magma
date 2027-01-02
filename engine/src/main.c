@@ -3298,8 +3298,9 @@ static int cmd_speed(const char *path, const char *ids_path, uint32_t split, int
             break;
         }
         const uint32_t best = magma_fwd_best(e.f);
-        const double t1 = now();
-        const uint32_t cpu_best = magma_argmax(magma_fwd_logits(e.f), n_vocab);
+        const double t1 = now(), cpu1 = cpu_seconds();
+        const sys_use sys1 = sys_used();
+        const uint32_t cpu_best = magma_argmax(magma_fwd_logits(e.f), n_vocab);  // the check below, in no figure
         if (best != cpu_best) {
             fprintf(stderr, "position %u: the GPU picks token %u, the CPU %u\n", pos, best, cpu_best);
             ok = 0;
@@ -3325,8 +3326,7 @@ static int cmd_speed(const char *path, const char *ids_path, uint32_t split, int
             n_cb = n_seg;
             waits += magma_gpu_waits(e.gpu) - w0;
             dispatches += magma_gpu_dispatches(e.gpu) - disp0;
-            cpu += cpu_seconds() - cpu0;
-            const sys_use sys1 = sys_used();
+            cpu += cpu1 - cpu0;
             sys.kernel_s += sys1.kernel_s - sys0.kernel_s;
             sys.faults += sys1.faults - sys0.faults;
             sys.disk_faults += sys1.disk_faults - sys0.disk_faults;
