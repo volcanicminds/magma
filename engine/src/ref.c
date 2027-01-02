@@ -282,6 +282,7 @@ static int load_mtp(magma_ref *r, uint32_t kv_dim, char *err, size_t err_len) {
 
 magma_ref *magma_ref_new(const magma_model *m, uint32_t n_ctx, char *err, size_t err_len) {
     const magma_hparams *hp = &m->hp;
+    err[0] = '\0';  // an allocation that fails below writes none
     if (n_ctx == 0) {
         magma_errf(err, err_len, "the context must hold at least one token");
         return NULL;

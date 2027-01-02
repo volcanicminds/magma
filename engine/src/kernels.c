@@ -597,9 +597,11 @@ static int matvec_id(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nro
             snprintf(err, err_len, "matvec_id: swiglu up of %llu bytes an expert", (unsigned long long)u_bytes);
             return -1;
         }
-        if (__builtin_mul_overflow((uint64_t)n_slot, u_bytes, &u_all) ||
-            (*utype != type && !fits(*w_b, u_all, "matvec_id swiglu up", err, err_len)))
+        if (__builtin_mul_overflow((uint64_t)n_slot, u_bytes, &u_all)) {
+            snprintf(err, err_len, "matvec_id: swiglu up of %u slots overflows", n_slot);
             return -1;
+        }
+        if (*utype != type && !fits(*w_b, u_all, "matvec_id swiglu up", err, err_len)) return -1;
         if (*utype != type) shmem += rows_u->smem;
         else if (type == MAGMA_T_IQ2_S) shmem = IQR_SMEM_IQ2_S_BOTH;
         if (shmem < N_SG_IQR * N_R0_IQR * sizeof(float)) shmem = N_SG_IQR * N_R0_IQR * sizeof(float);  // the sums

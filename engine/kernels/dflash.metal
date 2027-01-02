@@ -103,7 +103,7 @@ kernel void dflash_attn(
     for (int g = 0; g < G; g++) {
         qv[g] = *((device const float4 *) (q + ((uint64_t) r*args.n_q + h0 + g)*D) + lane)*args.scale;
         acc[g] = 0.0f;
-        m[g] = -INFINITY;
+        m[g] = -FLT_MAX/2;  // no infinity under fast math
         l[g] = 0.0f;
     }
     for (int j = sg; j < n_keys; j += NSG) {
@@ -137,7 +137,7 @@ kernel void dflash_attn(
             for (int s = 1; s < NSG; s++) M = max(M, sm[s]);
             float L = 0.0f, o = 0.0f;
             for (int s = 0; s < NSG; s++) {
-                const float e = sm[s] == -INFINITY ? 0.0f : exp(sm[s] - M);
+                const float e = exp(sm[s] - M);  // 0 for a simdgroup with no keys
                 L += sl[s]*e;
                 o += sa[s*D + tid]*e;
             }
