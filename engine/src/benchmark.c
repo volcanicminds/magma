@@ -7,7 +7,6 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
-#include <mach-o/dyld.h>
 #include <pwd.h>
 #include <spawn.h>
 #include <stdlib.h>
@@ -79,7 +78,7 @@ int magma_benchmark_parse(const char *out, magma_benchmark_round *r) {
 }
 
 void magma_benchmark_model(const char *path, const char *const *words, int n, char out[256]) {
-    const char *slash = strrchr(path, '/'), *name = slash ? slash + 1 : path;
+    const char *name = magma_path_base(path);
     int held = 0;
     for (int k = 0; k < n && !held; k++) held = *words[k] && strcasestr(name, words[k]) != NULL;
     size_t at = 0;
@@ -257,9 +256,7 @@ static int read_facts(const magma_args *a, magma_benchmark_facts *f, char *err, 
     f->gpu_cores = gpu_cores();
     f->wired_limit_mb = magma_wired_limit_mb();
     char beside[PATH_MAX];
-    f->drafter = !magma_args_has(a, MAGMA_OPT_NO_DRAFT) && !magma_args_has(a, MAGMA_OPT_MTP) &&
-                 (magma_args_has(a, MAGMA_OPT_DFLASH) ||
-                  (snprintf(beside, sizeof beside, "%s.dflash", a->pos[0]) < PATH_MAX && access(beside, F_OK) == 0));
+    f->drafter = magma_args_drafter(a, a->pos[0], beside) != NULL;
     f->ple = magma_args_has(a, MAGMA_OPT_PLE);
     size_t at = 0;
     for (int o = 1; o < MAGMA_OPT_COUNT; o++) {
@@ -311,13 +308,11 @@ static int run(char *const argv[], magma_bytes *b, char *err, size_t err_len) {
 // A step of the measure, this binary with argv[1..]: 0, or -1 with its last lines printed and the reason
 // in err.
 static int step(char *argv[], magma_bytes *b, char *err, size_t err_len) {
-    char exe[PATH_MAX];
-    uint32_t size = sizeof exe;
-    if (_NSGetExecutablePath(exe, &size) != 0) {
+    if (!*magma_program()) {
         magma_errf(err, err_len, "cannot start magma again: its path is too long");
         return -1;
     }
-    argv[0] = exe;
+    argv[0] = (char *)magma_program();
     b->n = 0;
     const int code = run(argv, b, err, err_len);
     if (code < 0) return -1;
@@ -369,7 +364,9 @@ static int put_encoded(magma_bytes *b, const char *s, size_t n) {
     return bad;
 }
 
-int magma_benchmark_url(magma_bytes *b, const char *title, const char *text, size_t len) {
+// The address of a new issue of magma's public repository (MAGMA_REPO) with its title and text already written, for a
+// browser. 0, or -1 when out of memory.
+static int issue_url(magma_bytes *b, const char *title, const char *text, size_t len) {
     return magma_bytes_puts(b, "https://" MAGMA_REPO "/issues/new?title=") ||
                    put_encoded(b, title, strlen(title)) || magma_bytes_puts(b, "&body=") || put_encoded(b, text, len)
                ? -1
@@ -388,7 +385,7 @@ int magma_benchmark_share(magma_ask_io *io, const magma_benchmark_facts *f, cons
         return 0;
     }
     magma_bytes url = {0};
-    const int bad = magma_benchmark_url(&url, title, report->p, report->n) || magma_bytes_put(&url, "", 1);
+    const int bad = issue_url(&url, title, report->p, report->n) || magma_bytes_put(&url, "", 1);
     if (!bad) publish(ctx, title, (const char *)url.p, path, io->out);
     magma_bytes_free(&url);
     return bad ? -1 : 1;

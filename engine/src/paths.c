@@ -1,7 +1,6 @@
 #include "paths.h"
 
 #include <errno.h>
-#include <limits.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -16,7 +15,7 @@
 // Resolved once, at the first question: the environment and the executable's place do not change
 // while the process runs.
 static pthread_once_t once = PTHREAD_ONCE_INIT;
-static char kernels[PATH_MAX], ahead_text[PATH_MAX], checks[PATH_MAX], home[PATH_MAX], profile[PATH_MAX], model_dirs[4 * PATH_MAX];
+static char program[PATH_MAX], kernels[PATH_MAX], ahead_text[PATH_MAX], checks[PATH_MAX], home[PATH_MAX], profile[PATH_MAX], model_dirs[4 * PATH_MAX];
 
 // a then b in out (a itself allowed); "" when they do not fit, so that a cut path is never used.
 static void join(char *out, size_t len, const char *a, const char *b) {
@@ -40,9 +39,10 @@ static void add_dir(const char *dir) {
 
 static void resolve(void) {
     // The folder above the executable's, links followed: engine of a build tree, an install's prefix.
-    char exe[PATH_MAX], up[PATH_MAX] = "";
-    uint32_t len = sizeof exe;
-    if (_NSGetExecutablePath(exe, &len) == 0 && realpath(exe, up)) {
+    char up[PATH_MAX] = "";
+    uint32_t len = sizeof program;
+    if (_NSGetExecutablePath(program, &len) != 0) program[0] = '\0';
+    else if (realpath(program, up)) {
         for (int k = 0; k < 2; k++) {
             char *slash = strrchr(up, '/');
             if (slash) *slash = '\0';
@@ -88,6 +88,23 @@ static void resolve(void) {
         join(d, sizeof d, user, "/.ollama/models");
         add_dir(d);
     }
+}
+
+const char *magma_program(void) {
+    pthread_once(&once, resolve);
+    return program;
+}
+
+const char *magma_path_base(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+int magma_path_beside(const char *gguf, const char *suffix, char out[PATH_MAX]) {
+    char path[PATH_MAX];
+    join(path, sizeof path, gguf, suffix);
+    if (out) memcpy(out, path, strlen(path) + 1);
+    return *path && access(path, F_OK) == 0;
 }
 
 const char *magma_kernel_dir(void) {

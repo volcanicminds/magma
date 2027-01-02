@@ -76,16 +76,7 @@ typedef struct {
     size_t err_len;
 } builder;
 
-static int grow(void **p, size_t *cap, size_t want, size_t size) {
-    if (want <= *cap) return 0;
-    size_t cap2 = *cap ? *cap * 2 : 16;
-    while (cap2 < want) cap2 *= 2;
-    void *q = realloc(*p, cap2 * size);
-    if (!q) return -1;
-    *p = q;
-    *cap = cap2;
-    return 0;
-}
+static int grow(void **p, size_t *cap, size_t want, size_t size) { return magma_grow(p, cap, want, size, 16); }
 
 static void *oom(builder *b) {
     snprintf(b->err, b->err_len, "out of memory");

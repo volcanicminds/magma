@@ -150,10 +150,15 @@ int magma_pen_on(const magma_penalties *p) {
     return p->last_n > 0 && (p->repeat != 1.0f || p->freq != 0.0f || p->present != 0.0f);
 }
 
-int magma_pen_raises(const magma_penalties *p) { return p->repeat < 1.0f || p->freq < 0.0f || p->present < 0.0f; }
+// Whether p can raise a logit.
+static int raises(const magma_penalties *p) { return p->repeat < 1.0f || p->freq < 0.0f || p->present < 0.0f; }
 
 uint32_t magma_pen_top(const magma_penalties *p, uint32_t k) {
-    return k > 0 && k <= MAGMA_PEN_K_MAX && !magma_pen_raises(p) ? MAGMA_PEN_TOP : 0;
+    return k > 0 && k <= MAGMA_PEN_K_MAX && !raises(p) ? MAGMA_PEN_TOP : 0;
+}
+
+void magma_pen_start(const magma_penalties *p, const uint32_t *tokens, size_t n) {
+    for (size_t i = n > p->last_n ? n - p->last_n : 0; i < n; i++) p->count[tokens[i]]++;
 }
 
 void magma_pen_add(const magma_penalties *p, const uint32_t *tokens, size_t n) {

@@ -11,7 +11,6 @@
 #include "quant.h"
 
 #define MV_CHUNK 64    // rows per parallel task
-#define MAX_USED 16    // experts used per token
 
 typedef struct {
     float *attn_norm, *post_norm;
@@ -292,8 +291,8 @@ magma_ref *magma_ref_new(const magma_model *m, uint32_t n_ctx, char *err, size_t
         magma_errf(err, err_len, "a vocabulary of %u tokens for the n-gram hash", hp->n_vocab);
         return NULL;
     }
-    if (hp->n_expert_norm > MAX_USED || hp->n_expert_norm > hp->n_expert) {  // n_expert_used at most that
-        magma_errf(err, err_len, "%u experts used per token, at most %d", hp->n_expert_norm, MAX_USED);
+    if (hp->n_expert_norm > MAGMA_REF_MAX_USED || hp->n_expert_norm > hp->n_expert) {  // n_expert_used at most that
+        magma_errf(err, err_len, "%u experts used per token, at most %d", hp->n_expert_norm, MAGMA_REF_MAX_USED);
         return NULL;
     }
     for (uint32_t i = 0; i < m->n_bound + m->n_cpu; i++) {
@@ -560,10 +559,17 @@ void magma_ref_attend(const float *q, const float *gate, const float *k, const f
     for (uint32_t t = 0; t < n; t++)
         if (!vis || vis[t]) sum += exp(scores[t] - mx);
     for (uint32_t t = 0; t < n; t++) scores[t] = !vis || vis[t] ? (float)(exp(scores[t] - mx) / sum) : 0.0f;
-    for (uint32_t i = 0; i < hd; i++) {
-        double acc = 0;
-        for (uint32_t t = 0; t < n; t++) acc += (double)scores[t] * v[(size_t)t * stride + i];
-        o[i] = (float)(acc * sigmoid(gate[i]));
+    // By rows of v as they lie in memory, a block of o's values at a time; each sum still adds its
+    // positions in order.
+    enum { BLOCK = 64 };
+    for (uint32_t i0 = 0; i0 < hd; i0 += BLOCK) {
+        const uint32_t m = hd - i0 < BLOCK ? hd - i0 : BLOCK;
+        double acc[BLOCK] = {0};
+        for (uint32_t t = 0; t < n; t++) {
+            const float *vt = v + (size_t)t * stride + i0;
+            for (uint32_t i = 0; i < m; i++) acc[i] += (double)scores[t] * vt[i];
+        }
+        for (uint32_t i = 0; i < m; i++) o[i0 + i] = (float)(acc[i] * sigmoid(gate[i0 + i]));
     }
 }
 
@@ -667,11 +673,11 @@ static void moe(magma_ref *r, uint32_t il, const float *in, float *out) {
     const uint32_t ne = hp->n_expert, nu = hp->n_expert_used, nff = hp->n_ff_exp, n = hp->n_embd;
 
     matvec(r, W->router, 0, ne, in, r->router);
-    uint32_t sel[MAX_USED];
-    double w[MAX_USED];
+    uint32_t sel[MAGMA_REF_MAX_USED];
+    double w[MAGMA_REF_MAX_USED];
     magma_ref_route(r->router, ne, nu, hp->n_expert_norm, sel, w);
     if (r->trace) {
-        float ids[MAX_USED], wf[MAX_USED];
+        float ids[MAGMA_REF_MAX_USED], wf[MAGMA_REF_MAX_USED];
         for (uint32_t s = 0; s < nu; s++) {
             ids[s] = (float)sel[s];
             wf[s] = (float)w[s];
@@ -711,7 +717,7 @@ static void moe(magma_ref *r, uint32_t il, const float *in, float *out) {
 int magma_ref_predict(magma_ref *r, uint32_t il, const float *x, uint32_t *sel) {
     const magma_hparams *hp = &r->m->hp;
     if (il + 1 >= hp->n_layer || hp->arch == MAGMA_ARCH_QWEN4EXP) return -1;  // qwen4exp's router input is a mixer's
-    double w[MAX_USED];
+    double w[MAGMA_REF_MAX_USED];
     magma_ref_rms_norm(x, r->layers[il + 1].post_norm, hp->n_embd, hp->rms_eps, r->pred_x);
     matvec(r, r->m->layers[il + 1].router, 0, hp->n_expert, r->pred_x, r->pred_logits);
     magma_ref_route(r->pred_logits, hp->n_expert, hp->n_expert_used, hp->n_expert_norm, sel, w);
@@ -831,6 +837,19 @@ static void ple(magma_ref *r, uint32_t il, uint32_t token) {
     for (size_t i = 0; i < H; i++) r->res[i] += r->pgated[i] + r->pconv[i];
 }
 
+// Offers a block to the hook: 1 when it wrote out, 0 when the block is the reference's to do, -1 with the
+// reason in err.
+static int offer(const magma_ref *r, magma_ref_block block, uint32_t il, const float *in, float *out, char *err,
+                 size_t err_len) {
+    return r->hook ? r->hook(r->hook_ctx, block, il, in, out, err, err_len) : 0;
+}
+
+// The token's embedding into r->x.
+static void embed(magma_ref *r, uint32_t token) {
+    const magma_tensor *T = r->m->tok_embd;
+    magma_dequant(T->type, magma_tensor_data(r->m, T) + token * magma_tensor_row_bytes(T), r->x, r->m->hp.n_embd);
+}
+
 // qwen4exp's forward of one token (qwen4exp.cpp:460-588): the embedding copied into the hc
 // streams; per layer the n-gram block on its layer, then the token mixer and the MoE block each
 // between a mixer and a combine; the head mixer in place of the output norm. Each layer's blocks
@@ -839,14 +858,13 @@ static int step_qwen4(magma_ref *r, uint32_t token, float *logits, char *err, si
     const magma_model *m = r->m;
     const magma_hparams *hp = &m->hp;
     const uint32_t E = hp->n_embd;
-    const magma_tensor *T = m->tok_embd;
-    magma_dequant(T->type, magma_tensor_data(m, T) + token * magma_tensor_row_bytes(T), r->x, E);
+    embed(r, token);
     for (uint32_t s = 0; s < hp->hc; s++) memcpy(r->res + (size_t)s * E, r->x, E * sizeof(float));
     trace_streams(r, "hc_init", -1, r->res, E);
     for (uint32_t il = 0; il < hp->n_layer; il++) {
         const magma_layer *W = &m->layers[il];
         const ref_layer *L = &r->layers[il];
-        int plugged = r->hook ? r->hook(r->hook_ctx, MAGMA_REF_LAYER, il, r->res, r->lout, err, err_len) : 0;
+        int plugged = offer(r, MAGMA_REF_LAYER, il, r->res, r->lout, err, err_len);
         if (plugged < 0) return -1;
         if (plugged) {
             memcpy(r->res, r->lout, (size_t)hp->hc * E * sizeof(float));
@@ -854,7 +872,7 @@ static int step_qwen4(magma_ref *r, uint32_t token, float *logits, char *err, si
         }
         if ((int32_t)il == hp->ple_layer) ple(r, il, token);
         hc_mix(r, L->hc_attn_norm, W->hc_attn_down, W->hc_attn_up, (int)il, "", r->h);
-        plugged = r->hook ? r->hook(r->hook_ctx, MAGMA_REF_MIXER, il, r->h, r->mix, err, err_len) : 0;
+        plugged = offer(r, MAGMA_REF_MIXER, il, r->h, r->mix, err, err_len);
         if (plugged < 0) return -1;
         if (W->kind == MAGMA_LAYER_DELTANET) {
             if (!plugged) deltanet(r, il, r->h, r->mix);
@@ -865,7 +883,7 @@ static int step_qwen4(magma_ref *r, uint32_t token, float *logits, char *err, si
         }
         hc_combine(r, r->mix, "hc_combine", (int)il);
         hc_mix(r, L->hc_ffn_norm, W->hc_ffn_down, W->hc_ffn_up, (int)il, "#2", r->h);
-        plugged = r->hook ? r->hook(r->hook_ctx, MAGMA_REF_FFN, il, r->h, r->ffn, err, err_len) : 0;
+        plugged = offer(r, MAGMA_REF_FFN, il, r->h, r->ffn, err, err_len);
         if (plugged < 0) return -1;
         if (!plugged) moe(r, il, r->h, r->ffn);
         trace(r, "ffn_out", (int)il, r->ffn, E);
@@ -900,12 +918,11 @@ int magma_ref_step(magma_ref *r, uint32_t token, float *logits, char *err, size_
         return 0;
     }
     const uint32_t n = hp->n_embd;
-    const magma_tensor *T = m->tok_embd;
-    magma_dequant(T->type, magma_tensor_data(m, T) + token * magma_tensor_row_bytes(T), r->x, n);
+    embed(r, token);
 
     for (uint32_t il = 0; il < hp->n_layer; il++) {
         const ref_layer *L = &r->layers[il];
-        int plugged = r->hook ? r->hook(r->hook_ctx, MAGMA_REF_LAYER, il, r->x, r->ffn, err, err_len) : 0;
+        int plugged = offer(r, MAGMA_REF_LAYER, il, r->x, r->ffn, err, err_len);
         if (plugged < 0) return -1;
         if (plugged) {
             memcpy(r->x, r->ffn, n * sizeof(float));
@@ -913,7 +930,7 @@ int magma_ref_step(magma_ref *r, uint32_t token, float *logits, char *err, size_
         }
         magma_ref_rms_norm(r->x,L->attn_norm, n, hp->rms_eps, r->h);
         trace(r, "attn_norm", (int)il, r->h, n);
-        plugged = r->hook ? r->hook(r->hook_ctx, MAGMA_REF_MIXER, il, r->h, r->mix, err, err_len) : 0;
+        plugged = offer(r, MAGMA_REF_MIXER, il, r->h, r->mix, err, err_len);
         if (plugged < 0) return -1;
         if (m->layers[il].kind == MAGMA_LAYER_DELTANET) {
             if (!plugged) deltanet(r, il, r->h, r->mix);
@@ -926,7 +943,7 @@ int magma_ref_step(magma_ref *r, uint32_t token, float *logits, char *err, size_
         trace(r, "attn_residual", (int)il, r->x, n);
         magma_ref_rms_norm(r->x,L->post_norm, n, hp->rms_eps, r->h);
         trace(r, "attn_post_norm", (int)il, r->h, n);
-        plugged = r->hook ? r->hook(r->hook_ctx, MAGMA_REF_FFN, il, r->h, r->ffn, err, err_len) : 0;
+        plugged = offer(r, MAGMA_REF_FFN, il, r->h, r->ffn, err, err_len);
         if (plugged < 0) return -1;
         if (!plugged) moe(r, il, r->h, r->ffn);
         trace(r, "ffn_out", (int)il, r->ffn, n);
@@ -955,8 +972,7 @@ static void mtp_qwen4(magma_ref *r, const float *h, uint32_t token, uint32_t pos
     const magma_layer *W = &m->mtp;
     const ref_layer *L = &r->layers[il];
     magma_ref_rms_norm(h, r->mtp_hnorm, hc * n, hp->rms_eps, r->xn);
-    const magma_tensor *T = m->tok_embd;
-    magma_dequant(T->type, magma_tensor_data(m, T) + token * magma_tensor_row_bytes(T), r->x, n);
+    embed(r, token);
     magma_ref_rms_norm(r->x, r->mtp_enorm, n, hp->rms_eps, r->h);
     for (uint32_t s = 0; s < hc; s++) {
         float *cat = r->cat + (size_t)s * 2 * n;
@@ -1005,8 +1021,7 @@ int magma_ref_mtp(magma_ref *r, const float *h, uint32_t token, uint32_t pos, fl
     // residual stream; one attention layer and the MoE block of the trunk's form; shared_head_norm
     // and the trunk's output matrix.
     magma_ref_rms_norm(h, r->mtp_hnorm, n, hp->rms_eps, r->cat + n);
-    const magma_tensor *T = m->tok_embd;
-    magma_dequant(T->type, magma_tensor_data(m, T) + token * magma_tensor_row_bytes(T), r->x, n);
+    embed(r, token);
     magma_ref_rms_norm(r->x, r->mtp_enorm, n, hp->rms_eps, r->cat);
     matvec(r, m->mtp_eh_proj, 0, n, r->cat, r->x);
     const ref_layer *L = &r->layers[il];

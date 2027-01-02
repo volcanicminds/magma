@@ -1,5 +1,5 @@
-// The memory budget: what the engine may hold, chosen at start and fixed for the
-// whole run, split into the fixed part (the weights but the routed experts, the forward's KV
+// The memory budget: what the engine may hold, chosen at start (auto's expert cache
+// then follows the free memory, magma_budget_follow), split into the fixed part (the weights but the routed experts, the forward's KV
 // caches, states and buffers, the model's GPU overhead from its cache line in the profile or the
 // default without one) and the expert cache, which gets the rest. Three modes: auto (the default), use at most N, keep N of the
 // Mac's memory free; and the expert cache's size given directly, for tests.

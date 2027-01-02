@@ -349,13 +349,7 @@ static str content_of(const chat *c, const msg *m) {
 static int mark_plain(const chat *c, const magma_bytes *o, size_t off) {
     magma_plain_spans *p = c->plain;
     if (!p || o->n == off) return 0;
-    if (p->n == p->cap) {
-        const size_t cap = p->cap ? 2 * p->cap : 64;
-        magma_plain_span *v = realloc(p->v, cap * sizeof *v);
-        if (!v) return -1;
-        p->v = v;
-        p->cap = cap;
-    }
+    if (magma_grow((void **)&p->v, &p->cap, p->n + 1, sizeof *p->v, 64)) return -1;
     p->v[p->n++] = (magma_plain_span){off, o->n - off};
     return 0;
 }

@@ -11,6 +11,9 @@
 
 #include "model.h"
 
+// The most experts a token may use in the reference; magma_ref_new refuses a model with more.
+#define MAGMA_REF_MAX_USED 16
+
 typedef struct magma_ref magma_ref;
 
 // Receives the named intermediates of a step, named as llama.cpp's graph names them

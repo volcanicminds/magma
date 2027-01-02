@@ -17,9 +17,11 @@
 #include "kernels.h"
 #include "quant.h"
 #include "sampler.h"
+#include "sys.h"
 #include "tokenizer.h"
 
 #define DF_MAX_LAYERS 8
+#define DF_BUFS (18 + 2 * DF_MAX_LAYERS)  // the buffers a drafter may hold (own)
 #define DF_SLICE 256  // prompt rows a product at a time: the scratch's rows
 #define DF_SUBSETS 3
 // The draft vocabularies for Qwen's tokenizer, narrowest first. Splash 9673ab7's two ranges
@@ -99,7 +101,6 @@ struct magma_dflash {
     // selector outputs.
     magma_buf *p, *tmp, *kv, *x, *nrm, *dd, *c, *qkv, *q, *ao, *o, *ff, *kb, *vb, *logits, *sel;
     float *mask_row;
-    uint32_t ubatch;
     uint32_t first, n_ctx, from;
     uint32_t held_pos, held_n;
     // Each capture stream's rows and next capture: a forward's in cap[0], a prompt group's unit k's
@@ -124,22 +125,27 @@ struct magma_dflash {
     double theta[MAGMA_DF_BLOCK];
     double feat[MAGMA_DF_BLOCK - 1];
     df_label label[DF_LABELS];
-    uint32_t n_label, label_next, cycles, refits;
-    double refit_s;
+    uint32_t n_label, label_next, cycles;
+    magma_buf *own[DF_BUFS];  // every buffer above but dbg, which only the checks allocate
+    uint32_t n_own;
 };
 
 static magma_arg at(magma_buf *b, uint64_t off) {
     return (magma_arg){b, off};
 }
 
-static magma_arg warg(const magma_dflash *d, const magma_tensor *t) {
-    return at(d->w, d->g.data_start + t->offset - d->w_start);
+// Gives d a buffer of its own, counted and freed with it: b, or NULL when it is none or one too many.
+static magma_buf *own(magma_dflash *d, magma_buf *b) {
+    if (b && d->n_own == DF_BUFS) {
+        magma_buf_free(b);
+        return NULL;
+    }
+    if (b) d->own[d->n_own++] = b;
+    return b;
 }
 
-static uint64_t row_bytes(const magma_tensor *t) {
-    uint32_t block, bytes;
-    magma_type_block(t->type, &block, &bytes);
-    return t->ne[0] / block * bytes;
+static magma_arg warg(const magma_dflash *d, const magma_tensor *t) {
+    return at(d->w, d->g.data_start + t->offset - d->w_start);
 }
 
 static const magma_tensor *need(magma_dflash *d, const char *name, uint32_t type, uint64_t ne0, uint64_t ne1,
@@ -160,7 +166,7 @@ static const magma_tensor *need(magma_dflash *d, const char *name, uint32_t type
     return t;
 }
 
-// A projection of the GPU's: a type the dense kernels read, rows a multiple of 32.
+// A projection of the GPU's: a type the dense kernels read, rows a multiple of 256.
 static const magma_tensor *need_proj(magma_dflash *d, const char *name, uint64_t ne0, uint64_t ne1, char *err,
                                      size_t err_len) {
     const magma_tensor *t = need(d, name, UINT32_MAX, ne0, ne1, 1, err, err_len);
@@ -301,14 +307,14 @@ static int bind_tensors(magma_dflash *d, char *err, size_t err_len) {
         if (t->offset + t->size > hi) hi = t->offset + t->size;
     }
     const uint64_t page = (uint64_t)getpagesize(), start = (d->g.data_start + lo) / page * page,
-                   end = (d->g.data_start + hi + page - 1) / page * page;
-    if (end > (d->g.len + page - 1) / page * page) {
+                   end = page_up(d->g.data_start + hi);
+    if (end > page_up(d->g.len)) {
         magma_errf(err, err_len, "drafter: the tensors run past the file");
         return -1;
     }
     d->w_start = start;
     d->w_len = end - start;
-    if (!(d->w = magma_buf_wrap(d->gpu, d->g.base + start, d->w_len))) {
+    if (!(d->w = own(d, magma_buf_wrap(d->gpu, d->g.base + start, d->w_len)))) {
         magma_errf(err, err_len, "drafter: Metal refused to wrap %llu bytes of the mapping", (unsigned long long)d->w_len);
         return -1;
     }
@@ -316,7 +322,7 @@ static int bind_tensors(magma_dflash *d, char *err, size_t err_len) {
 }
 
 static magma_buf *new_buf(magma_dflash *d, uint64_t bytes, int *ok) {
-    magma_buf *b = *ok ? magma_buf_new(d->gpu, bytes) : NULL;
+    magma_buf *b = *ok ? own(d, magma_buf_new(d->gpu, bytes)) : NULL;
     if (!b) *ok = 0;
     return b;
 }
@@ -339,7 +345,7 @@ static int list_tokens(magma_dflash *d, char *err, size_t err_len) {
                    n, V);
         return -1;
     }
-    if (!(d->list = magma_buf_new(d->gpu, (uint64_t)n * sizeof(uint32_t)))) {
+    if (!(d->list = own(d, magma_buf_new(d->gpu, (uint64_t)n * sizeof(uint32_t))))) {
         magma_errf(err, err_len, "out of memory");
         return -1;
     }
@@ -397,7 +403,6 @@ magma_dflash *magma_dflash_open(magma_gpu *gpu, const char *path, const magma_mo
     }
     const uint64_t n = h->n_embd, F = sizeof(float), D = h->head_dim, B = MAGMA_DF_BLOCK, U = MAGMA_FWD_UBATCH,
                    nq = h->n_head * D, nkv = h->n_head_kv * D, cells = (uint64_t)h->window * nkv * 2;
-    d->ubatch = (uint32_t)U;
     int ok = 1;
     d->p = new_buf(d, U * n * F, &ok);
     d->tmp = new_buf(d, DF_SLICE * n * F, &ok);
@@ -437,15 +442,9 @@ fail:
 
 void magma_dflash_close(magma_dflash *d) {
     if (!d) return;
-    magma_buf *bufs[] = {d->w,  d->p,  d->tmp, d->kv, d->x,  d->nrm, d->dd,     d->c,   d->qkv, d->list,
-                         d->q,  d->ao, d->o,   d->ff, d->kb, d->vb,  d->logits, d->sel, d->dbg};
-    for (size_t i = 0; i < sizeof bufs / sizeof *bufs; i++)
-        if (bufs[i]) magma_buf_free(bufs[i]);
+    for (uint32_t i = 0; i < d->n_own; i++) magma_buf_free(d->own[i]);
+    if (d->dbg) magma_buf_free(d->dbg);
     free(d->in_list);
-    for (uint32_t il = 0; il < DF_MAX_LAYERS; il++) {
-        if (d->L[il].kc) magma_buf_free(d->L[il].kc);
-        if (d->L[il].vc) magma_buf_free(d->L[il].vc);
-    }
     free(d->mask_row);
     magma_draft_text_free(&d->text);
     if (d->held) magma_dflash_hold(d, 0, NULL, 0);
@@ -472,11 +471,8 @@ int64_t magma_dflash_hold(magma_dflash *d, int on, char *err, size_t err_len) {
 }
 
 uint64_t magma_dflash_bytes(const magma_dflash *d) {
-    const magma_buf *bufs[] = {d->w,  d->p,  d->tmp, d->kv, d->x,  d->nrm, d->dd,     d->c,  d->qkv,
-                               d->q,  d->ao, d->o,   d->ff, d->kb, d->vb,  d->logits, d->sel};
-    uint64_t total = d->list ? magma_buf_len(d->list) : 0;
-    for (size_t i = 0; i < sizeof bufs / sizeof *bufs; i++) total += magma_buf_len(bufs[i]);
-    for (uint32_t il = 0; il < d->hp.n_layer; il++) total += magma_buf_len(d->L[il].kc) + magma_buf_len(d->L[il].vc);
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < d->n_own; i++) total += magma_buf_len(d->own[i]);
     return total;
 }
 
@@ -522,12 +518,12 @@ static void move_to(magma_dflash *d, uint32_t pos) {
     d->n_ctx = pos;
 }
 
-// W's rows [row0, row0 + nrows) times n_tok vectors x into y: the register tile for a step's few
+// t's rows [row0, row0 + nrows) times n_tok vectors x into y: the register tile for a step's few
 // rows, the matrix kernel for a prompt's.
-static int prod(magma_dflash *d, magma_batch *b, const magma_tensor *t, magma_arg w, uint32_t row0, uint32_t nrows,
+static int prod(const magma_dflash *d, magma_batch *b, const magma_tensor *t, uint32_t row0, uint32_t nrows,
                 uint32_t n_tok, magma_arg x, magma_arg y, char *err, size_t err_len) {
-    (void)d;
-    w.offset += (uint64_t)row0 * row_bytes(t);
+    magma_arg w = warg(d, t);
+    w.offset += (uint64_t)row0 * magma_tensor_row_bytes(t);
     if (n_tok <= MAGMA_K_RT_MAX_TOK)
         return magma_k_matmul_rt(b, t->type, (uint32_t)t->ne[0], nrows, (uint32_t)t->ne[1], n_tok, 1, w, x, y, err,
                                  err_len);
@@ -548,7 +544,7 @@ static int commit(magma_dflash *d, magma_batch *b, magma_arg p, uint32_t pos0, u
             return -1;
         for (uint32_t il = 0; il < h->n_layer; il++) {
             const df_layer *L = &d->L[il];
-            if (prod(d, b, L->qkv, warg(d, L->qkv), h->n_head * D, 2 * nkv, rows, at(d->tmp, 0), at(d->kv, 0), err,
+            if (prod(d, b, L->qkv, h->n_head * D, 2 * nkv, rows, at(d->tmp, 0), at(d->kv, 0), err,
                      err_len) ||
                 magma_k_df_qkv(b, 0, h->n_head_kv, rows, 2 * nkv, 0, nkv, pos0 + s, h->window, h->eps, h->theta,
                                at(d->kv, 0), warg(d, L->k_norm), warg(d, L->k_norm), at(d->kv, 0), at(L->kc, 0),
@@ -575,8 +571,8 @@ int magma_dflash_capture(magma_dflash *d, magma_batch *b, uint32_t il, magma_arg
                          int prompt, uint32_t unit, const magma_arg *acc, char *err, size_t err_len) {
     if (il >= MAGMA_MAX_LAYERS || d->cap_of[il] < 0) return 0;
     const uint32_t j = (uint32_t)d->cap_of[il], ne = d->hp.n_embd;
-    if (n_tok == 0 || n_tok > d->ubatch || unit >= MAGMA_FWD_GROUP || (unit && !prompt)) {
-        magma_errf(err, err_len, "drafter: a capture of %u rows, at most %u, for unit %u of %s", n_tok, d->ubatch,
+    if (n_tok == 0 || n_tok > MAGMA_FWD_UBATCH || unit >= MAGMA_FWD_GROUP || (unit && !prompt)) {
+        magma_errf(err, err_len, "drafter: a capture of %u rows, at most %u, for unit %u of %s", n_tok, MAGMA_FWD_UBATCH,
                    unit, prompt ? "a prompt's group" : "a step");
         return -1;
     }
@@ -612,8 +608,8 @@ int magma_dflash_capture(magma_dflash *d, magma_batch *b, uint32_t il, magma_arg
         const uint32_t rows = n_tok - s < DF_SLICE ? n_tok - s : DF_SLICE;
         const uint64_t off = (uint64_t)s * ne * sizeof(float);
         const magma_arg hs = {h.buf, h.offset + off}, ps = {p.buf, p.offset + off};
-        if (j == 0 ? prod(d, b, d->fc[j], warg(d, d->fc[j]), 0, ne, rows, hs, ps, err, err_len)
-                   : prod(d, b, d->fc[j], warg(d, d->fc[j]), 0, ne, rows, hs, at(d->tmp, 0), err, err_len) ||
+        if (j == 0 ? prod(d, b, d->fc[j], 0, ne, rows, hs, ps, err, err_len)
+                   : prod(d, b, d->fc[j], 0, ne, rows, hs, at(d->tmp, 0), err, err_len) ||
                          magma_k_add(b, rows * ne, ps, at(d->tmp, 0), ps, err, err_len))
             return -1;
     }
@@ -692,23 +688,23 @@ int magma_dflash_draft(magma_dflash *d, magma_batch *b, uint32_t anchor, uint32_
     for (uint32_t il = 0; il < h->n_layer; il++) {
         const df_layer *L = &d->L[il];
         if (magma_k_rms_norm(b, ne, B, h->eps, X, warg(d, L->attn_norm), N, err, err_len) ||
-            prod(d, b, L->attn_conv_proj, warg(d, L->attn_conv_proj), 0, taps, B, N, DD, err, err_len) ||
+            prod(d, b, L->attn_conv_proj, 0, taps, B, N, DD, err, err_len) ||
             magma_k_df_conv(b, ne, B, h->conv_group, 0, N, warg(d, L->attn_conv_base), DD, NULL, C, err, err_len) ||
-            prod(d, b, L->qkv, warg(d, L->qkv), 0, nq + 2 * nkv, B, C, Q, err, err_len) ||
+            prod(d, b, L->qkv, 0, nq + 2 * nkv, B, C, Q, err, err_len) ||
             magma_k_df_qkv(b, h->n_head, h->n_head_kv, B, nq + 2 * nkv, nq, nq + nkv, pos, 0, h->eps, h->theta, Q,
                            warg(d, L->q_norm), warg(d, L->k_norm), at(d->q, 0), at(d->kb, 0), at(d->vb, 0), err,
                            err_len) ||
             magma_k_df_attn(b, h->n_head, h->n_head_kv, B, d->first, d->n_ctx, h->window, h->window,
                             1.0f / sqrtf((float)D), at(d->q, 0), at(L->kc, 0), at(L->vc, 0), at(d->kb, 0),
                             at(d->vb, 0), at(d->ao, 0), err, err_len) ||
-            prod(d, b, L->attn_out, warg(d, L->attn_out), 0, ne, B, at(d->ao, 0), O1, err, err_len) ||
+            prod(d, b, L->attn_out, 0, ne, B, at(d->ao, 0), O1, err, err_len) ||
             magma_k_df_conv(b, ne, B, h->conv_group, 1, O1, warg(d, L->attn_conv_base), DD, &X, X, err, err_len) ||
             magma_k_rms_norm(b, ne, B, h->eps, X, warg(d, L->ffn_norm), N, err, err_len) ||
-            prod(d, b, L->ffn_conv_proj, warg(d, L->ffn_conv_proj), 0, taps, B, N, DD, err, err_len) ||
+            prod(d, b, L->ffn_conv_proj, 0, taps, B, N, DD, err, err_len) ||
             magma_k_df_conv(b, ne, B, h->conv_group, 0, N, warg(d, L->ffn_conv_base), DD, NULL, C, err, err_len) ||
             magma_k_matmul_rt_swiglu(b, L->gate->type, ne, h->n_ff, B, warg(d, L->gate), warg(d, L->up), C,
                                      at(d->ff, 0), err, err_len) ||
-            prod(d, b, L->down, warg(d, L->down), 0, ne, B, at(d->ff, 0), O1, err, err_len) ||
+            prod(d, b, L->down, 0, ne, B, at(d->ff, 0), O1, err, err_len) ||
             magma_k_df_conv(b, ne, B, h->conv_group, 1, O1, warg(d, L->ffn_conv_base), DD, &X, X, err, err_len))
             return -1;
     }
@@ -725,7 +721,7 @@ int magma_dflash_draft(magma_dflash *d, magma_batch *b, uint32_t anchor, uint32_
                                    err_len)) ||
         (tail && magma_k_matmul_rt(b, O->type, ne, tail, h->n_vocab, B - 1, 1, W1, F1,
                                    at(d->logits, (uint64_t)(B - 1) * lead * sizeof(float)), err, err_len)) ||
-        prod(d, b, d->sel_proj, warg(d, d->sel_proj), 0, h->sel_rank, B - 1, F1, at(d->sel, 0), err, err_len))
+        prod(d, b, d->sel_proj, 0, h->sel_rank, B - 1, F1, at(d->sel, 0), err, err_len))
         return -1;
     d->anchor = anchor;
     d->anchor_pos = pos;

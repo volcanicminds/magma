@@ -134,7 +134,7 @@ uint32_t magma_dflash_pick(const float *score, const uint32_t *id, uint32_t n, c
 // logged cycles); MAGMA_DF_BLOCK values.
 const double *magma_dflash_model(const magma_dflash *d);
 // The target's verdict on the last proposal's first n tokens: the first `taken` taken, the rest
-// (at most one) not. Every 64 calls the model is refitted, as Splash's, to the last 4,096 labels
+// (at most one) not. Every 16 calls (Splash's are 64) the model is refitted to the last 4,096 labels
 // under a prior centred on its start; returns 1 then, else 0.
 int magma_dflash_observe(magma_dflash *d, uint32_t n, uint32_t taken);
 // The last proposal's top MAGMA_DF_TOP candidates at out[i]'s position, by logit (then lower id),

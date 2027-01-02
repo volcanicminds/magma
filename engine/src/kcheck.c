@@ -16,6 +16,7 @@
 #include "quant.h"
 #include "ref.h"
 #include "sampler.h"
+#include "sys.h"
 #include "weights.h"
 
 #define TOL MAGMA_CHECK_TOL
@@ -47,12 +48,6 @@ typedef struct {
     int checks, failed;
     char err[512];
 } kc;
-
-static double now(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + ts.tv_nsec / 1e9;
-}
 
 static uint64_t rng = 0x9E3779B97F4A7C15ull;
 

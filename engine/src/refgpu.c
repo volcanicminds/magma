@@ -6,14 +6,14 @@
 #include <time.h>
 
 #include "experts.h"
+#include "fileio.h"
 #include "fwd.h"
 #include "gguf.h"
 #include "hwprobe.h"
 #include "kcheck.h"
 #include "paths.h"
+#include "sys.h"
 #include "weights.h"
-
-#define MAX_USED 16  // experts per token the comparisons hold, as the reference (magma_ref_new)
 
 // The parts the GPU can take: per kind of token mixer, the MoE block, the whole layer. Per part:
 // its name in the report, the trace point of its output (ref.c; qwen4exp's whole layer ends at
@@ -55,7 +55,7 @@ struct magma_refgpu {
     worst_err weights[MAGMA_MAX_LAYERS];
     uint32_t ids_differ[MAGMA_MAX_LAYERS], ids_compared[MAGMA_MAX_LAYERS];
     uint32_t next_differ[MAGMA_MAX_LAYERS], next_compared[MAGMA_MAX_LAYERS];
-    uint32_t ref_ids[MAX_USED];  // the reference's experts at layer ref_ids_layer, for their weights
+    uint32_t ref_ids[MAGMA_REF_MAX_USED];  // the reference's experts at layer ref_ids_layer, for their weights
     int ref_ids_layer;
     // The next-layer predictor of layer il against layer il + 1's experts, both from the GPU.
     uint64_t hits[MAGMA_MAX_LAYERS];
@@ -63,12 +63,6 @@ struct magma_refgpu {
     uint32_t calls[N_PARTS];
     double gpu_s[N_PARTS];  // commit to completion, summed over the calls
 };
-
-static double now(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + ts.tv_nsec / 1e9;
-}
 
 // The part of layer il's token mixer, -1 for a kind this file does not know.
 static int mixer_part(const magma_refgpu *g, uint32_t il) {
@@ -117,7 +111,7 @@ static void print_ids(const char *label, const int32_t *gpu, const uint32_t *cpu
 static void compare_ids(magma_refgpu *g, uint32_t il, const float *x, uint32_t n) {
     const magma_fwd_route rt = magma_fwd_routing(g->fwd, il);
     g->ref_ids_layer = -1;
-    if (!rt.ids || n > MAX_USED) return;
+    if (!rt.ids || n > MAGMA_REF_MAX_USED) return;
     int same = 1;
     for (uint32_t s = 0; s < n; s++) {
         g->ref_ids[s] = (uint32_t)x[s];
@@ -138,7 +132,7 @@ static void compare_weights(magma_refgpu *g, uint32_t il, const float *x, uint32
     if (g->ref_ids_layer != (int)il) return;
     g->ref_ids_layer = -1;
     const magma_fwd_route rt = magma_fwd_routing(g->fwd, il);
-    float gw[MAX_USED];
+    float gw[MAGMA_REF_MAX_USED];
     for (uint32_t s = 0; s < n; s++) gw[s] = rt.weights[slot_of(rt.ids, n, g->ref_ids[s])];
     record(&g->weights[il], magma_rel_err(gw, x, n), magma_ref_pos(g->r));
 }
@@ -148,7 +142,7 @@ static void compare_weights(magma_refgpu *g, uint32_t il, const float *x, uint32
 static void compare_next(magma_refgpu *g, uint32_t il, const float *x) {
     const uint32_t nu = g->m->hp.n_expert_used;
     const magma_fwd_route rt = magma_fwd_routing(g->fwd, il);
-    uint32_t sel[MAX_USED];
+    uint32_t sel[MAGMA_REF_MAX_USED];
     if (!rt.next || magma_ref_predict(g->r, il, x, sel) != 0) return;
     int same = 1;
     for (uint32_t s = 0; s < nu; s++) same &= slot_of(rt.next, nu, sel[s]) >= 0;
@@ -164,7 +158,7 @@ static void compare_next(magma_refgpu *g, uint32_t il, const float *x) {
 static void trace_routing(magma_refgpu *g, uint32_t il) {
     const uint32_t nu = g->m->hp.n_expert_used;
     const magma_fwd_route rt = magma_fwd_routing(g->fwd, il);
-    float v[MAX_USED];
+    float v[MAGMA_REF_MAX_USED];
     for (uint32_t s = 0; s < nu; s++) v[s] = (float)rt.ids[s];
     g->trace(g->trace_ctx, "ffn_moe_topk", (int)il, v, nu);
     for (uint32_t s = 0; s < nu; s++) v[s] = rt.weights[s];
@@ -315,8 +309,8 @@ magma_refgpu *magma_refgpu_new(magma_ref *r, const magma_model *m, const magma_r
         magma_errf(err, err_len, "the route trace needs whole layers on the GPU");
         return NULL;
     }
-    if (m->hp.n_expert_used > MAX_USED) {
-        magma_errf(err, err_len, "%u experts used per token, at most %d", m->hp.n_expert_used, MAX_USED);
+    if (m->hp.n_expert_used > MAGMA_REF_MAX_USED) {
+        magma_errf(err, err_len, "%u experts used per token, at most %d", m->hp.n_expert_used, MAGMA_REF_MAX_USED);
         return NULL;
     }
     magma_refgpu *g = calloc(1, sizeof *g);

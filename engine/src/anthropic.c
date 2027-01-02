@@ -10,34 +10,16 @@
 #include <string.h>
 
 #include "gguf.h"  // magma_errf
-
-typedef struct {
-    magma_bytes *o;
-    int oom;
-} out;
-
-static void put(out *w, const char *s) {
-    if (!w->oom && magma_bytes_puts(w->o, s)) w->oom = 1;
-}
-
-static void put_str(out *w, const char *s, size_t n) {
-    put(w, "\"");
-    if (!w->oom && magma_json_escape(w->o, s, n)) w->oom = 1;
-    put(w, "\"");
-}
-
-static void put_json(out *w, const magma_json *j) {
-    if (!w->oom && magma_json_dump(j, w->o)) w->oom = 1;
-}
+#include "jsonw.h"
 
 // A key of an object being written, after a comma unless it is the first.
-static void key_n(out *w, int *n, const char *k, size_t len) {
-    if ((*n)++) put(w, ",");
-    put_str(w, k, len);
-    put(w, ":");
+static void key_n(jw *w, int *n, const char *k, size_t len) {
+    if ((*n)++) w_s(w, ",");
+    w_str(w, k, len);
+    w_s(w, ":");
 }
 
-static void key(out *w, int *n, const char *k) { key_n(w, n, k, strlen(k)); }
+static void key(jw *w, int *n, const char *k) { key_n(w, n, k, strlen(k)); }
 
 // json_value(obj, key, std::string()): the member's text, else empty.
 static const char *text_of(const magma_json *obj, const char *k, size_t *n) {
@@ -80,7 +62,7 @@ static void billing_header(char *s, size_t n) {
 
 // The system member as one system message: a string, or the text blocks of an array one after the
 // other, each with its billing header normalized.
-static void system_message(out *w, size_t *n_msg, const magma_json *system, magma_bytes *scratch) {
+static void system_message(jw *w, size_t *n_msg, const magma_json *system, magma_bytes *scratch) {
     scratch->n = 0;
     if (system->type == MAGMA_J_STRING) {
         if (magma_bytes_put(scratch, system->str.s, system->str.len)) w->oom = 1;
@@ -95,10 +77,10 @@ static void system_message(out *w, size_t *n_msg, const magma_json *system, magm
             else billing_header(scratch->p + at, n);
         }
     }
-    if ((*n_msg)++) put(w, ",");
-    put(w, "{\"role\":\"system\",\"content\":");
-    put_str(w, scratch->p ? scratch->p : "", scratch->n);
-    put(w, "}");
+    if ((*n_msg)++) w_s(w, ",");
+    w_s(w, "{\"role\":\"system\",\"content\":");
+    w_str(w, scratch->p ? scratch->p : "", scratch->n);
+    w_s(w, "}");
 }
 
 // The parts llama-server would keep as media: an image block with a base64 or url source.
@@ -111,14 +93,14 @@ static int image_part(const magma_json *block) {
 // One message of the list. A string content, or a content neither string nor array, passes as it
 // is; an array's text, thinking and tool_use blocks make one message, then each tool_result block
 // a tool message; an assistant message without content is dropped.
-static int message(out *w, size_t *n_msg, const magma_json *m, magma_bytes *scratch, char *err, size_t err_len) {
+static int message(jw *w, size_t *n_msg, const magma_json *m, magma_bytes *scratch, char *err, size_t err_len) {
     size_t role_n;
     const char *role = text_of(m, "role", &role_n);
     const magma_json *content = magma_json_get(m, "content");
     if (!content && role_n == 9 && !memcmp(role, "assistant", 9)) return 0;
     if (!content || content->type != MAGMA_J_ARRAY) {
-        if ((*n_msg)++) put(w, ",");
-        put_json(w, m);
+        if ((*n_msg)++) w_s(w, ",");
+        w_json(w, m);
         return 0;
     }
     size_t n_text = 0, n_calls = 0, reasoning_n = 0;
@@ -144,85 +126,85 @@ static int message(out *w, size_t *n_msg, const magma_json *m, magma_bytes *scra
         }
     }
     if (n_text || n_calls || reasoning_n) {
-        if ((*n_msg)++) put(w, ",");
-        put(w, "{\"role\":");
-        put_str(w, role, role_n);
-        put(w, ",\"content\":");
+        if ((*n_msg)++) w_s(w, ",");
+        w_s(w, "{\"role\":");
+        w_str(w, role, role_n);
+        w_s(w, ",\"content\":");
         size_t n;
         const char *t;
         if (n_text == 1) {
             t = text_of(first_text, "text", &n);
-            put_str(w, t, n);
+            w_str(w, t, n);
         } else if (n_text) {
-            put(w, "[");
+            w_s(w, "[");
             for (size_t i = 0, k = 0; i < content->arr.n; i++) {
                 if (!is_type(content->arr.v[i], "text")) continue;
-                if (k++) put(w, ",");
-                put(w, "{\"type\":\"text\",\"text\":");
+                if (k++) w_s(w, ",");
+                w_s(w, "{\"type\":\"text\",\"text\":");
                 t = text_of(content->arr.v[i], "text", &n);
-                put_str(w, t, n);
-                put(w, "}");
+                w_str(w, t, n);
+                w_s(w, "}");
             }
-            put(w, "]");
+            w_s(w, "]");
         } else {
-            put(w, "\"\"");
+            w_s(w, "\"\"");
         }
         if (n_calls) {
-            put(w, ",\"tool_calls\":[");
+            w_s(w, ",\"tool_calls\":[");
             for (size_t i = 0, k = 0; i < content->arr.n; i++) {
                 const magma_json *b = content->arr.v[i];
                 if (!is_type(b, "tool_use")) continue;
-                if (k++) put(w, ",");
-                put(w, "{\"id\":");
+                if (k++) w_s(w, ",");
+                w_s(w, "{\"id\":");
                 t = text_of(b, "id", &n);
-                put_str(w, t, n);
-                put(w, ",\"type\":\"function\",\"function\":{\"name\":");
+                w_str(w, t, n);
+                w_s(w, ",\"type\":\"function\",\"function\":{\"name\":");
                 t = text_of(b, "name", &n);
-                put_str(w, t, n);
-                put(w, ",\"arguments\":");
+                w_str(w, t, n);
+                w_s(w, ",\"arguments\":");
                 // input.dump(): the chat path parses the arguments again, so the spacing is free
                 const magma_json *input = value_of(b, "input");
                 scratch->n = 0;
                 if (input ? magma_json_dump(input, scratch) : magma_bytes_puts(scratch, "{}")) w->oom = 1;
-                else put_str(w, scratch->p, scratch->n);
-                put(w, "}}");
+                else w_str(w, scratch->p, scratch->n);
+                w_s(w, "}}");
             }
-            put(w, "]");
+            w_s(w, "]");
         }
         if (reasoning_n) {
-            put(w, ",\"reasoning_content\":\"");
+            w_s(w, ",\"reasoning_content\":\"");
             for (size_t i = 0; i < content->arr.n; i++) {
                 if (!is_type(content->arr.v[i], "thinking")) continue;
                 t = text_of(content->arr.v[i], "thinking", &n);
-                if (!w->oom && magma_json_escape(w->o, t, n)) w->oom = 1;
+                w_esc(w, t, n);
             }
-            put(w, "\"");
+            w_s(w, "\"");
         }
-        put(w, "}");
+        w_s(w, "}");
     }
     for (size_t i = 0; i < content->arr.n; i++) {
         const magma_json *b = content->arr.v[i];
         if (!is_type(b, "tool_result")) continue;
-        if ((*n_msg)++) put(w, ",");
+        if ((*n_msg)++) w_s(w, ",");
         size_t n;
         const char *t = text_of(b, "tool_use_id", &n);
-        put(w, "{\"role\":\"tool\",\"tool_call_id\":");
-        put_str(w, t, n);
-        put(w, ",\"content\":");
+        w_s(w, "{\"role\":\"tool\",\"tool_call_id\":");
+        w_str(w, t, n);
+        w_s(w, ",\"content\":");
         const magma_json *rc = value_of(b, "content");
         if (rc && rc->type == MAGMA_J_STRING) {
-            put_str(w, rc->str.s, rc->str.len);
+            w_str(w, rc->str.s, rc->str.len);
         } else {
             // an array's text parts one after the other; anything else is no text
-            put(w, "\"");
+            w_s(w, "\"");
             for (size_t j = 0; rc && rc->type == MAGMA_J_ARRAY && j < rc->arr.n; j++) {
                 if (!is_type(rc->arr.v[j], "text")) continue;
                 t = text_of(rc->arr.v[j], "text", &n);
-                if (!w->oom && magma_json_escape(w->o, t, n)) w->oom = 1;
+                w_esc(w, t, n);
             }
-            put(w, "\"");
+            w_s(w, "\"");
         }
-        put(w, "}");
+        w_s(w, "}");
     }
     return 0;
 }
@@ -230,8 +212,8 @@ static int message(out *w, size_t *n_msg, const magma_json *m, magma_bytes *scra
 // The tools as functions: name and description as strings, input_schema as the parameters. A
 // deferred tool, which llama-server's prompt marks with defer_loading and this engine's chat path
 // does not, is refused.
-static int tools(out *w, const magma_json *list, char *err, size_t err_len) {
-    put(w, "[");
+static int tools(jw *w, const magma_json *list, char *err, size_t err_len) {
+    w_s(w, "[");
     for (size_t i = 0; i < list->arr.n; i++) {
         const magma_json *t = list->arr.v[i], *schema = magma_json_get(t, "input_schema");
         const magma_json *defer = magma_json_get(t, "defer_loading");
@@ -245,19 +227,19 @@ static int tools(out *w, const magma_json *list, char *err, size_t err_len) {
         }
         size_t n;
         const char *s;
-        if (i) put(w, ",");
-        put(w, "{\"type\":\"function\",\"function\":{\"name\":");
+        if (i) w_s(w, ",");
+        w_s(w, "{\"type\":\"function\",\"function\":{\"name\":");
         s = text_of(t, "name", &n);
-        put_str(w, s, n);
-        put(w, ",\"description\":");
+        w_str(w, s, n);
+        w_s(w, ",\"description\":");
         s = text_of(t, "description", &n);
-        put_str(w, s, n);
-        put(w, ",\"parameters\":");
-        if (schema) put_json(w, schema);
-        else put(w, "{}");
-        put(w, "}}");
+        w_str(w, s, n);
+        w_s(w, ",\"parameters\":");
+        if (schema) w_json(w, schema);
+        else w_s(w, "{}");
+        w_s(w, "}}");
     }
-    put(w, "]");
+    w_s(w, "]");
     return 0;
 }
 
@@ -271,19 +253,19 @@ int magma_anthropic_request(const magma_json *body, magma_bytes *o, char *err, s
     const magma_json *extra = value_of(body, "extra_params");
     if (extra && extra->type != MAGMA_J_OBJECT) extra = NULL;
 #define FREE_KEY(k) (!magma_json_get(extra, k))
-    out w = {o, 0};
+    jw w = {.b = *o};
     magma_bytes scratch = {0};
     int n_key = 0, rc = 0;
-    put(&w, "{");
+    w_s(&w, "{");
     if (FREE_KEY("messages")) {
         key(&w, &n_key, "messages");
-        put(&w, "[");
+        w_s(&w, "[");
         size_t n_msg = 0;
         const magma_json *system = value_of(body, "system");
         if (system) system_message(&w, &n_msg, system, &scratch);
         for (size_t i = 0; messages->type == MAGMA_J_ARRAY && i < messages->arr.n && !rc; i++)
             rc = message(&w, &n_msg, messages->arr.v[i], &scratch, err, err_len);
-        put(&w, "]");
+        w_s(&w, "]");
     }
     const magma_json *v;
     if (!rc && (v = magma_json_get(body, "tools")) && v->type == MAGMA_J_ARRAY && FREE_KEY("tools")) {
@@ -293,33 +275,33 @@ int magma_anthropic_request(const magma_json *body, magma_bytes *o, char *err, s
     if (!rc && (v = magma_json_get(body, "tool_choice")) && v->type == MAGMA_J_OBJECT && FREE_KEY("tool_choice")) {
         if (is_type(v, "auto")) {
             key(&w, &n_key, "tool_choice");
-            put(&w, "\"auto\"");
+            w_s(&w, "\"auto\"");
         } else if (is_type(v, "tool")) {
             key(&w, &n_key, "tool_choice");
-            put(&w, "{\"type\":\"function\",\"function\":{\"name\":");
+            w_s(&w, "{\"type\":\"function\",\"function\":{\"name\":");
             const magma_json *name = magma_json_get(v, "name");
-            if (name) put_json(&w, name);
-            else put(&w, "null");
-            put(&w, "}}");
+            if (name) w_json(&w, name);
+            else w_s(&w, "null");
+            w_s(&w, "}}");
         } else if (is_type(v, "any")) {
             key(&w, &n_key, "tool_choice");
-            put(&w, "\"required\"");
+            w_s(&w, "\"required\"");
         }
     }
     if (!rc && (v = magma_json_get(body, "stop_sequences")) && FREE_KEY("stop")) {
         key(&w, &n_key, "stop");
-        put_json(&w, v);
+        w_json(&w, v);
     }
     if (!rc && FREE_KEY("max_tokens")) {
         key(&w, &n_key, "max_tokens");
-        if ((v = magma_json_get(body, "max_tokens"))) put_json(&w, v);
-        else put(&w, "4096");  // required by Anthropic, llama-server's default when absent
+        if ((v = magma_json_get(body, "max_tokens"))) w_json(&w, v);
+        else w_s(&w, "4096");  // required by Anthropic, llama-server's default when absent
     }
     static const char *const same[] = {"temperature", "top_p", "top_k", "stream", "chat_template_kwargs", "id_slot"};
     for (size_t i = 0; !rc && i < sizeof same / sizeof *same; i++)
         if ((v = magma_json_get(body, same[i])) && FREE_KEY(same[i])) {
             key(&w, &n_key, same[i]);
-            put_json(&w, v);
+            w_json(&w, v);
         }
     const magma_json *thinking = value_of(body, "thinking");
     if (!rc && is_type(thinking, "enabled") && FREE_KEY("thinking_budget_tokens")) {
@@ -332,21 +314,22 @@ int magma_anthropic_request(const magma_json *body, magma_bytes *o, char *err, s
         char num[24];
         snprintf(num, sizeof num, "%lld", budget);
         key(&w, &n_key, "thinking_budget_tokens");
-        put(&w, num);
+        w_s(&w, num);
     }
     size_t effort_n;
     const char *effort = text_of(value_of(body, "output_config"), "effort", &effort_n);
     if (!rc && effort_n && FREE_KEY("reasoning_effort")) {
         key(&w, &n_key, "reasoning_effort");
-        put_str(&w, effort, effort_n);
+        w_str(&w, effort, effort_n);
     }
     // metadata.user_id becomes llama-server's __metadata_user_id, which this engine has no use for
     for (size_t i = 0; !rc && extra && i < extra->obj.n; i++) {
         key_n(&w, &n_key, extra->obj.k[i]->str.s, extra->obj.k[i]->str.len);
-        put_json(&w, extra->obj.v[i]);
+        w_json(&w, extra->obj.v[i]);
     }
 #undef FREE_KEY
-    put(&w, "}");
+    w_s(&w, "}");
+    *o = w.b;
     magma_bytes_free(&scratch);
     if (rc) return -1;
     return w.oom ? -2 : 0;

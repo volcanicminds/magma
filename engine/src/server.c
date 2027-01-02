@@ -22,10 +22,12 @@
 #include "gpu.h"
 #include "http.h"
 #include "hwprobe.h"
-#include "json.h"
+#include "jsonw.h"
 #include "kernels.h"
+#include "paths.h"
 #include "reply.h"
 #include "states.h"
+#include "sys.h"
 #include "tokenizer.h"
 
 #define GEN_PREFIX "<|im_start|>assistant\n"  // the reply parse starts after it (qwen3-coder.cpp)
@@ -43,25 +45,7 @@ static void on_signal(int sig) {
     stopping = 1;
 }
 
-static double now_s(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec + t.tv_nsec * 1e-9;
-}
-
 // ---------------------------------------------------------------- JSON writing
-
-// A response under construction; the first failed append marks it out of memory.
-typedef struct {
-    magma_bytes b;
-    int oom;
-} jw;
-
-static void w_raw(jw *w, const void *s, size_t n) {
-    if (!w->oom && magma_bytes_put(&w->b, s, n)) w->oom = 1;
-}
-
-static void w_s(jw *w, const char *s) { w_raw(w, s, strlen(s)); }
 
 static void w_f(jw *w, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void w_f(jw *w, const char *fmt, ...) {
@@ -76,17 +60,9 @@ static void w_f(jw *w, const char *fmt, ...) {
         w_raw(w, buf, (size_t)n);
 }
 
-static void w_str(jw *w, const void *s, size_t n) {
-    w_s(w, "\"");
-    if (!w->oom && magma_json_escape(&w->b, s, n)) w->oom = 1;
-    w_s(w, "\"");
-}
-
-static void w_cstr(jw *w, const char *s) { w_str(w, s, strlen(s)); }
-
 static void w_num(jw *w, double x) {
     const magma_json j = {.type = MAGMA_J_FLOAT, .f = x};
-    if (!w->oom && magma_json_dump(&j, &w->b)) w->oom = 1;
+    w_json(w, &j);
 }
 
 static void send_json(magma_http_req *r, int status, jw *w) {
@@ -99,49 +75,40 @@ static void send_json(magma_http_req *r, int status, jw *w) {
     magma_bytes_free(&w->b);
 }
 
-// llama-server's format_error_response, wrapped in "error" as its HTTP layer does.
-static void error_body(jw *w, int status, const char *type, const char *msg) {
+// The API a request came in by: its replies and errors take that API's shape.
+typedef enum { API_OPENAI, API_ANTHROPIC } api;
+
+// An error in the API's shape: llama-server's format_error_response, wrapped in "error" as its HTTP
+// layer does, or Anthropic's error object, each with its API's error types of the HTTP statuses.
+static void w_error(jw *w, api fmt, int status, const char *msg) {
+    if (fmt == API_ANTHROPIC) {
+        const char *type = status == 400   ? "invalid_request_error"
+                           : status == 404 ? "not_found_error"
+                           : status == 413 ? "request_too_large"
+                           : status == 503 ? "overloaded_error"
+                                           : "api_error";
+        w_f(w, "{\"type\":\"error\",\"error\":{\"type\":\"%s\",\"message\":", type);
+        w_cstr(w, msg);
+        w_s(w, "}}");
+        return;
+    }
+    const char *type = status == 400   ? "invalid_request_error"
+                       : status == 404 ? "not_found_error"
+                       : status == 503 ? "unavailable_error"
+                                       : "server_error";
     w_f(w, "{\"error\":{\"code\":%d,\"message\":", status);
     w_cstr(w, msg);
     w_f(w, ",\"type\":\"%s\"}}", type);
 }
 
-static void send_error(magma_http_req *r, int status, const char *msg) {
-    const char *type = status == 400   ? "invalid_request_error"
-                       : status == 404 ? "not_found_error"
-                       : status == 503 ? "unavailable_error"
-                                       : "server_error";
-    jw w = {0};
-    error_body(&w, status, type, msg);
-    send_json(r, status, &w);
-    fprintf(stderr, "%s %s: %d, %s\n", r->method, r->path, status, msg);
-}
-
-// The API a chat request came in by: its replies and errors take that API's shape.
-typedef enum { API_OPENAI, API_ANTHROPIC } api;
-
-// Anthropic's error object, with the error types of its HTTP statuses.
-static void anthropic_error_body(jw *w, int status, const char *msg) {
-    const char *type = status == 400   ? "invalid_request_error"
-                       : status == 404 ? "not_found_error"
-                       : status == 413 ? "request_too_large"
-                       : status == 503 ? "overloaded_error"
-                                       : "api_error";
-    w_f(w, "{\"type\":\"error\",\"error\":{\"type\":\"%s\",\"message\":", type);
-    w_cstr(w, msg);
-    w_s(w, "}}");
-}
-
 static void api_error(magma_http_req *r, api fmt, int status, const char *msg) {
-    if (fmt == API_OPENAI) {
-        send_error(r, status, msg);
-        return;
-    }
     jw w = {0};
-    anthropic_error_body(&w, status, msg);
+    w_error(&w, fmt, status, msg);
     send_json(r, status, &w);
     fprintf(stderr, "%s %s: %d, %s\n", r->method, r->path, status, msg);
 }
+
+static void send_error(magma_http_req *r, int status, const char *msg) { api_error(r, API_OPENAI, status, msg); }
 
 // ---------------------------------------------------------------- the slot
 
@@ -163,11 +130,11 @@ typedef struct {
     magma_cand *cand;          // magma_sample's scratch
     uint32_t *seen;            // the penalties' counts of the request at hand
     uint8_t *mask;           // the tokens the grammar allows, when resampling
-    int64_t preserved[4];    // <tool_call>, </tool_call>, <think>, </think>: their text stays in the reply
-    uint32_t think;          // the reasoning budget's start tag
+    // <tool_call>, the grammar's trigger, </tool_call>, <think>, the reasoning budget's start, and
+    // </think>: their text stays in the reply
+    int64_t preserved[4];
     magma_rb_seq ends[3];      // its end tags, the first forced at the budget
     uint32_t n_ends;
-    uint32_t tool_call;      // the grammar's trigger
     magma_str chat_template;   // for /props
     magma_chat_template chat;
     int failed;              // the forward failed: the server stops
@@ -175,7 +142,7 @@ typedef struct {
     uint64_t uses_steps;           // the expert cache's decode steps when its use profile was last written
     magma_http_req held;           // a request the warm took, for the loop to serve first
     int has_held;
-    double last_request, last_chat;  // when the last request and the last chat with a prompt ended (now_s)
+    double last_request, last_chat;  // when the last request and the last chat with a prompt ended (now)
     int kept;                        // the driver's keep holds the weights and the expert cache
 } server;
 
@@ -247,13 +214,7 @@ static size_t utf8_whole(const uint8_t *s, size_t n) {
 }
 
 static int cache_push(server *s, uint32_t id) {
-    if (s->n_cache == s->cap_cache) {
-        const size_t cap = s->cap_cache ? 2 * s->cap_cache : 4096;
-        uint32_t *more = realloc(s->cache, cap * sizeof *more);
-        if (!more) return -1;
-        s->cache = more;
-        s->cap_cache = cap;
-    }
+    if (magma_grow((void **)&s->cache, &s->cap_cache, s->n_cache + 1, sizeof *s->cache, 4096)) return -1;
     s->cache[s->n_cache++] = id;
     return 0;
 }
@@ -339,7 +300,7 @@ static int grammar_allows(const server *s, const magma_tc *g, int triggered, uin
 // text); started, it takes the token. 0, or -1 when the token leaves it.
 static int grammar_accept(const server *s, const magma_tools *t, magma_tc *g, int *triggered, uint32_t id) {
     if (!*triggered) {
-        if (id != s->tool_call) {
+        if ((int64_t)id != s->preserved[0]) {
             if (!is_qwen4(s) || magma_tok_is_eog(s->tok, id)) return 0;
             size_t n;
             const uint8_t *p = magma_tok_piece(s->tok, id, &n);
@@ -518,7 +479,7 @@ static int read_req(const server *s, const magma_json *body, req *q, char *err, 
 typedef enum { STOP_NONE, STOP_LIMIT, STOP_EOS } stop_type;
 
 // The content block an Anthropic stream has open.
-typedef enum { BLOCK_NONE, BLOCK_THINKING, BLOCK_TEXT } block_type;
+typedef enum { BLOCK_NONE, BLOCK_THINKING, BLOCK_TEXT, BLOCK_TOOL } block_type;
 
 typedef struct {
     api fmt;
@@ -861,14 +822,13 @@ static int a_send_diffs(magma_http_req *r, jw *w, answer *a, const magma_reply *
         w_f(w, "{\"type\":\"content_block_start\",\"index\":%u,\"content_block\":", a->n_block);
         w_a_tool_use(w, a, rep, i, 0);
         w_s(w, "}");
+        a->open = BLOCK_TOOL;
         if (a_send(r, w, "content_block_start")) return -1;
         const int ok = args_json(rep, i);
         if (a_delta(r, w, a, "input_json_delta", "partial_json", ok ? rep->call[i].args.p : "{}",
-                    ok ? rep->call[i].args.n : 2))
+                    ok ? rep->call[i].args.n : 2) ||
+            a_block_stop(r, w, a))
             return -1;
-        a_begin(w);
-        w_f(w, "{\"type\":\"content_block_stop\",\"index\":%u}", a->n_block++);
-        if (a_send(r, w, "content_block_stop")) return -1;
     }
     return 0;
 }
@@ -890,6 +850,17 @@ static int a_send_end(magma_http_req *r, jw *w, answer *a, const magma_reply *re
     return a_send(r, w, "message_stop");
 }
 
+// The reply in the shape of the API its request came in by: what a stream still owes of it, with
+// final its end too; or whole.
+static int reply_send(magma_http_req *r, jw *w, answer *a, const magma_reply *rep, int final, int include_usage) {
+    if (a->fmt == API_ANTHROPIC) return a_send_diffs(r, w, a, rep, final) || (final && a_send_end(r, w, a, rep));
+    return send_diffs(r, w, a, rep, final) || (final && send_end(r, w, a, rep, include_usage));
+}
+static void w_reply(jw *w, answer *a, const magma_reply *rep) {
+    if (a->fmt == API_ANTHROPIC) w_a_final(w, a, rep);
+    else w_final(w, a, rep);
+}
+
 // ---------------------------------------------------------------- chat completions
 
 typedef enum { FROM_START, FROM_CACHE, FROM_CHECKPOINT, FROM_DISK } prompt_start;
@@ -898,7 +869,7 @@ typedef enum { FROM_START, FROM_CACHE, FROM_CHECKPOINT, FROM_DISK } prompt_start
 // reset.
 static int disk_begin(server *s, int entry, const uint32_t *ids, size_t k) {
     char err[512];
-    const double t = now_s();
+    const double t = now();
     s->ck_pos = -1;  // void after a read (fwd.h)
     if (magma_states_load(s->st, entry, s->f, err, sizeof err) != 0) {
         fprintf(stderr, "states: %s; the prompt goes from the start\n", err);
@@ -910,13 +881,17 @@ static int disk_begin(server *s, int entry, const uint32_t *ids, size_t k) {
             fprintf(stderr, "states: out of memory; the prompt goes from the start\n");
             return -1;
         }
-    fprintf(stderr, "states: %zu positions read from disk in %.2f s\n", k, now_s() - t);
+    fprintf(stderr, "states: %zu positions read from disk in %.2f s\n", k, now() - t);
     return 0;
 }
 
-// Where the prompt's computation starts: after the longest of the tokens the forward holds when
-// the prompt begins with them all, the checkpoint when the prompt agrees with the slot up to it,
-// and the states on disk the prompt begins with (the first of them on a tie); else at 0.
+// Empties the slot: the next prompt goes from the start.
+static void slot_reset(server *s) {
+    magma_fwd_reset(s->f);
+    s->n_cache = 0;
+    s->ck_pos = -1;
+}
+
 // The prompt's tokens the slot holds at its start; none without cache_prompt.
 static size_t cache_common(const server *s, const uint32_t *ids, size_t n, int cache_prompt) {
     size_t common = 0;
@@ -925,6 +900,9 @@ static size_t cache_common(const server *s, const uint32_t *ids, size_t n, int c
     return common;
 }
 
+// Where the prompt's computation starts: after the longest of the tokens the forward holds when
+// the prompt begins with them all, the checkpoint when the prompt agrees with the slot up to it,
+// and the states on disk the prompt begins with (the first of them on a tie); else at 0.
 static size_t prompt_begin(server *s, const uint32_t *ids, size_t n, int cache_prompt, prompt_start *how) {
     char err[512];
     const size_t common = cache_common(s, ids, n, cache_prompt);
@@ -949,9 +927,7 @@ static size_t prompt_begin(server *s, const uint32_t *ids, size_t n, int cache_p
         *how = FROM_DISK;
         return on_disk;
     }
-    magma_fwd_reset(s->f);
-    s->ck_pos = -1;
-    s->n_cache = 0;
+    slot_reset(s);
     *how = FROM_START;
     return 0;
 }
@@ -1127,7 +1103,7 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
     if (conv_pending(s) && cache_common(s, ids, n_ids, q.cache_prompt) < (size_t)s->ck_pos)
         conv_write(s, "before a switch");
     io_start = io_now(s);
-    a.t_start = now_s();
+    a.t_start = now();
     // A rested model's dropped weights are read back here, inside the wait for the first token.
     begun = 1;
     keep_warm(s);
@@ -1136,7 +1112,7 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
     prompt_start how;
     const size_t start = prompt_begin(s, ids, n_ids, q.cache_prompt, &how);
     if (roomed && s->drv->room) roomed = s->drv->room(s->drv->ctx, (uint32_t)n_ids) == 0;
-    t_begun = now_s();
+    t_begun = now();
     a.n_cached = start;
     if (!roomed) {
         s->failed = 1;
@@ -1204,11 +1180,11 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
             goto gone;
         }
     }
-    t_computed = now_s();
+    t_computed = now();
 
     // the samplers: the reasoning budget fed the generation prompt, the grammar waiting
     magma_rbudget rb;
-    magma_rb_init(&rb, q.budget, s->think, s->ends, s->n_ends, forced, (uint32_t)n_forced);
+    magma_rb_init(&rb, q.budget, (uint32_t)s->preserved[2], s->ends, s->n_ends, forced, (uint32_t)n_forced);
     for (size_t i = 0; i < n_gp; i++) {
         size_t n;
         const uint8_t *p = reply_piece(s, gp[i], &n);
@@ -1225,7 +1201,7 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
         if (magma_http_sse_begin(r)) goto gone;
         streaming = 1;
     }
-    for (size_t i = 0; q.smp.pen && i < n_ids; i++) magma_pen_add(&q.pen, ids, i + 1);
+    if (q.smp.pen) magma_pen_start(&q.pen, ids, n_ids);
     pos = n_ids;
     for (;;) {
         const float *logits = s->drv->logits(s->drv->ctx);
@@ -1274,7 +1250,7 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
             goto failed;
         }
         a.n_gen++;
-        const double t_now = now_s();
+        const double t_now = now();
         if (a.n_gen == 1) {
             a.t_prompt_last = t_now;
             io_first = io_now(s);
@@ -1296,9 +1272,7 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
                 fail = prc < 0 ? "out of memory" : MAGMA_REPLY_DEEP;
                 goto failed;
             }
-            if (prc == 0 && (fmt == API_ANTHROPIC ? a_send_diffs(r, &w, &a, &grown.rep, 0)
-                                                  : send_diffs(r, &w, &a, &grown.rep, 0)))
-                goto gone;
+            if (prc == 0 && reply_send(r, &w, &a, &grown.rep, 0, q.include_usage)) goto gone;
         }
         if (!more) break;
         if (stopping) {
@@ -1334,19 +1308,15 @@ static void chat(server *s, magma_http_req *r, const char *body_text, size_t bod
     }
 
     // the reply
-    magma_reply_free(&rep);
     const int prc = reply_parse(s, &text, 1, &tools, &rep);
     if (prc) {
         fail = prc < 0 ? "out of memory" : prc == 2 ? MAGMA_REPLY_DEEP : "invalid UTF-8 in a tool call's arguments";
         goto failed;
     }
     if (streaming) {
-        const int lost = fmt == API_ANTHROPIC ? a_send_diffs(r, &w, &a, &rep, 1) || a_send_end(r, &w, &a, &rep)
-                                              : send_diffs(r, &w, &a, &rep, 1) || send_end(r, &w, &a, &rep, q.include_usage);
-        if (lost) goto gone;
+        if (reply_send(r, &w, &a, &rep, 1, q.include_usage)) goto gone;
     } else {
-        if (fmt == API_ANTHROPIC) w_a_final(&w, &a, &rep);
-        else w_final(&w, &a, &rep);
+        w_reply(&w, &a, &rep);
         send_json(r, 200, &w);
     }
     {
@@ -1369,20 +1339,14 @@ failed:
     // the forward's state no longer matches the cache list: the next request starts afresh
     if (!s->failed) {
         s->drv->finish(s->drv->ctx);  // a driver's own state follows the forward's reset
-        magma_fwd_reset(s->f);
-        s->n_cache = 0;
-        s->ck_pos = -1;
+        slot_reset(s);
     }
     if (streaming) {
         magma_bytes_free(&w.b);
         w = (jw){0};
-        if (fmt == API_ANTHROPIC) {
-            anthropic_error_body(&w, 500, fail);
-            if (!w.oom) magma_http_sse_event(r, "error", w.b.p, w.b.n);
-        } else {
-            error_body(&w, 500, "server_error", fail);
-            if (!w.oom) magma_http_sse_send(r, w.b.p, w.b.n);
-        }
+        w_error(&w, fmt, 500, fail);
+        if (!w.oom && fmt == API_ANTHROPIC) magma_http_sse_event(r, "error", w.b.p, w.b.n);
+        else if (!w.oom) magma_http_sse_send(r, w.b.p, w.b.n);
         fprintf(stderr, "chat: 500, %s\n", fail);
     } else {
         api_error(r, fmt, 500, fail);
@@ -1394,25 +1358,17 @@ gone:
 
 done:
     magma_awake_end();
-    if (begun) s->last_chat = now_s();
+    if (begun) s->last_chat = now();
     // A forward queued ahead takes the last pick after the reply is out, the held tokens then ending
     // with it (a later prompt rendering the turn's end tag there reuses it); a failure, or a forward
     // that took no pick, leaves the forward to the reset below through finish.
+    int unsettled = 0;
     if (!s->failed && last >= 0 && s->n_cache == pos && s->drv->settle) {
         const int took = s->drv->settle(s->drv->ctx, (uint32_t)last);
-        if (took < 0 || (took == 1 && cache_push(s, (uint32_t)last))) {
-            s->drv->finish(s->drv->ctx);
-            magma_fwd_reset(s->f);
-            s->n_cache = 0;
-            s->ck_pos = -1;
-        }
+        unsettled = took < 0 || (took == 1 && cache_push(s, (uint32_t)last));
     }
     // the next request may start after the cached tokens or save a checkpoint (magma_serve_driver)
-    if (!s->failed && s->drv->finish(s->drv->ctx) != 0) {
-        magma_fwd_reset(s->f);
-        s->n_cache = 0;
-        s->ck_pos = -1;
-    }
+    if (!s->failed && (s->drv->finish(s->drv->ctx) != 0 || unsettled)) slot_reset(s);
     magma_bytes_free(&w.b);
     magma_reply_free(&rep);
     magma_reply_stream_free(&grown);
@@ -1437,14 +1393,14 @@ static void state_write(server *s, const magma_fwd_checkpoint *c, int system, co
     // is not written.
     if (magma_fwd_state_of(s->f, c, &p, err, sizeof err) != 0 || p.n_pos > s->n_cache) return;
     const char *what = system ? "system messages'" : "conversation's";
-    const double t = now_s();
+    const double t = now();
     uint64_t size, wrote;
     if (magma_states_save(s->st, s->f, c, s->cache, system, &size, &wrote, err, sizeof err) != 0) {
         fprintf(stderr, "states: the %s state not written %s: %s\n", what, why, err);
         return;
     }
     fprintf(stderr, "states: the %s state of %u positions written %s, %.3f of its %.2f GB in %.2f s\n", what,
-            p.n_pos, why, wrote / 1e9, size / 1e9, now_s() - t);
+            p.n_pos, why, wrote / 1e9, size / 1e9, now() - t);
 }
 
 // The conversation's checkpoint not yet on disk, if any.
@@ -1601,7 +1557,7 @@ static void props(const server *s, magma_http_req *r) {
 // as Anthropic's (type, display_name, created_at, has_more, first_id, last_id), so either kind of
 // client reads it.
 static void models(const server *s, magma_http_req *r) {
-    const char *path = s->o->model_path, *slash = strrchr(path, '/'), *name = slash ? slash + 1 : path;
+    const char *path = s->o->model_path, *name = magma_path_base(path);
     size_t name_n = strlen(name);
     if (name_n > 5 && !strcmp(name + name_n - 5, ".gguf")) name_n -= 5;
     const time_t now = time(NULL);
@@ -1730,7 +1686,7 @@ static void uses_warm(server *s) {
         if (!uses) snprintf(err, sizeof err, "states: out of memory for the use profile");
         if (got <= 0) fprintf(stderr, "%s; the expert cache takes whole layers\n", got == 0 ? "states: no use profile" : err);
     }
-    const double t = now_s();
+    const double t = now();
     uint64_t bytes;
     const int64_t n = got > 0 ? magma_experts_warm(x, uses, warm_stop, s, &bytes, err, sizeof err)
                               : magma_experts_fill(x, warm_stop, s, &bytes, err, sizeof err);
@@ -1740,7 +1696,7 @@ static void uses_warm(server *s) {
         return;
     }
     fprintf(stderr, "expert cache: %lld experts %s, %.2f GB in %.2f s%s\n", (long long)n,
-            got > 0 ? "of the use profile read" : "read as whole layers", bytes / 1e9, now_s() - t,
+            got > 0 ? "of the use profile read" : "read as whole layers", bytes / 1e9, now() - t,
             s->has_held ? ", ended by a request" : stopping ? ", ended by the stop" : "");
 }
 
@@ -1763,15 +1719,12 @@ static int chat_tokens(server *s, const magma_gguf *g, uint32_t n_logits, char *
     static const char *const ends[3] = {"\n</think>", "</think>", "<tool_call>"};
     const char *const *e = is_qwen4(s) ? ends + 1 : ends;
     s->n_ends = is_qwen4(s) ? 2 : 3;
-    const int64_t think = single_token(s->tok, "<think>"), tool_call = single_token(s->tok, "<tool_call>");
-    int ok = think >= 0 && tool_call >= 0;
+    int ok = s->preserved[0] >= 0 && s->preserved[2] >= 0;
     for (uint32_t i = 0; ok && i < s->n_ends; i++) ok = token_seq(s->tok, e[i], &s->ends[i]) == 0;
     if (!ok) {
         magma_errf(err, err_len, "the vocabulary lacks the reasoning or tool-call tags as llama.cpp tokenizes them");
         return -1;
     }
-    s->think = (uint32_t)think;
-    s->tool_call = (uint32_t)tool_call;
     if (s->n_vocab > n_logits) {
         magma_errf(err, err_len, "the vocabulary's %u tokens exceed the model's %u logits", s->n_vocab, n_logits);
         return -1;
@@ -1861,7 +1814,7 @@ int magma_serve(const magma_serve_opt *o, const magma_gguf *g, magma_fwd *f, con
     s.srv = &srv;
     uses_warm(&s);
     keep_warm(&s);
-    s.last_request = s.last_chat = now_s();
+    s.last_request = s.last_chat = now();
     while (!stopping && !s.failed) {
         // The idle jobs: the conversation's state written --state-idle seconds after the last
         // request, the model rested --keep-warm seconds after the last chat request.
@@ -1870,10 +1823,10 @@ int magma_serve(const magma_serve_opt *o, const magma_gguf *g, magma_fwd *f, con
                      due_rest = rest_due ? s.last_chat + o->keep_warm_s : INFINITY,
                      due = due_write < due_rest ? due_write : due_rest;
         if (!s.has_held && due < INFINITY) {
-            const double left = due - now_s();
+            const double left = due - now();
             const int ready = magma_http_wait(&srv, left > 0 ? (int)ceil(left * 1000) : 0);
             if (ready == 0) {
-                const double t = now_s();
+                const double t = now();
                 if (t >= due_write) {
                     conv_write(&s, "after a pause");
                     uses_write(&s, "after a pause");
@@ -1890,7 +1843,7 @@ int magma_serve(const magma_serve_opt *o, const magma_gguf *g, magma_fwd *f, con
         route(&s, &r);
         magma_http_done(&r);
         if (s.st) states_flush(&s);
-        s.last_request = now_s();
+        s.last_request = now();
         // A resize of the expert cache during the request dropped its lock: held again now the
         // reply is out.
         if (s.last_chat != chat_before) keep_warm(&s);
@@ -2009,7 +1962,6 @@ static int replay_case(const server *s, const magma_json *c, jw *w) {
         last = msg;
         msg = t;
     }
-    magma_reply_free(&rep);
     const int prc = reply_parse(s, &text, 1, &tools, &rep);
     if (prc < 0) goto oom;
     w_s(w, "],\"final\":");
@@ -2034,10 +1986,10 @@ static int replay_case(const server *s, const magma_json *c, jw *w) {
         jw m = {0};
         for (size_t k = 0; refused < 0 && k <= ids->arr.n; k++) {
             if (ok) {
-                const double t0 = now_s();
+                const double t0 = now();
                 uint32_t n_ok = 0;
                 for (uint32_t id = 0; id < s->n_vocab; id++) n_ok += ok[id] = (uint8_t)!!grammar_allows(s, &tc, triggered, id);
-                t_masks += now_s() - t0;
+                t_masks += now() - t0;
                 uint64_t h = 1469598103934665603ull;
                 for (uint32_t id = 0; id < s->n_vocab; id++)
                     if (ok[id])

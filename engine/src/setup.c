@@ -7,7 +7,6 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
-#include <mach-o/dyld.h>
 #include <spawn.h>
 #include <stdlib.h>
 #include <string.h>
@@ -103,33 +102,15 @@ static int home_path(setup *s, char out[PATH_MAX], const char *sub, const char *
     return fail(s);
 }
 
-static uint64_t size_of(const char *path) {
-    struct stat st;
-    return stat(path, &st) == 0 && S_ISREG(st.st_mode) ? (uint64_t)st.st_size : 0;
-}
-
 static uint64_t room_in(const char *dir) {
     struct statfs fs;
     return statfs(dir, &fs) == 0 ? (uint64_t)fs.f_bavail * fs.f_bsize : 0;
 }
 
-// Whether a file sits beside the model under suffix.
-static int beside(const char *gguf, const char *suffix) {
-    char path[PATH_MAX];
-    return snprintf(path, sizeof path, "%s%s", gguf, suffix) < PATH_MAX && access(path, F_OK) == 0;
-}
-
-static const char *base_name(const char *path) {
-    const char *slash = strrchr(path, '/');
-    return slash ? slash + 1 : path;
-}
-
 // This program's real path, and in it where /Cellar/ starts, when Homebrew installed it, else NULL; an
 // empty path when it is not known.
 static char *cellar_in(char real[PATH_MAX]) {
-    char exe[PATH_MAX];
-    uint32_t size = sizeof exe;
-    if (_NSGetExecutablePath(exe, &size) != 0 || !realpath(exe, real)) *real = '\0';
+    if (!*magma_program() || !realpath(magma_program(), real)) *real = '\0';
     return strstr(real, "/Cellar/");
 }
 
@@ -189,25 +170,23 @@ static int run(setup *s, char *const argv[], int asks) {
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
     if (WIFEXITED(status)) {
-        magma_errf(s->err, sizeof s->err, "%s ended with code %d", base_name(argv[0]), WEXITSTATUS(status));
+        magma_errf(s->err, sizeof s->err, "%s ended with code %d", magma_path_base(argv[0]), WEXITSTATUS(status));
         return WEXITSTATUS(status);
     }
-    magma_errf(s->err, sizeof s->err, "%s was stopped", base_name(argv[0]));
+    magma_errf(s->err, sizeof s->err, "%s was stopped", magma_path_base(argv[0]));
     return -1;
 }
 
 // This binary's own command c with up to four arguments, NULL past the last, on the same profile where
 // the command reads one. 0, or 1 printed.
 static int run_self(setup *s, magma_cmd c, const char *const args[5], const char *ahead_fit) {
-    char exe[PATH_MAX];
-    uint32_t size = sizeof exe;
-    if (_NSGetExecutablePath(exe, &size) != 0) {
+    if (!*magma_program()) {
         magma_errf(s->err, sizeof s->err, "this program's path is too long");
         return fail(s);
     }
     char *argv[12];
     int n = 0;
-    argv[n++] = exe;
+    argv[n++] = (char *)magma_program();
     if (magma_cmd_takes(c, MAGMA_OPT_PROFILE)) {
         argv[n++] = (char *)magma_opts[MAGMA_OPT_PROFILE].name;
         argv[n++] = (char *)s->profile;
@@ -240,11 +219,12 @@ static int sha_check(setup *s, const char *path, const char *hex) {
     CC_SHA256_CTX c;
     CC_SHA256_Init(&c);
     ssize_t n = -1;
-    if (fd >= 0 && posix_memalign((void **)&buf, 16384, CHUNK) == 0) {
+    const int no_mem = fd >= 0 ? posix_memalign((void **)&buf, 16384, CHUNK) : 0;
+    if (fd >= 0 && !no_mem) {
         fcntl(fd, F_NOCACHE, 1);
         while ((n = read(fd, buf, CHUNK)) > 0) CC_SHA256_Update(&c, buf, (CC_LONG)n);
     }
-    if (n < 0) magma_errf(s->err, sizeof s->err, "%s: %s", path, strerror(errno));
+    if (n < 0) magma_errf(s->err, sizeof s->err, "%s: %s", path, strerror(no_mem ? no_mem : errno));
     free(buf);
     if (fd >= 0) close(fd);
     if (n < 0) return -1;
@@ -258,7 +238,7 @@ static int sha_check(setup *s, const char *path, const char *hex) {
 
 // Downloads r to path, going on from what is there; a file whole but wrong is deleted. 0, or 1 printed.
 static int download(setup *s, const remote *r, const char *path) {
-    const uint64_t have = size_of(path);
+    const uint64_t have = magma_file_size(path);
     if (have != r->bytes) {
         char dir[PATH_MAX];
         snprintf(dir, sizeof dir, "%s", path);
@@ -280,8 +260,8 @@ static int download(setup *s, const remote *r, const char *path) {
             fprintf(s->out, "The part downloaded stays in %s: run magma setup again to go on.\n", path);
             return fail(s);
         }
-        if (size_of(path) != r->bytes) {
-            magma_errf(s->err, sizeof s->err, "%s: %" PRIu64 " bytes, not the published %" PRIu64, path, size_of(path),
+        if (magma_file_size(path) != r->bytes) {
+            magma_errf(s->err, sizeof s->err, "%s: %" PRIu64 " bytes, not the published %" PRIu64, path, magma_file_size(path),
                        r->bytes);
             unlink(path);
             return fail(s);
@@ -353,7 +333,7 @@ static int fetch_model(setup *s, const remote *r) {
         magma_errf(s->err, sizeof s->err, "%s: the path is too long", dir);
         return fail(s);
     }
-    if (size_of(path)) {
+    if (magma_file_size(path)) {
         // In magma's own folder it is magma's: a run stopped before the map named it.
         char own[PATH_MAX], real[PATH_MAX];
         if (home_path(s, own, "models", r->file, "")) return 1;
@@ -406,7 +386,7 @@ static int choose(setup *s, const char *given) {
     if (found.n) def = s->m.n;
     for (int i = N_MODELS; i-- > 0;)
         for (size_t k = found.n; k-- > 0;)
-            if (strcmp(base_name(found.v[k]), MODELS[i].file) == 0) def = s->m.n + k;
+            if (strcmp(magma_path_base(found.v[k]), MODELS[i].file) == 0) def = s->m.n + k;
     for (size_t k = 0; k < s->m.n; k++)
         if (strcmp(s->m.v[k].name, s->m.def) == 0) def = k;
 
@@ -415,7 +395,7 @@ static int choose(setup *s, const char *given) {
     for (size_t k = 0; k < s->m.n; k++)
         fprintf(s->out, "  %zu) %s, set up before: %s\n", ++line, s->m.v[k].name, s->m.v[k].gguf);
     for (size_t k = 0; k < found.n; k++)
-        fprintf(s->out, "  %zu) on this Mac: %s (%.1f GB)\n", ++line, found.v[k], size_of(found.v[k]) / 1e9);
+        fprintf(s->out, "  %zu) on this Mac: %s (%.1f GB)\n", ++line, found.v[k], magma_file_size(found.v[k]) / 1e9);
     for (int k = 0; k < N_MODELS; k++) fprintf(s->out, "  %zu) download %s\n", ++line, MODELS[k].note);
     if (skipped) fprintf(s->out, "  (%d other GGUF files magma does not take; a path answered here says why)\n", skipped);
     char d[24];
@@ -460,7 +440,7 @@ static int align(setup *s) {
         fprintf(s->out, "The model file is aligned.\n");
         return 0;
     }
-    const uint64_t bytes = size_of(e->gguf);
+    const uint64_t bytes = magma_file_size(e->gguf);
     const int own = (e->own & MAGMA_OWN_GGUF) != 0;
     char dir[PATH_MAX], path[PATH_MAX];
     if (own) {
@@ -471,10 +451,10 @@ static int align(setup *s) {
         snprintf(dir, sizeof dir, "%s", path);
         *strrchr(dir, '/') = '\0';
     } else {
-        if (home_path(s, path, "models", base_name(e->gguf), "")) return 1;
+        if (home_path(s, path, "models", magma_path_base(e->gguf), "")) return 1;
         snprintf(dir, sizeof dir, "%s/models", magma_home());
     }
-    if (!own && size_of(path)) {
+    if (!own && magma_file_size(path)) {
         // A copy a stopped run left whole; anything else of that name is not touched.
         if (magma_realign_check(e->gguf, path, NULL, NULL, s->err, sizeof s->err) != 0) {
             fprintf(s->out, "%s is another file (%s): the model stays as it is.\n", path, s->err);
@@ -492,8 +472,8 @@ static int align(setup *s) {
     }
     if (own) return rename_to(s, path, e->gguf);
     // The files beside the user's model are not beside its copy.
-    if (!*e->drafter && beside(e->gguf, ".dflash")) snprintf(e->drafter, sizeof e->drafter, "%s.dflash", e->gguf);
-    if (!*e->ahead && beside(e->gguf, ".ahead")) snprintf(e->ahead, sizeof e->ahead, "%s.ahead", e->gguf);
+    if (!*e->drafter && !magma_path_beside(e->gguf, ".dflash", e->drafter)) e->drafter[0] = '\0';
+    if (!*e->ahead && !magma_path_beside(e->gguf, ".ahead", e->ahead)) e->ahead[0] = '\0';
     snprintf(e->gguf, sizeof e->gguf, "%s", path);
     e->own |= MAGMA_OWN_GGUF;
     return save(s);
@@ -547,7 +527,7 @@ static int drafter(setup *s) {
         fprintf(s->out, "Drafter: %s\n", e->drafter);
         return 0;
     }
-    if (beside(e->gguf, ".dflash")) {
+    if (magma_path_beside(e->gguf, ".dflash", NULL)) {
         fprintf(s->out, "Drafter: %s.dflash\n", e->gguf);
         return 0;
     }
@@ -584,7 +564,7 @@ static int drafter(setup *s) {
     }
     if (k == 0) {
         if (home_path(s, path, "drafters", DRAFTER_NAME, "")) goto done;
-        if (!size_of(path) && fetch_drafter(s, path) != 0) goto done;
+        if (!magma_file_size(path) && fetch_drafter(s, path) != 0) goto done;
     } else {
         const char *a = magma_ask(&s->io, "Its path", NULL);
         char given[PATH_MAX];
@@ -600,7 +580,7 @@ static int drafter(setup *s) {
         }
         if (S_ISDIR(st.st_mode)) {
             if (home_path(s, path, "drafters", s->name, "-dflash2-q4_k.gguf")) goto done;
-            if (!size_of(path) && magma_dfconvert(given, path, s->out, s->err, sizeof s->err) != 0) {
+            if (!magma_file_size(path) && magma_dfconvert(given, path, s->out, s->err, sizeof s->err) != 0) {
                 fail(s);
                 goto done;
             }
@@ -642,7 +622,7 @@ static int read_text(setup *s, const char *fresh) {
 static int ahead(setup *s, int again) {
     magma_entry *e = entry(s);
     const int have = *e->ahead && access(e->ahead, F_OK) == 0;
-    if ((have || beside(e->gguf, ".ahead")) && !(again && have && (e->own & MAGMA_OWN_AHEAD))) {
+    if ((have || magma_path_beside(e->gguf, ".ahead", NULL)) && !(again && have && (e->own & MAGMA_OWN_AHEAD))) {
         fprintf(s->out, "Read-ahead matrices: %s%s\n", have ? e->ahead : e->gguf, have ? "" : ".ahead");
         return 0;
     }
@@ -731,7 +711,7 @@ static int server(setup *s) {
     }
     fprintf(s->out, "\n");
     if (!rc) {
-        const int has = *e->drafter || beside(e->gguf, ".dflash");
+        const int has = *e->drafter || magma_path_beside(e->gguf, ".dflash", NULL);
         rc = magma_ask_server(&s->io, e->gguf, s->profile, &prev, has, &answers);
     }
     if (!rc) {
@@ -748,7 +728,7 @@ static int measured(setup *s) {
     static magma_profile p;
     const magma_entry *e = entry(s);
     return profile_ok(s, &p) && magma_profile_find_cache(&p, e->gguf) &&
-           (*e->ahead ? access(e->ahead, F_OK) == 0 : beside(e->gguf, ".ahead"));
+           (*e->ahead ? access(e->ahead, F_OK) == 0 : magma_path_beside(e->gguf, ".ahead", NULL));
 }
 
 // The model's speed, measured once as the server will run it. The model is ready whatever comes of this,
@@ -865,9 +845,9 @@ int magma_uninstall(const char *map, int yes, FILE *in, FILE *out) {
     }
     for (size_t k = 0; k < m.n; k++) {
         const magma_entry *e = &m.v[k];
-        if (!(e->own & MAGMA_OWN_GGUF) || !size_of(e->gguf)) continue;
+        if (!(e->own & MAGMA_OWN_GGUF) || !magma_file_size(e->gguf)) continue;
         char q[PATH_MAX + 64];
-        snprintf(q, sizeof q, "Delete the model %s too (%.1f GB)", e->gguf, size_of(e->gguf) / 1e9);
+        snprintf(q, sizeof q, "Delete the model %s too (%.1f GB)", e->gguf, magma_file_size(e->gguf) / 1e9);
         const int gone = magma_ask_yes(&io, q, 0);
         if (gone < 0) {
             magma_models_free(&m);

@@ -17,9 +17,11 @@
 #include <unistd.h>
 
 #include "experts.h"
+#include "fileio.h"
 #include "gguf.h"
 #include "kernels.h"
 #include "model.h"
+#include "sys.h"
 
 #define READ_TOTAL ((uint64_t)1 << 30)  // bytes read per block size and thread count
 #define READ_TRIES 64                   // random offsets tried per read before the file counts as cached
@@ -33,12 +35,6 @@ static const double wait_idle_ms[WAIT_IDLE_N] = {0, 1, 2.5, 5};
 #define PAUSES 64
 #define PAUSE_RUNS 5
 #define ADD_VALUES ((uint32_t)1 << 24)  // floats per buffer of the wait's workload, 64 MiB
-
-static double now(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + ts.tv_nsec / 1e9;
-}
 
 uint64_t magma_ram_bytes(void) {
     uint64_t v = 0;
@@ -171,12 +167,12 @@ static int probe_reads(const char *file, magma_profile *p, char *err, size_t err
     }
     // Pages already in memory are skipped: a read from them would time memory, not the SSD.
     map = mmap(NULL, (size_t)file_bytes, PROT_READ, MAP_SHARED, fd, 0);
-    resident = malloc((size_t)((file_bytes + page - 1) / page));
+    resident = malloc((size_t)(page_up(file_bytes) / page));
     if (map == MAP_FAILED || !resident || mincore(map, (size_t)file_bytes, resident) != 0) {
         magma_errf(err, err_len, "%s: mapping for mincore: %s", file, strerror(errno));
         goto out;
     }
-    uint64_t n_res = 0, n_pages = (file_bytes + page - 1) / page;
+    uint64_t n_res = 0, n_pages = page_up(file_bytes) / page;
     for (uint64_t q = 0; q < n_pages; q++) n_res += (resident[q] & MINCORE_INCORE) != 0;
     printf("read probe on %s: %.2f GB, %.1f%% of its pages in memory and skipped\n", file, file_bytes / 1e9,
            100.0 * n_res / n_pages);

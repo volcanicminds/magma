@@ -23,6 +23,7 @@
 #include "ple.h"
 #include "quant.h"
 #include "realign.h"
+#include "sys.h"
 
 #define ALIGN 16       // offset of every kernel argument (kernels.h)
 // Start of every region take_bytes reserves, a GPU cache line: with regions 16-byte aligned only,
@@ -40,12 +41,6 @@ _Static_assert(MAGMA_FWD_ATTN_ROWS >= 40, "an attention chunk keeps the batch's 
 
 // n positions rounded up to whole blocks (KV_BLOCK or KV_BLOCK_BATCH).
 static uint64_t blocks_up(uint64_t n, uint32_t block) { return (n + block - 1) / block * block; }
-
-static double now(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
-}
 
 // The tensors of a DeltaNet layer as kernel arguments; qwen4exp's merged wqkvz and ba in place of
 // wqkv with wqkv_gate and of beta with alpha.
@@ -1111,8 +1106,7 @@ static uint64_t kv_array_bytes(const magma_fwd *f, kv_array a, uint64_t rows) {
     case KV_ARRAYS:
         break;
     }
-    const uint64_t page = (uint64_t)getpagesize();
-    return (bytes + page - 1) / page * page;
+    return page_up(bytes);
 }
 
 static uint64_t kv_bytes(const magma_fwd *f, uint64_t rows) {
@@ -1736,8 +1730,8 @@ int magma_fwd_set_experts(magma_fwd *f, magma_experts *x, char *err, size_t err_
     const uint32_t nl = f->m->hp.n_layer;
     f->uni = calloc(2 * (size_t)ne, sizeof(int32_t));
     f->seen = calloc(ne, sizeof *f->seen);
-    f->guess = calloc((size_t)nl * magma_experts_stage_slots(x, 0), sizeof *f->guess);
-    f->guess_routes = calloc((size_t)nl * magma_experts_stage_slots(x, 0), sizeof *f->guess_routes);
+    f->guess = calloc((size_t)nl * magma_experts_stage_slots(x), sizeof *f->guess);
+    f->guess_routes = calloc((size_t)nl * magma_experts_stage_slots(x), sizeof *f->guess_routes);
     f->n_guess = calloc(2 * (size_t)nl, sizeof *f->n_guess);
     f->guess_tok = f->n_guess ? f->n_guess + nl : NULL;
     f->guess_key = calloc(ne, sizeof *f->guess_key);
@@ -2408,8 +2402,7 @@ static void piece_rows(part_pieces *p, const magma_arg *a, uint64_t row, uint32_
 }
 
 static int hand_part(part_pieces *p, uint32_t i, magma_fwd_state_io io, void *ctx) {
-    const uint64_t page = MAGMA_FWD_STATE_PAGE;
-    const magma_fwd_state_part part = {.i = i, .room = (p->room + page - 1) / page * page, .v = p->v, .n = p->n};
+    const magma_fwd_state_part part = {.i = i, .room = round_up(p->room, MAGMA_FWD_STATE_PAGE), .v = p->v, .n = p->n};
     const int rc = io(ctx, &part);
     p->n = 0;
     p->room = 0;
@@ -4613,10 +4606,10 @@ _Static_assert(MAGMA_EXPERTS_STAGE_SETS == 2, "a batched prompt alternates betwe
 
 #define STAGE_BOTH 3u  // f->stage_busy with both sets read
 
-// The experts one staging round of layer il may read: a set's worth while the products encoded last
+// The experts one staging round may read: a set's worth while the products encoded last
 // read the other set, both sets' when they read none or both.
-static uint32_t stage_room(const magma_fwd *f, uint32_t il) {
-    const uint32_t n_stage = magma_experts_set_slots(f->x, il);
+static uint32_t stage_room(const magma_fwd *f) {
+    const uint32_t n_stage = magma_experts_set_slots(f->x);
     return f->stage_busy == 0 || f->stage_busy == STAGE_BOTH
                ? MAGMA_EXPERTS_STAGE_SETS * n_stage
                : n_stage;
@@ -4651,8 +4644,8 @@ static int prompt_stage(magma_fwd *f, magma_batch *b, uint32_t il, const int32_t
 static int prompt_sync(magma_fwd *f, magma_batch **b, uint32_t il, uint32_t n_tok, uint32_t *guess_set, char *err,
                        size_t err_len) {
     // The guess keeps a set's most slots (prompt_guess); a set holds fewer until the cache lends.
-    const uint32_t n_stage = magma_experts_set_slots(f->x, il);
-    const size_t at = (size_t)il * magma_experts_stage_slots(f->x, il);
+    const uint32_t n_stage = magma_experts_set_slots(f->x);
+    const size_t at = (size_t)il * magma_experts_stage_slots(f->x);
     const uint32_t n_guess = f->n_guess[il] < n_stage ? f->n_guess[il] : n_stage;
     const uint32_t k = f->stage_busy == STAGE_BOTH ? 0 : magma_fwd_guess_take(f->guess_routes + at, n_guess, n_stage,
                                                                               n_tok, f->guess_tok[il]);
@@ -4686,7 +4679,7 @@ static int guess_key_desc(const void *a, const void *b) {
 // this one of n_tok tokens, the ones most of the batch's routes went to first, ties to the lower
 // id, and as many as a staging set holds with the slots the cache may lend it.
 static void prompt_guess(magma_fwd *f, uint32_t il, uint32_t n_rest, uint32_t n_tok) {
-    const uint32_t n_stage = magma_experts_stage_slots(f->x, il);
+    const uint32_t n_stage = magma_experts_stage_slots(f->x);
     int32_t *g = f->guess + (size_t)il * n_stage;
     uint32_t *routes = f->guess_routes + (size_t)il * n_stage;
     f->n_guess[il] = n_rest < n_stage ? n_rest : n_stage;
@@ -4857,7 +4850,7 @@ static int prompt_experts_of(magma_fwd *f, magma_batch **b, uint32_t il, const p
     if (f->uni && prompt_admit(f, b, il, u, n_units, E, err, err_len)) return -1;
     if (n_units == 1) return 0;
     f->pt.group_layers++;
-    if (E->n_miss > magma_experts_set_slots(f->x, il)) f->pt.group_rounds++;
+    if (E->n_miss > magma_experts_set_slots(f->x)) f->pt.group_rounds++;
     return 0;
 }
 
@@ -4920,14 +4913,14 @@ static int prompt_whole(const magma_fwd *f, uint32_t il, const prompt_unit *u, u
 static int prompt_rounds(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_unit *u, uint32_t n_units,
                          const group_rows *w, uint32_t n_rest, char *err, size_t err_len) {
     const magma_arg eu = p_arg(f, f->p.eu);
-    const uint32_t n_stage = magma_experts_set_slots(f->x, il);
+    const uint32_t n_stage = magma_experts_set_slots(f->x);
     // Guard: with no lent slots no round would advance.
     if (n_rest && n_stage == 0) {
         magma_errf(err, err_len, "layer %u: %u experts to stage with no staging slots", il, n_rest);
         return -1;
     }
     for (uint32_t done = 0; done < n_rest;) {
-        const uint32_t room = n_units == 1 ? stage_room(f, il) : n_stage;
+        const uint32_t room = n_units == 1 ? stage_room(f) : n_stage;
         const uint32_t k = n_rest - done < room ? n_rest - done : room;
         uint32_t set;
         if (done > 0) f->stage_short = 1;

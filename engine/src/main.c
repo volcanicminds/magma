@@ -4,7 +4,6 @@
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <mach-o/dyld.h>
 #include <math.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -50,6 +49,7 @@
 #include "tokenizer.h"
 #include "weights.h"
 #include "setup.h"
+#include "sys.h"
 #include "wizard.h"
 
 // The hardware profile the engine reads at start, magma_profile_default() unless the option --profile
@@ -57,12 +57,6 @@
 static const char *profile_path;
 
 extern char **environ;  // passed to the child of recommend's streaming measure
-
-static double now(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + ts.tv_nsec / 1e9;
-}
 
 // The CPU time of every thread of the process, user and system.
 static double cpu_seconds(void) {
@@ -597,7 +591,7 @@ typedef struct {
     magma_weights w;
     magma_experts *x;
     magma_fwd *f;
-    char ahead_fit[1024]; // the read-ahead's matrices file in use (engine_ahead_fit), "" for none
+    char ahead_fit[PATH_MAX]; // the read-ahead's matrices file in use (engine_ahead_fit), "" for none
     uint64_t wired0;    // the system's wired memory before the open, 0 when unread
     unsigned free_percent; // the share of memory macOS counted as free before the open, auto's base
     double wired_peak; // the largest rise of it read after a step or a prompt, 0 before any
@@ -1176,12 +1170,9 @@ static int engine_room(engine *e, uint64_t positions, int may_shrink) {
 // that does not fit the model stops the open as a given one does, rather than guessing with the
 // router without a word.
 static int engine_ahead_fit(engine *e, const char *path, char *err, size_t err_len) {
-    char beside[sizeof e->ahead_fit];
+    char beside[PATH_MAX];
     const char *fit = ahead_fit_opt;
-    if (!fit && !no_ahead_fit_opt) {
-        const int n = snprintf(beside, sizeof beside, "%s.ahead", path);
-        if (n > 0 && (size_t)n < sizeof beside && access(beside, F_OK) == 0) fit = beside;
-    }
+    if (!fit && !no_ahead_fit_opt && magma_path_beside(path, ".ahead", beside)) fit = beside;
     if (!fit) return 0;
     if (magma_fwd_set_ahead_fit(e->f, fit, err, err_len) != 0) {
         const size_t used = strlen(err);
@@ -1217,8 +1208,8 @@ static int engine_plan_check(engine *e, uint32_t n_ctx, uint64_t max_buffer, cha
     return -1;
 }
 
-// The file named as the model with .dflash added (engine_drafter), "" when that name is too long.
-static char dflash_beside[1024];
+// The name of a drafter beside the model (engine_drafter), "" when it is too long.
+static char dflash_beside[PATH_MAX];
 // --draft-ranges: the drafter's vocabulary without its listed tokens (magma_dflash_use_listed).
 static int draft_ranges_opt;
 
@@ -1249,21 +1240,14 @@ static int engine_screen_open(engine *e, char *err, size_t err_len) {
     return 0;
 }
 
-// The DFlash 2 drafter generate and serve draft with: --dflash's file, else the
-// file named as the model with .dflash added when it sits beside it (a link to the drafter does),
-// unless --no-draft or another draft (--mtp, --draft) is asked; NULL for none, said on stdout after
-// prefix. A drafter makes the fast mode the default; --exact keeps every pick plain decoding's.
+// The DFlash 2 drafter generate and serve draft with (magma_args_drafter); NULL for none, said on stdout
+// after prefix unless another draft was asked. A drafter makes the fast mode the default; --exact keeps
+// every pick plain decoding's.
 static const char *engine_drafter(const magma_args *a, const char *path, const char *prefix) {
-    const char *d = magma_args_text(a, MAGMA_OPT_DFLASH);
-    const int other = magma_args_has(a, MAGMA_OPT_MTP) || magma_args_has(a, MAGMA_OPT_DRAFT);
-    const int n = snprintf(dflash_beside, sizeof dflash_beside, "%s.dflash", path);
-    if (n <= 0 || (size_t)n >= sizeof dflash_beside) dflash_beside[0] = '\0';
-    if (!d && !other && !magma_args_has(a, MAGMA_OPT_NO_DRAFT) && dflash_beside[0] &&
-        access(dflash_beside, F_OK) == 0)
-        d = dflash_beside;
-    if (!d && !other && magma_args_has(a, MAGMA_OPT_NO_DRAFT))
+    const char *d = magma_args_drafter(a, path, dflash_beside);
+    if (magma_args_has(a, MAGMA_OPT_NO_DRAFT))
         printf("%sno drafter (--no-draft): a token a step\n", prefix);
-    else if (!d && !other)
+    else if (!d && !magma_args_has(a, MAGMA_OPT_MTP) && !magma_args_has(a, MAGMA_OPT_DRAFT))
         printf("%sno drafter beside the model (%s): a token a step\n", prefix, dflash_beside);
     if (d && !magma_args_has(a, MAGMA_OPT_EXACT)) fast_opt = 1;
     return d;
@@ -3599,8 +3583,6 @@ static int cmp_kernel_time(const void *a, const void *b) {
     return (x < y) - (x > y);  // the longest first
 }
 
-// The times by kernel and grid of the dispatches timed since magma_gpu_time_dispatches, timed of them, the
-// longest first, and their sum; -1 with the reason printed when a dispatch is missing.
 typedef struct {
     magma_kernel_time t[MAGMA_TIMING_KEYS];
     uint32_t n;
@@ -3608,6 +3590,8 @@ typedef struct {
     double rate, total;
 } kernel_times;
 
+// The times by kernel and grid of the dispatches timed since magma_gpu_time_dispatches, timed of them, the
+// longest first, and their sum; -1 with the reason printed when a dispatch is missing.
 static int kernel_times_read(magma_gpu *gpu, uint64_t timed, kernel_times *k) {
     uint64_t calls = 0;
     k->bad = 0;
@@ -5619,16 +5603,15 @@ static int cmd_overhead(const char *path, const char *ids_path) {
 // model as this run does, the table's file and the read-ahead's matrices included. 0, or -1 after
 // printing the reason; the child's other lines pass through.
 static int spawn_overhead(const char *path, const char *ids_path, uint64_t cache, uint64_t *overhead) {
-    char exe[4096], gb[64];
-    uint32_t size = sizeof exe;
-    if (_NSGetExecutablePath(exe, &size) != 0) {
-        fprintf(stderr, "recommend: the path of this binary is longer than %zu bytes\n", sizeof exe);
+    char gb[64];
+    if (!*magma_program()) {
+        fprintf(stderr, "recommend: the path of this binary is longer than %d bytes\n", PATH_MAX);
         return -1;
     }
     snprintf(gb, sizeof gb, "%.9f", cache / 1e9);
     char *argv[14];
     int n = 0;
-    argv[n++] = exe;
+    argv[n++] = (char *)magma_program();
     argv[n++] = (char *)magma_opts[MAGMA_OPT_PROFILE].name;
     argv[n++] = (char *)profile_path;
     argv[n++] = (char *)magma_opts[MAGMA_OPT_CACHE].name;
@@ -5658,12 +5641,12 @@ static int spawn_overhead(const char *path, const char *ids_path, uint64_t cache
     posix_spawn_file_actions_addclose(&fa, fd[1]);
     fflush(NULL);  // this process's lines first, then the child's
     pid_t pid;
-    const int err = posix_spawn(&pid, exe, &fa, NULL, argv, environ);
+    const int err = posix_spawn(&pid, magma_program(), &fa, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&fa);
     close(fd[1]);
     if (err != 0) {
         close(fd[0]);
-        fprintf(stderr, "recommend: cannot start %s: %s\n", exe, strerror(err));
+        fprintf(stderr, "recommend: cannot start %s: %s\n", magma_program(), strerror(err));
         return -1;
     }
     FILE *f = fdopen(fd[0], "r");
@@ -5995,7 +5978,8 @@ static void ahead_write_routes(const engine *e, uint32_t pos, uint32_t n, FILE *
 static int cmd_ahead(const char *path, const char *text_path, const char *out, const char *routes_path) {
     char err[512], beside[PATH_MAX];
     if (!out) {
-        if (snprintf(beside, sizeof beside, "%s.ahead", path) >= (int)sizeof beside) {
+        magma_path_beside(path, ".ahead", beside);
+        if (!*beside) {
             fprintf(stderr, "%s: path too long\n", path);
             return 1;
         }
@@ -6157,8 +6141,8 @@ static int cmd_replyparse(const char *path, const char *ref_path, const char *ou
 }
 
 static int put_field(magma_bytes *b, const char *key, const char *s, size_t n) {
-    return magma_bytes_puts(b, ",\"") || magma_bytes_puts(b, key) || magma_bytes_puts(b, "\":\"") ||
-           magma_json_escape(b, s, n) || magma_bytes_puts(b, "\"");
+    return magma_bytes_puts(b, ",\"") || magma_bytes_puts(b, key) || magma_bytes_puts(b, "\":") ||
+           magma_json_quote(b, s, n);
 }
 
 // One case of cmd_toolgrammar as a line: {name, grammar, starts, warnings} or {name, error}.
@@ -6170,8 +6154,7 @@ static int toolgrammar_line(const magma_json *c, magma_bytes *b) {
     }
     char err[8192];
     magma_tools t;
-    int oom = magma_bytes_puts(b, "{\"name\":\"") || magma_json_escape(b, name->str.s, name->str.len) ||
-              magma_bytes_puts(b, "\"");
+    int oom = magma_bytes_puts(b, "{\"name\":") || magma_json_quote(b, name->str.s, name->str.len);
     if (magma_tools_read_unguarded(MAGMA_CHAT_QWEN4, magma_json_get(c, "tools"), &t, err, sizeof err) != 0)
         return oom || put_field(b, "error", err, strlen(err)) || magma_bytes_puts(b, "}\n") ? -1 : 0;
     oom = oom || put_field(b, "grammar", t.grammar.p, t.grammar.n) || put_field(b, "warnings", t.warnings.p, t.warnings.n) ||
@@ -6182,8 +6165,8 @@ static int toolgrammar_line(const magma_json *c, magma_bytes *b) {
             const char *start = t.tool[i].param[j].start;
             if (!start) continue;
             char key[48];
-            snprintf(key, sizeof key, "%s\"tool-%u-arg-%u\":\"", first ? "" : ",", i, j);
-            oom = magma_bytes_puts(b, key) || magma_json_escape(b, start, strlen(start)) || magma_bytes_puts(b, "\"");
+            snprintf(key, sizeof key, "%s\"tool-%u-arg-%u\":", first ? "" : ",", i, j);
+            oom = magma_bytes_puts(b, key) || magma_json_quote(b, start, strlen(start));
             first = 0;
         }
     }
@@ -6331,7 +6314,7 @@ static int cmd_serve(const char *path, const magma_args *a) {
     const float mtp_floor = (float)magma_args_num(a, MAGMA_OPT_MTP_FLOOR);
     const char *dflash = engine_drafter(a, path, "serve: ");
     // The MTP step's states and the MTP layer go in the budget's fixed part (engine_open); magma
-    // wizard plans the same (wizard_plan). The DFlash drafter, its 8-row step and the output head's
+    // wizard plans the same (its plan_ctx). The DFlash drafter, its 8-row step and the output head's
     // codes too, which the wizard does not plan.
     engine e;
     if (engine_open(&e, path, o.n_ctx, &(open_opts){

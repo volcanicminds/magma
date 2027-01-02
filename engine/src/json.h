@@ -57,3 +57,5 @@ int magma_json_dump_compact(const magma_json *j, magma_bytes *out);
 // '"', '\' and the control characters escaped (\u00xx in lower case where no short form exists),
 // every other byte as it is; -1 when out of memory.
 int magma_json_escape(magma_bytes *out, const char *s, size_t n);
+// The same with its quotes: the whole string.
+int magma_json_quote(magma_bytes *out, const char *s, size_t n);

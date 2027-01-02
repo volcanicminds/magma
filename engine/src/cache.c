@@ -62,9 +62,9 @@ uint32_t magma_cache_class_slots(const magma_cache *c, uint32_t k, uint64_t budg
     return (uint32_t)((unsigned __int128)left * n_k / rest);
 }
 
-static int by_rank(const void *a, const void *b) {
+static int key_up(const void *a, const void *b) {
     const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return (x > y) - (x < y);
+    return x < y ? -1 : x > y;
 }
 
 // magma_cache_split, with within every class's slots capped at those it has now: a share past a
@@ -99,7 +99,7 @@ static int split_by(const magma_cache *c, const uint32_t *uses, uint64_t budget,
     uint32_t n = 0;
     for (uint32_t key = 0; key < n_all; key++)
         if (uses[key] > 0 && c->slot[key] >= -1) v[n++] = (uint64_t)(UINT32_MAX - uses[key]) << 32 | key;
-    qsort(v, n, sizeof *v, by_rank);
+    qsort(v, n, sizeof *v, key_up);
     // A slot saves its expert's bytes at each use and costs as many of the budget: the most used
     // take one wherever they sit, each class's first min_slots already paid. An expert too large
     // for what is left is passed over, so a smaller class's may still fit.
@@ -304,6 +304,17 @@ static int step_ids(const magma_cache *c, const int32_t *ids, uint32_t n) {
     return 1;
 }
 
+// A slot of K that holds no expert, now taken; -1 when none is left.
+static int32_t free_slot(magma_cache_class *K) { return K->n_used < K->n_slot ? (int32_t)K->n_used++ : -1; }
+
+// Takes slot s of K from its expert, whose key it returns: out of the recency list and of the slot table.
+static int32_t evict(magma_cache *c, magma_cache_class *K, int32_t s) {
+    const int32_t key = K->key[s];
+    unlink_slot(K, s);
+    c->slot[key] = -1;
+    return key;
+}
+
 uint32_t magma_cache_step(magma_cache *c, uint32_t il, const int32_t *ids, uint32_t n, magma_cache_miss *out) {
     if (il >= c->n_layer || !step_ids(c, ids, n)) return MAGMA_CACHE_BAD;
     magma_cache_class *K = &c->cls[c->class_of[il]];
@@ -322,14 +333,10 @@ uint32_t magma_cache_step(magma_cache *c, uint32_t il, const int32_t *ids, uint3
         }
     }
     for (uint32_t i = 0; i < n_miss; i++) {
-        int32_t s, evicted = -1;
-        if (K->n_used < K->n_slot) {
-            s = (int32_t)K->n_used++;
-        } else {
+        int32_t s = free_slot(K), evicted = -1;
+        if (s < 0) {
             s = K->tail;
-            evicted = K->key[s];
-            unlink_slot(K, s);
-            c->slot[evicted] = -1;
+            evicted = evict(c, K, s);
         }
         K->key[s] = (int32_t)(il * c->n_expert) + miss[i];
         push_front(K, s);
@@ -344,18 +351,17 @@ uint32_t magma_cache_pick(const magma_cache *c, const uint32_t *uses, int32_t *k
     const uint32_t n_all = c->n_layer * c->n_expert;
     uint64_t *v = malloc((size_t)n_all * sizeof *v);
     if (!v) return MAGMA_CACHE_BAD;
-    uint32_t n_out = 0;
-    for (uint32_t k = 0; k < c->n_class; k++) {
-        uint32_t n = 0;
-        for (uint32_t key = 0; key < n_all; key++)
-            if (c->class_of[key / c->n_expert] == k && uses[key] > 0 && c->slot[key] == -1)
-                v[n_out + n++] = (uint64_t)(UINT32_MAX - uses[key]) << 32 | key;
-        qsort(v + n_out, n, sizeof *v, by_rank);
-        const uint32_t room = c->cls[k].n_slot - c->cls[k].n_used;
-        n_out += n < room ? n : room;
+    uint32_t room[MAGMA_CACHE_MAX_CLASSES], n = 0, n_out = 0;
+    for (uint32_t k = 0; k < c->n_class; k++) room[k] = c->cls[k].n_slot - c->cls[k].n_used;
+    for (uint32_t key = 0; key < n_all; key++)
+        if (uses[key] > 0 && c->slot[key] == -1) v[n++] = (uint64_t)(UINT32_MAX - uses[key]) << 32 | key;
+    qsort(v, n, sizeof *v, key_up);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t key = (uint32_t)v[i], k = c->class_of[key / c->n_expert];
+        if (room[k] == 0) continue;
+        room[k]--;
+        keys[n_out++] = (int32_t)key;
     }
-    qsort(v, n_out, sizeof *v, by_rank);
-    for (uint32_t i = 0; i < n_out; i++) keys[i] = (int32_t)(uint32_t)v[i];
     free(v);
     return n_out;
 }
@@ -372,19 +378,15 @@ uint32_t magma_cache_prefetch(magma_cache *c, uint32_t il, const int32_t *ids, u
     for (uint32_t i = 0; i < n_keep; i++) guard[n_guard++] = (int32_t)(keep_il * c->n_expert) + keep[i];
     for (uint32_t i = 0; i < n && n_out < max_new; i++) {
         if (row[ids[i]] != -1) continue;  // cached: left where it is in the recency list
-        int32_t s, evicted = -1;
-        if (K->n_used < K->n_slot) {
-            s = (int32_t)K->n_used++;
-        } else {
+        int32_t s = free_slot(K), evicted = -1;
+        if (s < 0) {
             for (s = K->tail; s >= 0; s = K->prev[s]) {
                 uint32_t g = 0;
                 while (g < n_guard && guard[g] != K->key[s]) g++;
                 if (g == n_guard) break;
             }
             if (s < 0) break;  // every slot of the class holds a guarded key
-            evicted = K->key[s];
-            unlink_slot(K, s);
-            c->slot[evicted] = -1;
+            evicted = evict(c, K, s);
         }
         K->key[s] = (int32_t)(il * c->n_expert) + ids[i];
         push_back(K, s);
@@ -415,10 +417,8 @@ uint32_t magma_cache_admit(magma_cache *c, uint32_t il, const int32_t *ids, uint
     *n_rest = 0;
     for (uint32_t i = 0; i < n; i++) {
         if (row[ids[i]] != -1) continue;  // cached; a miss placed below sets only its own entry
-        int32_t s = -1, evicted = -1;
-        if (K->n_used < K->n_slot) {
-            s = (int32_t)K->n_used++;
-        } else {
+        int32_t s = free_slot(K), evicted = -1;
+        if (s < 0) {
             for (; scan < K->n_slot && s < 0; scan++) {
                 const int32_t key = K->key[scan];
                 if ((uint32_t)key < below && c->uses[key] == 0) s = (int32_t)scan;
@@ -427,9 +427,7 @@ uint32_t magma_cache_admit(magma_cache *c, uint32_t il, const int32_t *ids, uint
                 rest[(*n_rest)++] = ids[i];
                 continue;
             }
-            evicted = K->key[s];
-            unlink_slot(K, s);
-            c->slot[evicted] = -1;
+            evicted = evict(c, K, s);
         }
         K->key[s] = (int32_t)below + ids[i];
         push_front(K, s);
@@ -437,11 +435,6 @@ uint32_t magma_cache_admit(magma_cache *c, uint32_t il, const int32_t *ids, uint
         out[n_out++] = (magma_cache_miss){ids[i], s, evicted};
     }
     return n_out;
-}
-
-static int key_up(const void *a, const void *b) {
-    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return x < y ? -1 : x > y;
 }
 
 static int key_down(const void *a, const void *b) { return key_up(b, a); }
@@ -508,15 +501,11 @@ uint32_t magma_cache_take(magma_cache *c, uint32_t il, const uint32_t *routes, c
     uint32_t n_out = 0, g = 0;
     for (uint32_t i = 0; i < n; i++) {
         const int32_t e = (int32_t)(UINT32_MAX - (uint32_t)want[i]);
-        int32_t s, evicted = -1;
-        if (K->n_used < K->n_slot) {
-            s = (int32_t)K->n_used++;
-        } else {
+        int32_t s = free_slot(K), evicted = -1;
+        if (s < 0) {
             if (g == n_give || (uint32_t)(give[g] >> 32) >= (uint32_t)(want[i] >> 32)) break;
             s = (int32_t)(uint32_t)give[g++];
-            evicted = K->key[s];
-            unlink_slot(K, s);
-            c->slot[evicted] = -1;
+            evicted = evict(c, K, s);
         }
         K->key[s] = (int32_t)(below + (uint32_t)e);
         push_front(K, s);
@@ -571,8 +560,7 @@ static uint32_t shrink_class(magma_cache *c, uint32_t k, uint32_t keep, magma_ca
     // The least recently used go, wherever they sit; a key of -1 marks the slot they leave.
     for (uint32_t i = keep; i < used; i++) {
         const int32_t s = K->tail;
-        unlink_slot(K, s);
-        c->slot[K->key[s]] = -1;
+        evict(c, K, s);
         K->key[s] = -1;
     }
     // As many experts are left in the slots past keep as slots were freed below: each takes the
@@ -604,34 +592,26 @@ uint32_t magma_cache_lend(magma_cache *c, uint32_t n, magma_cache_move *out) {
     return n_out;
 }
 
-static uint32_t resize_by(magma_cache *c, uint64_t budget, uint32_t min_slots, int within, magma_cache_move *out) {
-    uint32_t slots[MAGMA_CACHE_MAX_CLASSES];
-    if (c->lent || magma_cache_holds_all(c) || budget >= magma_cache_expert_bytes(c) || min_slots < c->step_max ||
-        split_by(c, c->uses, budget, min_slots, within, slots) != 0)
-        return MAGMA_CACHE_BAD;
+uint32_t magma_cache_apply(magma_cache *c, const uint32_t *slots, magma_cache_move *out) {
+    int all = 1;
+    for (uint32_t k = 0; k < c->n_class; k++) {
+        const uint32_t most = c->cls[k].n_layer * c->n_expert;
+        if (slots[k] < c->step_max || slots[k] > most) return MAGMA_CACHE_BAD;
+        all &= slots[k] == most;
+    }
+    if (all || c->lent || magma_cache_holds_all(c)) return MAGMA_CACHE_BAD;
     uint32_t n_out = 0;
     for (uint32_t k = 0; k < c->n_class; k++) {
-        const uint32_t n = slots[k];
-        if (n < c->cls[k].n_slot) n_out += shrink_class(c, k, n, out + n_out);
-        else c->cls[k].n_slot = n;  // the new slots are free: slots 0 to n_used - 1 hold the experts
+        if (slots[k] < c->cls[k].n_slot) n_out += shrink_class(c, k, slots[k], out + n_out);
+        else c->cls[k].n_slot = slots[k];  // the new slots are free: slots 0 to n_used - 1 hold the experts
     }
     return n_out;
 }
 
 uint32_t magma_cache_resize(magma_cache *c, uint64_t budget, uint32_t min_slots, magma_cache_move *out) {
-    return resize_by(c, budget, min_slots, 0, out);
-}
-
-uint32_t magma_cache_shrink(magma_cache *c, uint64_t budget, uint32_t min_slots, magma_cache_move *out) {
-    return resize_by(c, budget, min_slots, 1, out);
-}
-
-int magma_cache_grow(magma_cache *c, const uint32_t *slots) {
-    if (c->lent) return -1;
-    for (uint32_t k = 0; k < c->n_class; k++)
-        if (slots[k] < c->cls[k].n_slot) return -1;
-    for (uint32_t k = 0; k < c->n_class; k++) c->cls[k].n_slot = slots[k];  // slots 0 to n_used - 1 hold the experts
-    return 0;
+    uint32_t slots[MAGMA_CACHE_MAX_CLASSES];
+    if (min_slots < c->step_max || magma_cache_split(c, c->uses, budget, min_slots, slots) != 0) return MAGMA_CACHE_BAD;
+    return magma_cache_apply(c, slots, out);
 }
 
 void magma_cache_return(magma_cache *c) {

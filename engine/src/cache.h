@@ -207,23 +207,17 @@ int magma_cache_split(const magma_cache *c, const uint32_t *uses, uint64_t budge
 // too when a class has fewer than min_slots.
 int magma_cache_split_within(const magma_cache *c, const uint32_t *uses, uint64_t budget, uint32_t min_slots,
                              uint32_t *slots);
-// The cache at another budget, its experts kept: every class takes the slots
-// magma_cache_split gives it by the cache's own counts. A class left fewer slots than it has loses
-// its last ones as in magma_cache_lend, the least recently used experts dropped and those in a
-// lost slot moved below, the moves to out (room for the slots the classes lose); a class given
-// more has them free past its own, so the caller's memory must reach them first. Returns the
-// moves' count;
-// MAGMA_CACHE_BAD, changing nothing, while slots are lent, with a cache that holds every expert,
-// with a budget at or above the experts' total, with min_slots under step_max or when
-// magma_cache_split refuses. The same budget with new counts may move slots between classes.
+// The cache with slots[k] slots in class k (room for n_class), its experts kept. A class left fewer
+// slots than it has loses its last ones as in magma_cache_lend, the least recently used experts
+// dropped and those in a lost slot moved below, the moves to out (room for the slots the classes
+// lose); a class given more has them free past its own, so the caller's memory must reach them
+// first. Returns the moves' count; MAGMA_CACHE_BAD, changing nothing, while slots are lent, with a
+// cache that holds every expert, with slots for every expert, or with a class under step_max or over
+// its experts.
+uint32_t magma_cache_apply(magma_cache *c, const uint32_t *slots, magma_cache_move *out);
+// The cache at another budget: magma_cache_apply with magma_cache_split's slots by the cache's own
+// counts. MAGMA_CACHE_BAD too with min_slots under step_max or when the split refuses. The same
+// budget with new counts may move slots between classes.
 uint32_t magma_cache_resize(magma_cache *c, uint64_t budget, uint32_t min_slots, magma_cache_move *out);
-// magma_cache_resize by magma_cache_split_within: no class grows, so the slots a class keeps stay
-// within the memory it reaches now (an area's lend).
-uint32_t magma_cache_shrink(magma_cache *c, uint64_t budget, uint32_t min_slots, magma_cache_move *out);
-// Every class back to slots[k] (room for n_class), the slots it had before a shrink: an area's
-// return gives the cache its shape before the prompt, not one split by the counts the prompt's
-// unions added, which would move slots between classes for the generation after it. The new slots
-// are free. 0, or -1 changing nothing while slots are lent or when a class would lose slots.
-int magma_cache_grow(magma_cache *c, const uint32_t *slots);
 
 #endif

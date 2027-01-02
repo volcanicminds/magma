@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "kernels.h"
+#include "sys.h"
 
 // Splits the mapping's bound tensors but the routed experts and the F32 routers the forward copies
 // to BF16 (magma_is_copied_router) into page-aligned ranges of at most
@@ -21,7 +22,7 @@ static int plan_ranges(const magma_model *m, uint64_t max_buffer, magma_range *r
     int *range_k = calloc(n + 1, sizeof *range_k);
     int nr = -1;
     // Metal wraps only whole pages of the process (16 KiB on Apple silicon); the mapping starts on one.
-    const uint64_t page = (uint64_t)getpagesize(), mapped = (m->gguf.len + page - 1) / page * page;
+    const uint64_t page = (uint64_t)getpagesize(), mapped = page_up(m->gguf.len);
     if (!start || !len || !of || !range_k) {
         magma_errf(err, err_len, "out of memory");
     } else {

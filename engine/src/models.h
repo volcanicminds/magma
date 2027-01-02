@@ -57,9 +57,6 @@ magma_entry *magma_models_find(const magma_models *m, const char *name);
 magma_entry *magma_models_add(magma_models *m, const char *name, char *err, size_t err_len);
 // The first model left becomes the default when e was.
 void magma_models_remove(magma_models *m, magma_entry *e);
-// Whether an entry keeps option o: serve's, but the drafter and the read-ahead file, which have their
-// own place.
-int magma_entry_takes(magma_opt o);
 // Sets option o of e to text, NULL to unset it; 0, or -1 when out of memory.
 int magma_entry_set(magma_entry *e, magma_opt o, const char *text);
 // Makes e's options those of a, paths made absolute and the ones a lacks unset. 0, or -1 with the reason

@@ -37,6 +37,19 @@ static inline int magma_bytes_put(magma_bytes *b, const void *data, size_t n) {
 
 static inline int magma_bytes_puts(magma_bytes *b, const char *s) { return magma_bytes_put(b, s, strlen(s)); }
 
+// Room for need elements of size bytes in the array *p, which holds *cap: first at the start, doubled
+// after. 0, or -1 when out of memory, both then unchanged.
+static inline int magma_grow(void **p, size_t *cap, size_t need, size_t size, size_t first) {
+    if (need <= *cap) return 0;
+    size_t n = *cap ? *cap : first;
+    while (n < need) n *= 2;
+    void *more = realloc(*p, n * size);
+    if (!more) return -1;
+    *p = more;
+    *cap = n;
+    return 0;
+}
+
 static inline void magma_bytes_free(magma_bytes *b) {
     free(b->p);
     *b = (magma_bytes){0};

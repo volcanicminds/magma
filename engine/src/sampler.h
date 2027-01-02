@@ -36,12 +36,13 @@ typedef struct {
 // pushed down before every logit is asked for, a product of the whole head on the CPU.
 #define MAGMA_PEN_K_MAX 40
 
-// Whether p changes any logit, and whether it can raise one.
+// Whether p changes any logit.
 int magma_pen_on(const magma_penalties *p);
-int magma_pen_raises(const magma_penalties *p);
 // How many of the best logits a head has to give exact, the others exact or lower, for the sampler to
 // find the k best under p (k 0 or UINT32_MAX: every token): MAGMA_PEN_TOP, or 0 for every logit.
 uint32_t magma_pen_top(const magma_penalties *p, uint32_t k);
+// Brings p's counts, all 0, to those of tokens[0..n).
+void magma_pen_start(const magma_penalties *p, const uint32_t *tokens, size_t n);
 // Brings p's counts up to tokens[0..n), its last one new since the call before.
 void magma_pen_add(const magma_penalties *p, const uint32_t *tokens, size_t n);
 

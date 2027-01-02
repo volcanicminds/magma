@@ -20,6 +20,8 @@ typedef struct {
     span left, right;
 } merge;
 
+#define CPT_BYTES 324  // the code points the byte map reaches: 256 and the 68 bytes not printable
+
 struct magma_tokenizer {
     uint32_t n_vocab;
     span *text;          // per id, pointing into the GGUF
@@ -40,7 +42,7 @@ struct magma_tokenizer {
     uint8_t *piece_data;  // every token's decoded bytes, back to back
     uint64_t *piece_off;  // n_vocab + 1 offsets into piece_data
     uint16_t byte_cpt[256];  // GPT-2 bytes_to_unicode: the code point standing for each byte
-    int16_t cpt_byte[324];   // its inverse, -1 where a code point stands for no byte
+    int16_t cpt_byte[CPT_BYTES];  // its inverse, -1 where a code point stands for no byte
 };
 
 static int is_special_type(uint8_t t) { return t == TT_CONTROL || t == TT_USER_DEFINED || t == TT_UNKNOWN; }
@@ -64,26 +66,33 @@ static uint32_t table_mask(uint64_t n) {
     return (uint32_t)(size - 1);
 }
 
-int64_t magma_tok_find(const magma_tokenizer *t, const char *text, size_t len) {
-    const uint8_t *p = (const uint8_t *)text;
+// The slot of a text in the token table, or the empty one (0) where it goes: a token's id + 1.
+static uint32_t *tok_slot_of(const magma_tokenizer *t, const uint8_t *p, size_t len) {
     for (uint32_t s = hash_text(p, len) & t->tok_mask;; s = (s + 1) & t->tok_mask) {
-        const uint32_t v = t->tok_slot[s];
-        if (v == 0) return -1;
-        const span *x = &t->text[v - 1];
-        if (x->len == len && memcmp(x->ptr, p, len) == 0) return v - 1;
+        uint32_t *v = &t->tok_slot[s];
+        const span *x = *v ? &t->text[*v - 1] : NULL;
+        if (!x || (x->len == len && memcmp(x->ptr, p, len) == 0)) return v;
+    }
+}
+
+int64_t magma_tok_find(const magma_tokenizer *t, const char *text, size_t len) {
+    return (int64_t)*tok_slot_of(t, (const uint8_t *)text, len) - 1;
+}
+
+// The slot of a pair in the merge table, or the empty one (0) where it goes: a merge's rank + 1.
+static uint32_t *merge_slot_of(const magma_tokenizer *t, const uint8_t *a, size_t an, const uint8_t *b, size_t bn) {
+    for (uint32_t s = hash_pair(a, an, b, bn) & t->merge_mask;; s = (s + 1) & t->merge_mask) {
+        uint32_t *v = &t->merge_slot[s];
+        const merge *m = *v ? &t->merges[*v - 1] : NULL;
+        if (!m || (m->left.len == an && m->right.len == bn && memcmp(m->left.ptr, a, an) == 0 &&
+                   memcmp(m->right.ptr, b, bn) == 0))
+            return v;
     }
 }
 
 // llama_vocab::impl::find_bpe_rank: the rank of the merge of a and b, or -1.
 static int64_t find_rank(const magma_tokenizer *t, const uint8_t *a, size_t an, const uint8_t *b, size_t bn) {
-    for (uint32_t s = hash_pair(a, an, b, bn) & t->merge_mask;; s = (s + 1) & t->merge_mask) {
-        const uint32_t v = t->merge_slot[s];
-        if (v == 0) return -1;
-        const merge *m = &t->merges[v - 1];
-        if (m->left.len == an && m->right.len == bn && memcmp(m->left.ptr, a, an) == 0 &&
-            memcmp(m->right.ptr, b, bn) == 0)
-            return v - 1;
-    }
+    return (int64_t)*merge_slot_of(t, a, an, b, bn) - 1;
 }
 
 // unicode_byte_to_utf8_map: printable Latin-1 bytes stand for themselves, the others for 256 on.
@@ -107,14 +116,18 @@ static span next_str(const uint8_t **p) {
     return s;
 }
 
+// The byte a code point of a token's text stands for, or -1.
+static int byte_of(const int16_t cpt_byte[CPT_BYTES], uint32_t cpt) { return cpt < CPT_BYTES ? cpt_byte[cpt] : -1; }
+
 // llama_decode_text: each code point of a token's text back to the byte it stands for; a code
 // point that stands for none is written as llama.cpp writes it.
 static int decode_text(const magma_tokenizer *t, span s, magma_bytes *out) {
     size_t off = 0;
     while (off < s.len) {
         const uint32_t cpt = magma_utf8_next(s.ptr, s.len, &off);
-        if (cpt < sizeof t->cpt_byte / sizeof t->cpt_byte[0] && t->cpt_byte[cpt] >= 0) {
-            const uint8_t b = (uint8_t)t->cpt_byte[cpt];
+        const int known = byte_of(t->cpt_byte, cpt);
+        if (known >= 0) {
+            const uint8_t b = (uint8_t)known;
             if (magma_bytes_put(out, &b, 1)) return -1;
             continue;
         }
@@ -202,9 +215,9 @@ int magma_tok_latin(const magma_gguf *g, uint32_t n_vocab, uint8_t *latin, char 
         while (off < s.len) {
             const size_t at = off;
             const uint32_t cpt = magma_utf8_next(s.ptr, s.len, &off);
-            const int known = cpt < sizeof map.cpt_byte / sizeof map.cpt_byte[0] && map.cpt_byte[cpt] >= 0;
-            const uint8_t b = known ? (uint8_t)map.cpt_byte[cpt] : 0;
-            if (known ? magma_bytes_put(&piece, &b, 1) : magma_bytes_put(&piece, s.ptr + at, off - at)) {
+            const int known = byte_of(map.cpt_byte, cpt);
+            const uint8_t b = (uint8_t)known;
+            if (known >= 0 ? magma_bytes_put(&piece, &b, 1) : magma_bytes_put(&piece, s.ptr + at, off - at)) {
                 magma_bytes_free(&piece);
                 magma_errf(err, err_len, "out of memory");
                 return -1;
@@ -311,14 +324,7 @@ magma_tokenizer *magma_tok_load(const magma_gguf *g, char *err, size_t err_len) 
             goto fail;
         }
         // token_to_id[word] = id: a text given twice maps to its last id.
-        const span *s = &t->text[id];
-        uint32_t slot = hash_text(s->ptr, s->len) & t->tok_mask;
-        while (t->tok_slot[slot]) {
-            const span *x = &t->text[t->tok_slot[slot] - 1];
-            if (x->len == s->len && memcmp(x->ptr, s->ptr, s->len) == 0) break;
-            slot = (slot + 1) & t->tok_mask;
-        }
-        t->tok_slot[slot] = id + 1;
+        *tok_slot_of(t, t->text[id].ptr, t->text[id].len) = id + 1;
     }
 
     // llama.cpp marks these texts as control when the file does not; the engine takes the types
@@ -348,15 +354,8 @@ magma_tokenizer *magma_tok_load(const magma_gguf *g, char *err, size_t err_len) 
             m.right = (span){sep + 1, (uint32_t)(w.len - m.left.len - 1)};
         }
         t->merges[r] = m;
-        uint32_t slot = hash_pair(m.left.ptr, m.left.len, m.right.ptr, m.right.len) & t->merge_mask;
-        int dup = 0;
-        while (t->merge_slot[slot] && !dup) {
-            const merge *x = &t->merges[t->merge_slot[slot] - 1];
-            dup = x->left.len == m.left.len && x->right.len == m.right.len &&
-                  memcmp(x->left.ptr, m.left.ptr, m.left.len) == 0 && memcmp(x->right.ptr, m.right.ptr, m.right.len) == 0;
-            if (!dup) slot = (slot + 1) & t->merge_mask;
-        }
-        if (!dup) t->merge_slot[slot] = r + 1;
+        uint32_t *slot = merge_slot_of(t, m.left.ptr, m.left.len, m.right.ptr, m.right.len);
+        if (!*slot) *slot = r + 1;
     }
 
     // cache_special_tokens: control, user-defined and unknown tokens, longest text first.
@@ -507,16 +506,7 @@ typedef struct {
     size_t *n_ids, *cap_ids;
 } work;
 
-static int grow(void **p, size_t *cap, size_t need, size_t elem) {
-    if (need <= *cap) return 0;
-    size_t cap2 = *cap ? *cap : 256;
-    while (cap2 < need) cap2 *= 2;
-    void *more = realloc(*p, cap2 * elem);
-    if (!more) return -1;
-    *p = more;
-    *cap = cap2;
-    return 0;
-}
+static int grow(void **p, size_t *cap, size_t need, size_t elem) { return magma_grow(p, cap, need, elem, 256); }
 
 static int push_id(work *w, uint32_t id) {
     if (grow((void **)w->ids, w->cap_ids, *w->n_ids + 1, sizeof **w->ids)) return -1;

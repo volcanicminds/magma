@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "gguf.h"
+#include "sys.h"
 
 int magma_http_listen(magma_http_server *srv, const char *host, int port, int timeout_s, char *err, size_t err_len) {
     memset(srv, 0, sizeof *srv);
@@ -97,17 +98,11 @@ static const char *reason(int status) {
     return "Unknown";  // a status this file does not send
 }
 
-static double now_s(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
-}
-
-// read(2) that waits no later than deadline (now_s's clock): the bytes read, 0 at the end of the
+// read(2) that waits no later than deadline (now's clock): the bytes read, 0 at the end of the
 // stream, -1 on an error, -2 once the deadline has passed.
 static ssize_t read_by(int fd, char *p, size_t n, double deadline) {
     for (;;) {
-        const double left = deadline - now_s();
+        const double left = deadline - now();
         if (left <= 0) return -2;
         struct pollfd pfd = {.fd = fd, .events = POLLIN};
         const int ready = poll(&pfd, 1, (int)(left * 1000) + 1);
@@ -187,7 +182,7 @@ static int refuse(magma_http_req *r, double deadline, int status, const char *wh
     const int n = snprintf(body, sizeof body, "{\"error\":{\"code\":%d,\"message\":\"%s\",\"type\":\"invalid_request_error\"}}",
                            status, why);
     if (send_reply(r->fd, status, "application/json; charset=utf-8", body, (size_t)n) == 0 && shutdown(r->fd, SHUT_WR) == 0) {
-        const double by = fmin(deadline, now_s() + DRAIN_S);
+        const double by = fmin(deadline, now() + DRAIN_S);
         while (read_by(r->fd, rest, sizeof rest, by) > 0) {}
     }
     close(r->fd);
@@ -201,7 +196,7 @@ static int refuse(magma_http_req *r, double deadline, int status, const char *wh
 static int read_request(const magma_http_server *srv, magma_http_req *r, char *err, size_t err_len) {
     // One deadline for the whole request: a timeout per read would let a client sending a byte at a
     // time hold the only slot for as long as it likes.
-    const double deadline = now_s() + srv->timeout_s;
+    const double deadline = now() + srv->timeout_s;
     const struct timeval tv = {srv->timeout_s, 0};
     setsockopt(r->fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);  // nor may a client that stops reading
     const int on = 1;

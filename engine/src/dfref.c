@@ -233,7 +233,6 @@ int magma_dfref_draft(const magma_dflash *d, const magma_model *m, uint32_t firs
         }
     }
     for (uint32_t j = 0; j < MAGMA_DF_CAPTURES; j++) mat_free(&fc[j]);
-    for (uint32_t il = 0; il < h->n_layer; il++) mat_free(&qkv[il]);
     // The block: the anchor's embedding, then the mask token's, at positions n_ctx onward.
     const magma_tensor *E = m->tok_embd;
     if (magma_dequant(E->type, magma_tensor_data(m, E) + (uint64_t)anchor * magma_tensor_row_bytes(E), anc, n) ||
@@ -247,11 +246,11 @@ int magma_dfref_draft(const magma_dflash *d, const magma_model *m, uint32_t firs
     const uint32_t group = h->n_head / h->n_head_kv;
     for (uint32_t il = 0; il < h->n_layer; il++) {
         if (load_layer(g, il, "attn_norm", &an, err, err_len) || load_layer(g, il, "attn_conv_base", &cb, err, err_len) ||
-            load_layer(g, il, "attn_conv_proj", &cp, err, err_len) || load_layer(g, il, "attn_qkv", &qkv[il], err, err_len) ||
-            load_layer(g, il, "attn_q_norm", &qn, err, err_len) || load_layer(g, il, "attn_output", &wo, err, err_len) ||
-            load_layer(g, il, "ffn_norm", &fn, err, err_len) || load_layer(g, il, "ffn_conv_base", &fb, err, err_len) ||
-            load_layer(g, il, "ffn_conv_proj", &fp, err, err_len) || load_layer(g, il, "ffn_gate", &wg, err, err_len) ||
-            load_layer(g, il, "ffn_up", &wu, err, err_len) || load_layer(g, il, "ffn_down", &wd, err, err_len))
+            load_layer(g, il, "attn_conv_proj", &cp, err, err_len) || load_layer(g, il, "attn_q_norm", &qn, err, err_len) ||
+            load_layer(g, il, "attn_output", &wo, err, err_len) || load_layer(g, il, "ffn_norm", &fn, err, err_len) ||
+            load_layer(g, il, "ffn_conv_base", &fb, err, err_len) || load_layer(g, il, "ffn_conv_proj", &fp, err, err_len) ||
+            load_layer(g, il, "ffn_gate", &wg, err, err_len) || load_layer(g, il, "ffn_up", &wu, err, err_len) ||
+            load_layer(g, il, "ffn_down", &wd, err, err_len))
             goto out;
         for (uint32_t r = 0; r < B; r++) rms(x + r * n, n, an.w, h->eps, nr + r * n);
         prod(&cp, 0, taps, nr, B, dd, taps);

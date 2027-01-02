@@ -4,9 +4,11 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "fileio.h"
 #include "gguf.h"
+#include "paths.h"
 
 enum { K_RAM, K_BUFFER, K_WORKING_SET, K_PAUSE, N_SCALAR };
 static const char *const scalar_key[N_SCALAR] = {"ram_bytes", "gpu_max_buffer_bytes", "gpu_working_set_bytes",
@@ -125,26 +127,19 @@ out:
 }
 
 int magma_profile_load(magma_profile *p, const char *path, char *err, size_t err_len) {
-    FILE *f = fopen(path, "r");
-    if (!f) {
+    if (access(path, R_OK) != 0) {
         magma_errf(err, err_len, "no hardware profile at %s (%s); measure one with: magma profile <gguf>", path,
                  strerror(errno));
         return -1;
     }
-    char text[16384];
-    const size_t n = fread(text, 1, sizeof text - 1, f);
-    const int too_long = n == sizeof text - 1 && fgetc(f) != EOF, read_err = ferror(f);
-    fclose(f);
-    if (too_long || read_err) {
-        magma_errf(err, err_len, "%s: %s", path, too_long ? "longer than a profile can be" : "read failed");
-        return -1;
-    }
-    text[n] = '\0';
-    if (strlen(text) != n) {
-        magma_errf(err, err_len, "%s: not a text file", path);
-        return -1;
-    }
-    return magma_profile_parse(p, text, err, err_len);
+    size_t len;
+    char *text = magma_file_read(path, 16383, &len, err, err_len);
+    if (!text) return -1;
+    int rc = -1;
+    if (strlen(text) != len) magma_errf(err, err_len, "%s: not a text file", path);
+    else rc = magma_profile_parse(p, text, err, err_len);
+    free(text);
+    return rc;
 }
 
 int magma_profile_write(const magma_profile *p, const char *path, char *err, size_t err_len) {
@@ -238,14 +233,8 @@ int magma_profile_threads(const magma_profile *p, uint64_t block, int fresh, uin
     return 0;
 }
 
-// The file's name without its directory.
-static const char *base_name(const char *path) {
-    const char *slash = strrchr(path, '/');
-    return slash ? slash + 1 : path;
-}
-
 const magma_profile_cache *magma_profile_find_cache(const magma_profile *p, const char *path) {
-    const char *name = base_name(path);
+    const char *name = magma_path_base(path);
     for (uint32_t i = 0; i < p->n_cache; i++)
         if (strcmp(p->cache[i].name, name) == 0) return &p->cache[i];
     return NULL;
@@ -253,7 +242,7 @@ const magma_profile_cache *magma_profile_find_cache(const magma_profile *p, cons
 
 int magma_profile_set_cache(magma_profile *p, const char *path, uint64_t recommended, uint64_t minimum,
                           uint64_t gpu_overhead, char *err, size_t err_len) {
-    const char *name = base_name(path);
+    const char *name = magma_path_base(path);
     const size_t len = strlen(name);
     // A blank would split the line and '#' start a comment when the profile is read back.
     if (len == 0 || len >= MAGMA_PROFILE_NAME || strpbrk(name, " \t\r\n#")) {

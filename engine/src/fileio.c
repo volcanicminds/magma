@@ -34,6 +34,11 @@ char *magma_file_read(const char *path, size_t max, size_t *len, char *err, size
     return b.p;
 }
 
+uint64_t magma_file_size(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) ? (uint64_t)st.st_size : 0;
+}
+
 // The mode a file written at path gets: the old file's, or what fopen would give a new one. A path that
 // is not a regular file (a link, a directory) is refused: renaming over it would replace the link itself.
 static int target_mode(const char *path, mode_t *mode, char *err, size_t err_len) {
@@ -157,4 +162,16 @@ int magma_part_keep(FILE *f, const char *part, const char *out, char *err, size_
     magma_part_drop(f, part);
     magma_errf(err, err_len, "%s: %s", written ? out : part, strerror(e));
     return -1;
+}
+
+int magma_read_all(int fd, void *dst, uint64_t len, uint64_t off) {
+    for (uint64_t done = 0; done < len;) {
+        const uint64_t left = len - done;
+        const ssize_t got = pread(fd, (uint8_t *)dst + done, (size_t)(left < MAGMA_FILL_CHUNK ? left : MAGMA_FILL_CHUNK),
+                                  (off_t)(off + done));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return got == 0 ? EIO : errno;
+        done += (uint64_t)got;
+    }
+    return 0;
 }

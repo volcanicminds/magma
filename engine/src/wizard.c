@@ -52,13 +52,7 @@ static void opt_text(const magma_args *prev, magma_opt o, char *buf, size_t len)
 }
 
 static int paths_push(magma_paths *p, const char *s) {
-    if (p->n == p->cap) {
-        const size_t cap = p->cap ? 2 * p->cap : 16;
-        char **v = realloc(p->v, cap * sizeof *v);
-        if (!v) return -1;
-        p->v = v;
-        p->cap = cap;
-    }
+    if (magma_grow((void **)&p->v, &p->cap, p->n + 1, sizeof *p->v, 16)) return -1;
     if (!(p->v[p->n] = strdup(s))) return -1;
     p->n++;
     return 0;
@@ -213,11 +207,9 @@ int magma_ask_server(magma_ask_io *io, const char *model_path, const char *profi
     }
     model_open = 1;
     p.c = magma_profile_find_cache(&p.prof, model);
-    char beside[PATH_MAX + 8];
-    snprintf(beside, sizeof beside, "%s.ahead", model);
     p.ahead_fit = prev && magma_args_has(prev, MAGMA_OPT_NO_AHEAD_FIT)  ? 0
                   : prev && magma_args_has(prev, MAGMA_OPT_AHEAD_FIT) ? 1
-                                                                      : access(beside, F_OK) == 0;
+                                                                      : magma_path_beside(model, ".ahead", NULL);
     const uint32_t own_experts = m.hp.n_expert_used;
     uint64_t model_ctx = 0, probe;
     char key[96];

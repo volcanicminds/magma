@@ -1,4 +1,5 @@
 #include "grammar.h"
+#include "bytes.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -36,33 +37,22 @@ struct magma_grammar {
     gel *el;           // the rules one after another, each ending with T_END
     size_t n_el, cap_el;
     uint32_t *off;  // where rule i starts in el
-    uint32_t n_rules, cap_rules;
+    uint32_t n_rules;
+    size_t cap_off;
     uint32_t *w;  // the arena: stack words and (offset, length) pairs
     size_t n, cap;
     vec recs, todo, seen;  // a step's stacks, advance_stack's work list and seen set
 };
 
 static int vec_push(vec *v, uint32_t a, uint32_t b) {
-    if (v->cap - v->n < 2) {
-        const size_t cap = v->cap ? v->cap * 2 : 64;
-        uint32_t *more = realloc(v->v, cap * sizeof *more);
-        if (!more) return -1;
-        v->v = more;
-        v->cap = cap;
-    }
+    if (magma_grow((void **)&v->v, &v->cap, v->n + 2, sizeof *v->v, 64)) return -1;
     v->v[v->n++] = a;
     v->v[v->n++] = b;
     return 0;
 }
 
 static int rule_push(grule *r, uint32_t type, uint32_t value) {
-    if (r->n == r->cap) {
-        const size_t cap = r->cap ? r->cap * 2 : 16;
-        gel *more = realloc(r->e, cap * sizeof *more);
-        if (!more) return -1;
-        r->e = more;
-        r->cap = cap;
-    }
+    if (magma_grow((void **)&r->e, &r->cap, r->n + 1, sizeof *r->e, 16)) return -1;
     r->e[r->n++] = (gel){type, value};
     return 0;
 }
@@ -98,15 +88,9 @@ static const char *perr(parser *p, const char *msg, const char *at) {
 
 static const char *oom(parser *p) { return perr(p, "out of memory", NULL); }
 
-static uint64_t name_hash(const char *s, size_t n) {
-    uint64_t h = 1469598103934665603ull;
-    for (size_t i = 0; i < n; i++) h = (h ^ (uint8_t)s[i]) * 1099511628211ull;
-    return h;
-}
-
 static name_ent *name_find(const magma_grammar *g, const char *s, size_t n) {
     if (!g->names_cap) return NULL;
-    for (size_t i = name_hash(s, n) & (g->names_cap - 1);; i = (i + 1) & (g->names_cap - 1)) {
+    for (size_t i = magma_fnv64(s, n) & (g->names_cap - 1);; i = (i + 1) & (g->names_cap - 1)) {
         name_ent *e = &g->names[i];
         if (!e->len) return (name_ent *)e;
         if (e->len == n && memcmp(g->text + e->off, s, n) == 0) return e;
@@ -648,25 +632,13 @@ done:
 }
 
 static int el_push(magma_grammar *g, uint32_t type, uint32_t value) {
-    if (g->n_el == g->cap_el) {
-        const size_t cap = g->cap_el ? g->cap_el * 2 : 1024;
-        gel *more = realloc(g->el, cap * sizeof *more);
-        if (!more) return -1;
-        g->el = more;
-        g->cap_el = cap;
-    }
+    if (magma_grow((void **)&g->el, &g->cap_el, g->n_el + 1, sizeof *g->el, 1024)) return -1;
     g->el[g->n_el++] = (gel){type, value};
     return 0;
 }
 
 static int off_push(magma_grammar *g, uint32_t off) {
-    if (g->n_rules == g->cap_rules) {
-        const uint32_t cap = g->cap_rules ? g->cap_rules * 2 : 64;
-        uint32_t *more = realloc(g->off, cap * sizeof *more);
-        if (!more) return -1;
-        g->off = more;
-        g->cap_rules = cap;
-    }
+    if (magma_grow((void **)&g->off, &g->cap_off, (size_t)g->n_rules + 1, sizeof *g->off, 64)) return -1;
     g->off[g->n_rules++] = off;
     return 0;
 }

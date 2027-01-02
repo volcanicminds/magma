@@ -51,8 +51,7 @@ static int size_or_type(const char *s, size_t n) {
 }
 
 void magma_model_name_from(const magma_models *m, const char *gguf, char out[MAGMA_MODEL_NAME]) {
-    const char *base = strrchr(gguf, '/');
-    base = base ? base + 1 : gguf;
+    const char *base = magma_path_base(gguf);
     size_t len = strlen(base);
     if (len > 5 && strcasecmp(base + len - 5, ".gguf") == 0) len -= 5;
     // The words before the first size or type, all of them when the name starts with one.
@@ -139,7 +138,9 @@ int magma_entry_set(magma_entry *e, magma_opt o, const char *text) {
     return 0;
 }
 
-int magma_entry_takes(magma_opt o) {
+// Whether an entry keeps option o: serve's, but the drafter and the read-ahead file, which have their
+// own place.
+static int entry_takes(magma_opt o) {
     return magma_cmd_takes(MAGMA_CMD_SERVE, o) && o != MAGMA_OPT_PRINT_SETTINGS && o != MAGMA_OPT_DFLASH &&
            o != MAGMA_OPT_AHEAD_FIT;
 }
@@ -206,7 +207,7 @@ static int read_entry(magma_models *m, const char *name, const magma_json *j, ch
         const char *key = opts->obj.k[k]->str.s, *text;
         const magma_opt o = magma_opt_by_key(MAGMA_CMD_SERVE, key);
         char num[64], why[256];
-        if (o == MAGMA_OPT_NONE || !magma_entry_takes(o)) {
+        if (o == MAGMA_OPT_NONE || !entry_takes(o)) {
             magma_errf(err, err_len, "%s: no option %.60s to keep", name, key);
             return -1;
         }
@@ -267,7 +268,7 @@ int magma_models_load(magma_models *m, const char *path, char *err, size_t err_l
 }
 
 static int put_str(magma_bytes *b, const char *s) {
-    return magma_bytes_puts(b, "\"") || magma_json_escape(b, s, strlen(s)) || magma_bytes_puts(b, "\"");
+    return magma_json_quote(b, s, strlen(s));
 }
 
 // "key": "path", or null for none.
@@ -349,17 +350,10 @@ int magma_models_apply(magma_models *m, const char *path, magma_args *a, char *e
     return bad ? -1 : 0;
 }
 
-static uint64_t file_bytes(const char *path) {
-    struct stat st;
-    return stat(path, &st) == 0 && S_ISREG(st.st_mode) ? (uint64_t)st.st_size : 0;
-}
-
 // Whether the model has the file: the entry's own, or one beside its GGUF, found by the engine.
 static const char *has_file(const char *path, const char *gguf, const char *suffix) {
     if (*path) return access(path, F_OK) == 0 ? "yes" : "missing";
-    char beside[PATH_MAX];
-    const int n = snprintf(beside, sizeof beside, "%s%s", gguf, suffix);
-    return n > 0 && (size_t)n < sizeof beside && access(beside, F_OK) == 0 ? "yes" : "no";
+    return magma_path_beside(gguf, suffix, NULL) ? "yes" : "no";
 }
 
 int magma_models_ls(const char *path, FILE *out) {
@@ -373,7 +367,7 @@ int magma_models_ls(const char *path, FILE *out) {
     else fprintf(out, "  %-24s %9s  %-8s %-10s options\n", "name", "size", "drafter", "read-ahead");
     for (size_t k = 0; k < m.n; k++) {
         const magma_entry *e = &m.v[k];
-        const uint64_t bytes = file_bytes(e->gguf);
+        const uint64_t bytes = magma_file_size(e->gguf);
         char size[32] = "missing";
         if (bytes) snprintf(size, sizeof size, "%.1f GB", bytes / 1e9);
         fprintf(out, "%c %-24s %9s  %-8s %-10s", strcmp(m.def, e->name) == 0 ? '*' : ' ', e->name, size,
@@ -413,7 +407,7 @@ static int file_at(const char *path, char out[PATH_MAX], char *err, size_t err_l
 int magma_entry_from_args(magma_entry *e, const magma_args *a, char *err, size_t err_len) {
     char at[PATH_MAX];
     for (int o = 1; o < MAGMA_OPT_COUNT; o++) {
-        if (!magma_entry_takes((magma_opt)o)) continue;
+        if (!entry_takes((magma_opt)o)) continue;
         const char *text = !magma_args_has(a, (magma_opt)o)       ? NULL
                            : magma_opts[o].type == MAGMA_T_FLAG ? "true"
                                                                   : a->v[o].text;
@@ -524,7 +518,7 @@ int magma_models_rm_cmd(const char *path, const char *name, FILE *in, FILE *out)
     if (goes(&m, e, MAGMA_OWN_GGUF)) {
         magma_ask_io io = magma_ask_open(in, out);
         char q[PATH_MAX + 64];
-        snprintf(q, sizeof q, "Delete the model file too, %s (%.1f GB)?", e->gguf, file_bytes(e->gguf) / 1e9);
+        snprintf(q, sizeof q, "Delete the model file too, %s (%.1f GB)?", e->gguf, magma_file_size(e->gguf) / 1e9);
         gguf_goes = magma_ask_yes(&io, q, 0) == 1;
     }
     if (gguf_goes) memcpy(gone[n_gone++], e->gguf, PATH_MAX);
@@ -546,7 +540,7 @@ int magma_models_rm_cmd(const char *path, const char *name, FILE *in, FILE *out)
                 rc = 1;
             }
         }
-        if (!gguf_goes && file_bytes(gguf)) fprintf(out, "kept %s\n", gguf);
+        if (!gguf_goes && magma_file_size(gguf)) fprintf(out, "kept %s\n", gguf);
         if (*m.def) fprintf(out, "the default is %s\n", m.def);
     }
     magma_models_free(&m);

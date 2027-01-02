@@ -250,13 +250,7 @@ typedef struct {
 } list;
 
 static int list_push(list *l, magma_json *j) {
-    if (l->n == l->cap) {
-        const size_t cap = l->cap ? 2 * l->cap : 8;
-        magma_json **more = realloc(l->v, cap * sizeof *more);
-        if (!more) return -1;
-        l->v = more;
-        l->cap = cap;
-    }
+    if (magma_grow((void **)&l->v, &l->cap, l->n + 1, sizeof *l->v, 8)) return -1;
     l->v[l->n++] = j;
     return 0;
 }
@@ -484,11 +478,6 @@ static void float_text(double val, int max_point, char *out) {
     }
 }
 
-static int dump_string(magma_bytes *o, const char *s, size_t n) {
-    if (magma_bytes_put(o, "\"", 1) || magma_json_escape(o, s, n)) return -1;
-    return magma_bytes_put(o, "\"", 1);
-}
-
 int magma_json_escape(magma_bytes *o, const char *s, size_t n) {
     size_t from = 0;  // the first byte not written yet
     for (size_t i = 0; i < n; i++) {
@@ -512,6 +501,10 @@ int magma_json_escape(magma_bytes *o, const char *s, size_t n) {
     return magma_bytes_put(o, s + from, n - from);
 }
 
+int magma_json_quote(magma_bytes *o, const char *s, size_t n) {
+    return magma_bytes_put(o, "\"", 1) || magma_json_escape(o, s, n) || magma_bytes_put(o, "\"", 1) ? -1 : 0;
+}
+
 // tojson's text, or with compact set nlohmann's dump().
 static int dump(const magma_json *j, magma_bytes *o, int compact) {
     const char *comma = compact ? "," : ", ", *colon = compact ? ":" : ": ";
@@ -528,7 +521,7 @@ static int dump(const magma_json *j, magma_bytes *o, int compact) {
         if (isinf(j->f)) return magma_bytes_puts(o, compact ? "null" : j->f < 0 ? "-Infinity" : "Infinity");
         float_text(j->f, compact ? 15 : 16, num);
         return magma_bytes_puts(o, num);
-    case MAGMA_J_STRING: return dump_string(o, j->str.s, j->str.len);
+    case MAGMA_J_STRING: return magma_json_quote(o, j->str.s, j->str.len);
     case MAGMA_J_ARRAY:
         if (magma_bytes_puts(o, "[")) return -1;
         for (size_t i = 0; i < j->arr.n; i++)

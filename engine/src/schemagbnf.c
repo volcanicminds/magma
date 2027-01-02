@@ -68,17 +68,9 @@ static int spend(conv *c, size_t steps) {
 }
 
 static int grow(conv *c, void **p, size_t *cap, size_t want, size_t size) {
-    if (want <= *cap) return 0;
-    size_t n = *cap ? *cap : 16;
-    while (n < want) n *= 2;
-    void *q = realloc(*p, n * size);
-    if (!q) {
-        fatal(c, "out of memory");
-        return -1;
-    }
-    *p = q;
-    *cap = n;
-    return 0;
+    if (magma_grow(p, cap, want, size, 16) == 0) return 0;
+    fatal(c, "out of memory");
+    return -1;
 }
 
 // ---- text ----
@@ -152,8 +144,7 @@ static void put_constant(conv *c, str *out, const magma_json *v) {
 // json(name).dump() as a literal
 static void put_key_literal(conv *c, str *out, const char *s, size_t n) {
     magma_bytes d = {0};
-    if (magma_bytes_put(&d, "\"", 1) || magma_json_escape(&d, s, n) || magma_bytes_put(&d, "\"", 1))
-        fatal(c, "out of memory");
+    if (magma_json_quote(&d, s, n)) fatal(c, "out of memory");
     else if (!spend(c, d.n)) put_literal(c, out, d.p, d.n);
     magma_bytes_free(&d);
 }
@@ -780,7 +771,6 @@ static str transform(pat *t) {
     conv *c = t->c;
     items seq = {0};
     str out = {0};
-    int closed = 0;
     while (t->i < t->n && !t->status && !c->fatal) {
         const char ch = t->p[t->i];
         if (ch == '.') {
@@ -814,7 +804,6 @@ static str transform(pat *t) {
                 break;
             }
             t->depth--;
-            closed = 1;
             break;
         } else if (ch == '^' || ch == '$') {
             pat_fail(t, PAT_UNSUPPORTED, "anchor inside the pattern", NULL, 0);
@@ -863,7 +852,6 @@ static str transform(pat *t) {
             literal_run(t, &seq);
         }
     }
-    (void)closed;
     if (!t->status && !c->fatal) out = join_seq(t, &seq);
     for (size_t k = 0; k < seq.n; k++) sfree(&seq.v[k].s);
     free(seq.v);
@@ -956,7 +944,7 @@ typedef struct {
 typedef struct {
     edge *e;
     size_t n, cap;
-    int32_t pattern;
+    int is_name;  // a name ends here
 } tnode;
 
 typedef struct {
@@ -966,12 +954,12 @@ typedef struct {
 
 static uint32_t trie_node(conv *c, trie *tr) {
     if (grow(c, (void **)&tr->v, &tr->cap, tr->n + 1, sizeof *tr->v)) return 0;
-    tr->v[tr->n] = (tnode){.pattern = -1};
+    tr->v[tr->n] = (tnode){0};
     return (uint32_t)tr->n++;
 }
 
 // common_trie::insert over a name's code points, children kept in code point order as its std::map
-static void trie_insert(conv *c, trie *tr, int32_t *n_patterns, const char *s, size_t n) {
+static void trie_insert(conv *c, trie *tr, const char *s, size_t n) {
     uint32_t cur = 0;
     for (size_t off = 0; off < n && !c->fatal;) {
         const uint32_t cpt = magma_utf8_next((const uint8_t *)s, n, &off);  // valid UTF-8: JSON keys
@@ -996,7 +984,7 @@ static void trie_insert(conv *c, trie *tr, int32_t *n_patterns, const char *s, s
         nd->n++;
         cur = child;
     }
-    if (!c->fatal && tr->v[cur].pattern < 0) tr->v[cur].pattern = (*n_patterns)++;
+    if (!c->fatal) tr->v[cur].is_name = 1;
 }
 
 static void trie_out(conv *c, const trie *tr, uint32_t idx, int depth, const str *char_rule, str *out) {
@@ -1036,13 +1024,12 @@ static void trie_out(conv *c, const trie *tr, uint32_t idx, int depth, const str
 static str not_strings(conv *c, const oprop *props, size_t n) {
     str char_rule = primitive(c, "char");
     trie tr = {0};
-    int32_t n_patterns = 0;
     trie_node(c, &tr);
-    for (size_t i = 0; i < n && !c->fatal; i++) trie_insert(c, &tr, &n_patterns, props[i].name, props[i].len);
+    for (size_t i = 0; i < n && !c->fatal; i++) trie_insert(c, &tr, props[i].name, props[i].len);
     str out = text(c, "[\"] ( ");
     if (!c->fatal) trie_out(c, &tr, 0, 0, &char_rule, &out);
     putz(c, &out, " )");
-    if (!c->fatal && tr.v[0].pattern < 0) putch(c, &out, '?');
+    if (!c->fatal && !tr.v[0].is_name) putch(c, &out, '?');
     putz(c, &out, " [\"]");
     for (size_t i = 0; i < tr.n; i++) free(tr.v[i].e);
     free(tr.v);

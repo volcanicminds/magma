@@ -323,14 +323,15 @@ static int match3(const char *buf, uint32_t n, const char *a, const char *b, siz
 
 static int popcount64(uint64_t v) { return __builtin_popcountll(v); }
 
-// A parameter opener may come now: the required ones (in permute order or in sequence) until all
-// are given, then the optional ones.
-static int param_allowed(const magma_tc *g, const magma_tool *t, const magma_param *p) {
-    const int all = popcount64(g->seen) == (int)t->n_required;
+// A parameter opener may come after the required ones in seen: the required ones (in permute order
+// or in sequence) until all are given, then the optional ones. The grammar and the parser share it,
+// so that a call the one admits is never dropped by the other.
+static int param_allowed(const magma_tool *t, uint64_t seen, const magma_param *p) {
+    const int all = popcount64(seen) == (int)t->n_required;
     if (p->req < 0) return all;
-    if (all || (g->seen >> p->req & 1)) return 0;
+    if (all || (seen >> p->req & 1)) return 0;
     const int permute = t->n_required >= 2 && t->n_required <= 6;
-    return permute || p->req == popcount64(g->seen);
+    return permute || p->req == popcount64(seen);
 }
 
 static int step(magma_tc *g, uint8_t c) {
@@ -365,7 +366,7 @@ static int step(magma_tc *g, uint8_t c) {
         int any = 0;
         for (uint32_t j = 0; j < t->n_param; j++) {
             const magma_param *p = &t->param[j];
-            if (!param_allowed(g, t, p)) continue;
+            if (!param_allowed(t, g->seen, p)) continue;
             // Qwen4 (llama.cpp d9fdc03): the opener ends at ">"; a string's rule follows at once (its
             // value may begin with the "\n" or be empty before the delimiter), any other value
             // follows a literal "\n"
@@ -1211,14 +1212,12 @@ static int parse_tool(const pctx *x, size_t *pos, const magma_tool *t, callbuf *
     if (x->q4 && r != R_OK) return r;
     if (magma_bytes_put(&b->c.name, x->s + a, nn) || magma_bytes_put(&b->c.args, "{", 1)) b->oom = 1;
     if (r == R_MORE || (r = lit(x, &q, x->q4 ? "\n" : ">\n", x->q4 ? 1 : 2)) != R_OK) return r;
-    const int permute = t->n_required >= 2 && t->n_required <= 6;
-    uint64_t left = t->n_required == 64 ? ~0ull : (1ull << t->n_required) - 1;
-    while (left) {
-        int found = 0;
+    uint64_t seen = 0;
+    for (int found = 1; found;) {
+        found = 0;
         for (uint32_t j = 0; j < t->n_param && !found; j++) {
             const magma_param *p = &t->param[j];
-            if (p->req < 0 || !(left >> p->req & 1)) continue;
-            if (!permute && p->req != __builtin_ctzll(left)) continue;
+            if (!param_allowed(t, seen, p)) continue;
             const size_t mark = b->c.args.n;
             const uint32_t count = b->count;
             r = parse_arg(x, &q, p, b);
@@ -1228,29 +1227,11 @@ static int parse_tool(const pctx *x, size_t *pos, const magma_tool *t, callbuf *
                 continue;
             }
             if (r != R_OK) return r;
-            left &= ~(1ull << p->req);
+            if (p->req >= 0) seen |= 1ull << p->req;
             found = 1;
         }
-        if (!found) return R_FAIL;
     }
-    for (;;) {
-        int found = 0;
-        for (uint32_t j = 0; j < t->n_param && !found; j++) {
-            const magma_param *p = &t->param[j];
-            if (p->req >= 0) continue;
-            const size_t mark = b->c.args.n;
-            const uint32_t count = b->count;
-            r = parse_arg(x, &q, p, b);
-            if (r == R_FAIL) {
-                b->c.args.n = mark;
-                b->count = count;
-                continue;
-            }
-            if (r != R_OK) return r;
-            found = 1;
-        }
-        if (!found) break;
-    }
+    if (popcount64(seen) < (int)t->n_required) return R_FAIL;
     if ((r = lit(x, &q, LIT_FN_END, sizeof LIT_FN_END - 1)) != R_OK) return r;
     if (b->quote) put(b, "\"", 1);
     b->quote = 0;

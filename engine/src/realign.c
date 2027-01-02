@@ -27,17 +27,6 @@ static uint8_t *new_chunk(void) {
     return posix_memalign(&p, GRID, CHUNK + 2 * GRID) ? NULL : p;
 }
 
-// len bytes of fd from off into buf, whole; 0 or -1.
-static int read_all(int fd, void *buf, uint64_t len, uint64_t off) {
-    for (uint64_t got = 0; got < len;) {
-        const ssize_t n = pread(fd, (char *)buf + got, len - got, (off_t)(off + got));
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return -1;
-        got += (uint64_t)n;
-    }
-    return 0;
-}
-
 static int write_all(int fd, const void *buf, uint64_t len, uint64_t off) {
     for (uint64_t put = 0; put < len;) {
         const ssize_t n = pwrite(fd, (const char *)buf + put, len - put, (off_t)(off + put));
@@ -55,7 +44,7 @@ static int read_span(int fd, uint64_t file_len, uint8_t *buf, uint64_t len, uint
     const uint64_t a0 = off / GRID * GRID, shift = off - a0;
     uint64_t want = up(shift + len);
     if (a0 + want > file_len) want = file_len - a0;
-    if (want < shift + len || read_all(fd, buf, want, a0)) return -1;
+    if (want < shift + len || magma_read_all(fd, buf, want, a0)) return -1;
     if (shift) memmove(buf, buf + shift, len);
     return 0;
 }

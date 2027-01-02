@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "quant.h"
+#include "sys.h"
 #include "version.h"
 
 const char *const magma_arch_names[] = { "qwen35moe", "qwen4exp", NULL };
@@ -36,9 +37,13 @@ int magma_weight_type_ok(uint32_t type) {
     }
 }
 
+// What a tensor of the file is for: none yet, the GPU, the CPU (magma_dequant), an MTP layer, or nothing
+// of the bound model (the experts at 3 bits, read into memory of their own, and the n-gram table --ple replaces).
+enum { USE_NONE, USE_GPU, USE_CPU, USE_MTP, USE_APART };
+
 typedef struct {
     magma_model *m;
-    uint8_t *used;
+    uint8_t *used;  // per tensor of the file, USE_*
     char *err;
     size_t err_len;
     int failed;
@@ -72,7 +77,7 @@ static const magma_tensor *need_as(binder *b, int il, const char *suffix, uint32
         return NULL;
     }
     b->failed = 0;
-    b->used[t - b->m->gguf.tensors] = 1;
+    b->used[t - b->m->gguf.tensors] = USE_GPU;
     return t;
 }
 
@@ -133,14 +138,14 @@ static void want_b3(binder *b, magma_layer *L, int il, const magma_hparams *hp) 
             return;
         }
         L->b3[k] = t;
-        b->used[t - g->tensors] = 4;  // read into memory of their own (b3.h), not bound
+        b->used[t - g->tensors] = USE_APART;  // read into memory of their own (b3.h), not bound
     }
 }
 
-// A tensor the CPU decodes (magma_dequant), kept out of the GPU's buffers (used 2, see bind_model).
+// A tensor the CPU decodes (magma_dequant), kept out of the GPU's buffers.
 static const magma_tensor *need_cpu(binder *b, int il, const char *suffix, uint32_t n_dims, uint64_t ne0, uint64_t ne1) {
     const magma_tensor *t = need_as(b, il, suffix, n_dims, ne0, ne1, 1, magma_dequant_ok);
-    if (t) b->used[t - b->m->gguf.tensors] = 2;
+    if (t) b->used[t - b->m->gguf.tensors] = USE_CPU;
     return t;
 }
 
@@ -462,7 +467,7 @@ static int bind_model(magma_model *m, char *err, size_t err_len) {
         if (ple_path) {
             // The table from another file (--ple): the model's own, if any, is left unread.
             if (!b.failed && bind_ple_file(m, rows, err, err_len) != 0) goto fail;
-            if (t) b.used[t - g->tensors] = 4;
+            if (t) b.used[t - g->tensors] = USE_APART;
         } else if (!t) {
             magma_errf(err, err_len, "tensor per_layer_token_embd.weight is missing: a model whose n-gram table "
                                      "ships in its own file opens with --ple <table.gguf>");
@@ -559,8 +564,7 @@ static int bind_model(magma_model *m, char *err, size_t err_len) {
     }
     if (b.failed) goto fail;
 
-    // Every tensor must be bound, for the GPU (used 1) or the CPU (2), or belong to an MTP layer,
-    // bound (3) or not, or be the n-gram table --ple replaces (4); anything else means a misread file.
+    // Every tensor must have a use or belong to an MTP layer not read; anything else means a misread file.
     m->n_bound = m->n_cpu = m->n_skipped = m->n_mtp = 0;
     for (uint64_t i = 0; i < g->n_tensors; i++) {
         const magma_tensor *t = &g->tensors[i];
@@ -570,11 +574,11 @@ static int bind_model(magma_model *m, char *err, size_t err_len) {
         snprintf(name, sizeof name, "%.*s", (int)t->name.len, t->name.ptr);
         const int in_mtp = sscanf(name, "blk.%u.%n", &layer, &pos) == 1 && pos > 0 && layer >= hp->n_layer &&
                            layer < hp->n_layer_all;
-        if (b.used[i] == 4) continue;
+        if (b.used[i] == USE_APART) continue;
         if (b.used[i]) {
-            if (in_mtp) b.used[i] = 3;
-            if (b.used[i] == 1) m->n_bound++;
-            else if (b.used[i] == 2) m->n_cpu++;
+            if (in_mtp) b.used[i] = USE_MTP;
+            if (b.used[i] == USE_GPU) m->n_bound++;
+            else if (b.used[i] == USE_CPU) m->n_cpu++;
             else m->n_mtp++;
             continue;
         }
@@ -595,9 +599,9 @@ static int bind_model(magma_model *m, char *err, size_t err_len) {
         goto fail;
     }
     for (uint64_t i = 0, k = 0, c = 0, x = 0; i < g->n_tensors; i++) {
-        if (b.used[i] == 1) m->bound[k++] = &g->tensors[i];
-        else if (b.used[i] == 2) m->cpu[c++] = &g->tensors[i];
-        else if (b.used[i] == 3) m->mtp_tensors[x++] = &g->tensors[i];
+        if (b.used[i] == USE_GPU) m->bound[k++] = &g->tensors[i];
+        else if (b.used[i] == USE_CPU) m->cpu[c++] = &g->tensors[i];
+        else if (b.used[i] == USE_MTP) m->mtp_tensors[x++] = &g->tensors[i];
     }
     if (ple_apart) m->cpu[m->n_cpu - 1] = m->ple_embd;
     qsort(m->bound, m->n_bound, sizeof *m->bound, by_offset);
@@ -703,8 +707,6 @@ int magma_is_copied_router(const magma_model *m, const magma_tensor *t) {
         if (m->layers[il].router == t) return t->type == MAGMA_T_F32;
     return 0;
 }
-
-static uint64_t round_up(uint64_t x, uint64_t page) { return (x + page - 1) / page * page; }
 
 int magma_split_ranges(const uint64_t *start, const uint64_t *len, uint32_t n, uint64_t page, uint64_t max_len,
                      magma_range *out, int max_out, int *range_of, char *err, size_t err_len) {

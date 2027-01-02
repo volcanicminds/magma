@@ -74,18 +74,23 @@ static double wall_s(void) {
     return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
+// Where the header holds its fields, after the magic.
+static const struct {
+    uint8_t at, size;
+    uint16_t field;
+} head_fields[] = {
+#define FIELD(at, f) {at, sizeof((magma_states_head *)0)->f, offsetof(magma_states_head, f)}
+    FIELD(8, version), FIELD(12, flags), FIELD(16, key), FIELD(24, kv_f16), FIELD(28, n_pos),
+    FIELD(32, mtp_done), FIELD(36, crc), FIELD(40, span), FIELD(48, n_parts),
+#undef FIELD
+};
+#define N_HEAD_FIELDS (sizeof head_fields / sizeof head_fields[0])
+
 static void pack(const magma_states_head *h, uint8_t out[HEADER_BYTES]) {
     memset(out, 0, HEADER_BYTES);
     memcpy(out, MAGIC, 8);
-    memcpy(out + 8, &h->version, 4);
-    memcpy(out + 12, &h->flags, 4);
-    memcpy(out + 16, &h->key, 8);
-    memcpy(out + 24, &h->kv_f16, 4);
-    memcpy(out + 28, &h->n_pos, 4);
-    memcpy(out + 32, &h->mtp_done, 4);
-    memcpy(out + 36, &h->crc, 4);
-    memcpy(out + 40, &h->span, 8);
-    memcpy(out + 48, &h->n_parts, 4);
+    for (size_t i = 0; i < N_HEAD_FIELDS; i++)
+        memcpy(out + head_fields[i].at, (const uint8_t *)h + head_fields[i].field, head_fields[i].size);
 }
 
 static magma_fwd_state_pos pos_of(const magma_states_head *h) {
@@ -299,15 +304,8 @@ int magma_states_file_write(const char *path, const magma_states_base *base, con
 const char *magma_states_file_head(int fd, magma_states_head *h) {
     uint8_t in[HEADER_BYTES];
     if (lseek(fd, 0, SEEK_SET) != 0 || read_all(fd, in, sizeof in) != 0 || memcmp(in, MAGIC, 8) != 0) return "no state header";
-    memcpy(&h->version, in + 8, 4);
-    memcpy(&h->flags, in + 12, 4);
-    memcpy(&h->key, in + 16, 8);
-    memcpy(&h->kv_f16, in + 24, 4);
-    memcpy(&h->n_pos, in + 28, 4);
-    memcpy(&h->mtp_done, in + 32, 4);
-    memcpy(&h->crc, in + 36, 4);
-    memcpy(&h->span, in + 40, 8);
-    memcpy(&h->n_parts, in + 48, 4);
+    for (size_t i = 0; i < N_HEAD_FIELDS; i++)
+        memcpy((uint8_t *)h + head_fields[i].field, in + head_fields[i].at, head_fields[i].size);
     return NULL;
 }
 
@@ -731,14 +729,18 @@ static void uses_path(const char *dir, uint64_t key, const char *suffix, char ou
     snprintf(out, PATH_MAX, "%s/%016llx" USES_SUFFIX "%s", dir, (unsigned long long)key, suffix);
 }
 
-static void uses_pack(uint8_t out[MAGMA_STATES_USES_HEADER], uint32_t version, uint32_t n_layer, uint32_t n_expert,
-                      uint32_t crc, uint64_t key) {
-    memcpy(out, USES_MAGIC, 8);
-    memcpy(out + 8, &version, 4);
-    memcpy(out + 12, &n_layer, 4);
-    memcpy(out + 16, &n_expert, 4);
-    memcpy(out + 20, &crc, 4);
-    memcpy(out + 24, &key, 8);
+// Its header as the file holds it.
+typedef struct {
+    char magic[8];
+    uint32_t version, n_layer, n_expert, crc;
+    uint64_t key;
+} uses_head;
+_Static_assert(sizeof(uses_head) == MAGMA_STATES_USES_HEADER, "the use profile's header has no padding");
+
+// The CRC-32C of the file, its header's field read as zero.
+static uint32_t uses_crc(uses_head h, const uint32_t *uses, uint64_t counts) {
+    h.crc = 0;
+    return magma_crc32c(magma_crc32c(0, &h, sizeof h), uses, counts);
 }
 
 int magma_states_uses_read(const char *dir, uint64_t model_key, uint32_t n_layer, uint32_t n_expert, uint32_t *uses,
@@ -753,34 +755,29 @@ int magma_states_uses_read(const char *dir, uint64_t model_key, uint32_t n_layer
         return -1;
     }
     const uint64_t counts = (uint64_t)n_layer * n_expert * sizeof *uses;
-    uint8_t raw[MAGMA_STATES_USES_HEADER];
-    uint32_t version = 0, layers = 0, experts = 0, crc = 0;
-    uint64_t key = 0;
+    uses_head h;
     struct stat st;
     int rc = -1;
-    if (fstat(fd, &st) != 0 || read_all(fd, raw, sizeof raw) != 0) {
+    if (fstat(fd, &st) != 0 || read_all(fd, &h, sizeof h) != 0) {
         magma_errf(err, err_len, "states: %s: unreadable or shorter than its header", name);
-    } else if (memcmp(raw, USES_MAGIC, 8) != 0) {
+    } else if (memcmp(h.magic, USES_MAGIC, 8) != 0) {
         magma_errf(err, err_len, "states: %s: not a use profile", name);
-    } else if (memcpy(&version, raw + 8, 4), memcpy(&layers, raw + 12, 4), memcpy(&experts, raw + 16, 4),
-               memcpy(&crc, raw + 20, 4), memcpy(&key, raw + 24, 8), version != MAGMA_STATES_USES_VERSION) {
-        magma_errf(err, err_len, "states: %s: a use profile of version %u, not %u", name, version,
+    } else if (h.version != MAGMA_STATES_USES_VERSION) {
+        magma_errf(err, err_len, "states: %s: a use profile of version %u, not %u", name, h.version,
                    MAGMA_STATES_USES_VERSION);
-    } else if (key != model_key) {
+    } else if (h.key != model_key) {
         magma_errf(err, err_len, "states: %s: another model's use profile (key %016llx)", name,
-                   (unsigned long long)key);
-    } else if (layers != n_layer || experts != n_expert) {
-        magma_errf(err, err_len, "states: %s: a use profile of %u layers and %u experts, not %u and %u", name, layers,
-                   experts, n_layer, n_expert);
-    } else if ((uint64_t)st.st_size != MAGMA_STATES_USES_HEADER + counts || read_all(fd, uses, counts) != 0) {
+                   (unsigned long long)h.key);
+    } else if (h.n_layer != n_layer || h.n_expert != n_expert) {
+        magma_errf(err, err_len, "states: %s: a use profile of %u layers and %u experts, not %u and %u", name,
+                   h.n_layer, h.n_expert, n_layer, n_expert);
+    } else if ((uint64_t)st.st_size != sizeof h + counts || read_all(fd, uses, counts) != 0) {
         magma_errf(err, err_len, "states: %s: damaged, %lld bytes for %llu", name, (long long)st.st_size,
-                   (unsigned long long)(MAGMA_STATES_USES_HEADER + counts));
+                   (unsigned long long)(sizeof h + counts));
+    } else if (uses_crc(h, uses, counts) != h.crc) {
+        magma_errf(err, err_len, "states: %s: damaged, its CRC does not match", name);
     } else {
-        uses_pack(raw, version, layers, experts, 0, key);
-        if (magma_crc32c(magma_crc32c(0, raw, sizeof raw), uses, counts) != crc)
-            magma_errf(err, err_len, "states: %s: damaged, its CRC does not match", name);
-        else
-            rc = 1;
+        rc = 1;
     }
     close(fd);
     if (rc < 0) memset(uses, 0, (size_t)counts);
@@ -793,16 +790,15 @@ int magma_states_uses_write(const char *dir, uint64_t model_key, uint32_t n_laye
     uses_path(dir, model_key, "", path);
     uses_path(dir, model_key, TMP_SUFFIX, tmp);
     const uint64_t counts = (uint64_t)n_layer * n_expert * sizeof *uses;
-    uint8_t raw[MAGMA_STATES_USES_HEADER];
-    uses_pack(raw, MAGMA_STATES_USES_VERSION, n_layer, n_expert, 0, model_key);
-    const uint32_t crc = magma_crc32c(magma_crc32c(0, raw, sizeof raw), uses, counts);
-    uses_pack(raw, MAGMA_STATES_USES_VERSION, n_layer, n_expert, crc, model_key);
+    uses_head h = {.version = MAGMA_STATES_USES_VERSION, .n_layer = n_layer, .n_expert = n_expert, .key = model_key};
+    memcpy(h.magic, USES_MAGIC, sizeof h.magic);
+    h.crc = uses_crc(h, uses, counts);
     const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) {
         magma_errf(err, err_len, "states: %s: %s", strrchr(tmp, '/') + 1, strerror(errno));
         return -1;
     }
-    int rc = write_all(fd, raw, sizeof raw) == 0 && write_all(fd, uses, counts) == 0 ? 0 : -1;
+    int rc = write_all(fd, &h, sizeof h) == 0 && write_all(fd, uses, counts) == 0 ? 0 : -1;
     int saved_errno = errno;
     if (close(fd) != 0 && rc == 0) rc = -1, saved_errno = errno;
     if (rc == 0 && rename(tmp, path) != 0) rc = -1, saved_errno = errno;

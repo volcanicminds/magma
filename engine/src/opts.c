@@ -13,6 +13,7 @@
 #include "gguf.h"
 #include "json.h"
 #include "model.h"
+#include "paths.h"
 #include "server.h"
 #include "states.h"
 
@@ -296,7 +297,12 @@ const magma_opt_def magma_opts[MAGMA_OPT_COUNT] = {
                             "writes the activations", NULL},
 };
 
-const magma_opt_conflict magma_opt_conflicts[] = {
+// The options that cannot go together: each group's members are pairwise exclusive.
+typedef struct {
+    magma_opt opt[4];  // zero-terminated
+    const char *why;
+} opt_conflict;
+static const opt_conflict conflicts[] = {
     {{MAGMA_OPT_MEMORY, MAGMA_OPT_KEEP_FREE, MAGMA_OPT_CACHE}, "one budget"},
     {{MAGMA_OPT_NO_FOLLOW, MAGMA_OPT_MEMORY}, "only auto's budget follows"},
     {{MAGMA_OPT_NO_FOLLOW, MAGMA_OPT_KEEP_FREE}, "only auto's budget follows"},
@@ -322,9 +328,13 @@ const magma_opt_conflict magma_opt_conflicts[] = {
     {{MAGMA_OPT_GPU_MOE, MAGMA_OPT_CHECK_MOE}, "one mode a part"},
     {{MAGMA_OPT_GPU_LAYERS, MAGMA_OPT_CHECK_LAYERS}, "one mode a part"},
 };
-const size_t magma_opt_n_conflicts = sizeof magma_opt_conflicts / sizeof magma_opt_conflicts[0];
+#define N_CONFLICTS (sizeof conflicts / sizeof conflicts[0])
 
-const magma_opt_need magma_opt_needs[] = {
+// An option that needs another one given.
+typedef struct {
+    magma_opt opt, needs;
+} opt_need;
+static const opt_need needs[] = {
     {MAGMA_OPT_MTP_HEAD, MAGMA_OPT_MTP},          {MAGMA_OPT_MTP_FLOOR, MAGMA_OPT_MTP},
     {MAGMA_OPT_MTP_TRACE, MAGMA_OPT_MTP},         {MAGMA_OPT_MTP_SWEEP, MAGMA_OPT_MTP},
     {MAGMA_OPT_DFLASH_SWEEP, MAGMA_OPT_DFLASH},
@@ -332,7 +342,7 @@ const magma_opt_need magma_opt_needs[] = {
     {MAGMA_OPT_STATE_CONVS, MAGMA_OPT_STATE_DIR}, {MAGMA_OPT_STATE_GB, MAGMA_OPT_STATE_DIR},
     {MAGMA_OPT_STATE_IDLE, MAGMA_OPT_STATE_DIR},
 };
-const size_t magma_opt_n_needs = sizeof magma_opt_needs / sizeof magma_opt_needs[0];
+#define N_NEEDS (sizeof needs / sizeof needs[0])
 
 #define STR_(x) #x
 #define STR(x) STR_(x)
@@ -527,7 +537,6 @@ static void print_cmd_list(FILE *out, uint64_t cmds) {
     }
 }
 
-// Takes option o at argv[*i] with its value; 0, or 2 with the reason printed.
 // A number as the settings, the command line and the messages write it: whole numbers without a
 // point, others in the shortest text that reads back as x (0.95, not 0.94999999999999996).
 static void format_num(char *out, size_t n, magma_opt_type t, double x) {
@@ -541,6 +550,7 @@ static void format_num(char *out, size_t n, magma_opt_type t, double x) {
     }
 }
 
+// Takes option o at argv[*i] with its value; 0, or 2 with the reason printed.
 static int take(magma_args *a, magma_opt o, int argc, char **argv, int *i) {
     const magma_opt_def *d = &magma_opts[o];
     magma_optval *v = &a->v[o];
@@ -579,8 +589,8 @@ int magma_args_put(magma_args *a, magma_opt o, const char *text) {
 }
 
 int magma_args_bars(const magma_args *a, magma_opt o) {
-    for (size_t g = 0; g < magma_opt_n_conflicts; g++) {
-        const magma_opt *m = magma_opt_conflicts[g].opt;
+    for (size_t g = 0; g < N_CONFLICTS; g++) {
+        const magma_opt *m = conflicts[g].opt;
         int here = 0, other = 0;
         for (int x = 0; x < 4 && m[x]; x++) {
             if (m[x] == o) here = 1;
@@ -667,20 +677,20 @@ int magma_args_check(const magma_args *a) {
             fprintf(stderr, "%s %s takes no option before the command\n", magma_cmds[c].name, magma_opts[o].name);
             return 2;
         }
-    for (size_t g = 0; g < magma_opt_n_conflicts; g++) {
-        const magma_opt *m = magma_opt_conflicts[g].opt;
+    for (size_t g = 0; g < N_CONFLICTS; g++) {
+        const magma_opt *m = conflicts[g].opt;
         for (int x = 0; x < 4 && m[x]; x++)
             for (int y = x + 1; y < 4 && m[y]; y++)
                 if (a->v[m[x]].set && a->v[m[y]].set) {
                     fprintf(stderr, "%s and %s: one or the other (%s)\n", magma_opts[m[x]].name,
-                            magma_opts[m[y]].name, magma_opt_conflicts[g].why);
+                            magma_opts[m[y]].name, conflicts[g].why);
                     return 2;
                 }
     }
-    for (size_t n = 0; n < magma_opt_n_needs; n++)
-        if (a->v[magma_opt_needs[n].opt].set && !a->v[magma_opt_needs[n].needs].set) {
-            fprintf(stderr, "%s goes with %s\n", magma_opts[magma_opt_needs[n].opt].name,
-                    magma_opts[magma_opt_needs[n].needs].name);
+    for (size_t n = 0; n < N_NEEDS; n++)
+        if (a->v[needs[n].opt].set && !a->v[needs[n].needs].set) {
+            fprintf(stderr, "%s goes with %s\n", magma_opts[needs[n].opt].name,
+                    magma_opts[needs[n].needs].name);
             return 2;
         }
     return 0;
@@ -707,6 +717,14 @@ const char *magma_args_text(const magma_args *a, magma_opt o) {
 }
 
 int magma_args_has(const magma_args *a, magma_opt o) { return a->v[o].set; }
+
+const char *magma_args_drafter(const magma_args *a, const char *gguf, char beside[PATH_MAX]) {
+    const int found = magma_path_beside(gguf, ".dflash", beside);
+    if (magma_args_has(a, MAGMA_OPT_DFLASH)) return magma_args_text(a, MAGMA_OPT_DFLASH);
+    const int none = magma_args_has(a, MAGMA_OPT_NO_DRAFT) || magma_args_has(a, MAGMA_OPT_MTP) ||
+                     magma_args_has(a, MAGMA_OPT_DRAFT);
+    return found && !none ? beside : NULL;
+}
 
 void magma_args_sampling(const magma_args *a, magma_sampling *on, magma_sampling *off) {
     *on = (magma_sampling){.temp = (float)magma_args_num(a, MAGMA_OPT_TEMP),
@@ -812,18 +830,18 @@ void magma_help(FILE *out, int cmd) {
             print_opt_help(out, (magma_opt)o);
         }
     }
-    for (size_t g = 0; g < magma_opt_n_conflicts; g++) {
-        const magma_opt *m = magma_opt_conflicts[g].opt;
+    for (size_t g = 0; g < N_CONFLICTS; g++) {
+        const magma_opt *m = conflicts[g].opt;
         if (!magma_cmd_takes((magma_cmd)cmd, m[0]) || !magma_cmd_takes((magma_cmd)cmd, m[1])) continue;
         fprintf(out, "one of");
         for (int x = 0; x < 4 && m[x]; x++) fprintf(out, " %s", magma_opts[m[x]].name);
-        fprintf(out, " (%s)\n", magma_opt_conflicts[g].why);
+        fprintf(out, " (%s)\n", conflicts[g].why);
     }
 }
 
 magma_opt magma_opt_needed(magma_opt o) {
-    for (size_t k = 0; k < magma_opt_n_needs; k++)
-        if (magma_opt_needs[k].opt == o) return magma_opt_needs[k].needs;
+    for (size_t k = 0; k < N_NEEDS; k++)
+        if (needs[k].opt == o) return needs[k].needs;
     return MAGMA_OPT_NONE;
 }
 
@@ -831,6 +849,16 @@ magma_opt magma_opt_needed(magma_opt o) {
 static int need_met(const magma_args *a, magma_opt o) {
     const magma_opt need = magma_opt_needed(o);
     return need == MAGMA_OPT_NONE || a->v[need].set;
+}
+
+// An option's value as given, else its default, as text; NULL when it has neither. *word is set for
+// a text or a word, which JSON quotes, and not for a number, written in num. Not for a flag.
+static const char *value_text(const magma_opt_def *d, const magma_optval *v, char num[64], int *word) {
+    *word = v->set ? v->word || d->type == MAGMA_T_TEXT : (d->flags & MAGMA_OF_DEFAULT) && d->def_text;
+    if (*word) return v->set ? v->text : d->def_text;
+    if (!v->set && !(d->flags & MAGMA_OF_DEFAULT)) return NULL;
+    format_num(num, 64, d->type, v->set ? v->num : d->def);
+    return num;
 }
 
 void magma_args_print(FILE *out, const magma_args *a) {
@@ -841,56 +869,39 @@ void magma_args_print(FILE *out, const magma_args *a) {
         if (o == MAGMA_OPT_PRINT_SETTINGS || !magma_cmd_takes(a->cmd, (magma_opt)o)) continue;
         const magma_optval *v = &a->v[o];
         char num[64];
-        const char *shown;
-        if (d->type == MAGMA_T_FLAG) {
-            shown = v->set ? "on" : "off";
-        } else if (v->set ? v->word || d->type == MAGMA_T_TEXT : (d->flags & MAGMA_OF_DEFAULT) && d->def_text) {
-            shown = v->set ? v->text : d->def_text;
-        } else if (v->set || (d->flags & MAGMA_OF_DEFAULT)) {
-            format_num(num, sizeof num, d->type, v->set ? v->num : d->def);
-            shown = num;
-        } else {
-            shown = "unset";
-        }
-        fprintf(out, "%s %s\n", d->name, shown);
+        int word;
+        const char *shown = d->type == MAGMA_T_FLAG ? (v->set ? "on" : "off") : value_text(d, v, num, &word);
+        fprintf(out, "%s %s\n", d->name, shown ? shown : "unset");
     }
 }
 
-static int put(magma_bytes *b, const char *s) { return magma_bytes_put(b, s, strlen(s)); }
-
-static int put_string(magma_bytes *b, const char *s) {
-    return put(b, "\"") || magma_json_escape(b, s, strlen(s)) || put(b, "\"");
-}
+static int put_string(magma_bytes *b, const char *s) { return magma_json_quote(b, s, strlen(s)); }
 
 int magma_settings_write(const char *path, const magma_args *a, char *err, size_t err_len) {
     magma_bytes b = {0};
-    int bad = put(&b, "{\n  \"magma\": \"settings\",\n  \"version\": 1,\n  \"command\": ") ||
-              put_string(&b, magma_cmds[a->cmd].name) || put(&b, ",\n  \"args\": [");
-    for (int p = 0; p < a->n_pos && !bad; p++) bad = put(&b, p ? ", " : "") || put_string(&b, a->pos[p]);
-    bad = bad || put(&b, "],\n  \"options\": {");
+    int bad = magma_bytes_puts(&b, "{\n  \"magma\": \"settings\",\n  \"version\": 1,\n  \"command\": ") ||
+              put_string(&b, magma_cmds[a->cmd].name) || magma_bytes_puts(&b, ",\n  \"args\": [");
+    for (int p = 0; p < a->n_pos && !bad; p++) bad = magma_bytes_puts(&b, p ? ", " : "") || put_string(&b, a->pos[p]);
+    bad = bad || magma_bytes_puts(&b, "],\n  \"options\": {");
     int n = 0;
     for (int o = 1; o < MAGMA_OPT_COUNT && !bad; o++) {
         const magma_opt_def *d = &magma_opts[o];
         if (d->state == MAGMA_OPT_DIAGNOSTIC || !magma_cmd_takes(a->cmd, (magma_opt)o)) continue;
         const magma_optval *v = &a->v[o];
-        bad = put(&b, n++ ? ",\n    \"" : "\n    \"") || put(&b, d->name + 2) || put(&b, "\": ");
-        char num[64];
+        bad = magma_bytes_puts(&b, n++ ? ",\n    \"" : "\n    \"") || magma_bytes_puts(&b, d->name + 2) ||
+              magma_bytes_puts(&b, "\": ");
         if (bad) break;
-        // A default whose needed option is unset stays null: read back as given, it would be refused.
         if (d->type == MAGMA_T_FLAG) {
-            bad = put(&b, v->set ? "true" : "false");
-        } else if (!v->set && !need_met(a, (magma_opt)o)) {
-            bad = put(&b, "null");
-        } else if (v->set ? v->word || d->type == MAGMA_T_TEXT : (d->flags & MAGMA_OF_DEFAULT) && d->def_text) {
-            bad = put_string(&b, v->set ? v->text : d->def_text);
-        } else if (v->set || (d->flags & MAGMA_OF_DEFAULT)) {
-            format_num(num, sizeof num, d->type, v->set ? v->num : d->def);
-            bad = put(&b, num);
-        } else {
-            bad = put(&b, "null");
+            bad = magma_bytes_puts(&b, v->set ? "true" : "false");
+            continue;
         }
+        // A default whose needed option is unset stays null: read back as given, it would be refused.
+        char num[64];
+        int word = 0;
+        const char *t = v->set || need_met(a, (magma_opt)o) ? value_text(d, v, num, &word) : NULL;
+        bad = word ? put_string(&b, t) : magma_bytes_puts(&b, t ? t : "null");
     }
-    bad = bad || put(&b, n ? "\n  }\n}\n" : "}\n}\n");
+    bad = bad || magma_bytes_puts(&b, n ? "\n  }\n}\n" : "}\n}\n");
     if (bad) magma_errf(err, err_len, "out of memory");
     const int rc = bad ? -1 : magma_file_replace(path, b.p, b.n, err, err_len);
     free(b.p);
@@ -909,10 +920,10 @@ int magma_opt_to_json(magma_bytes *b, magma_opt o, const char *text) {
     const magma_opt_def *d = &magma_opts[o];
     magma_optval v;
     char num[64];
-    if (d->type == MAGMA_T_FLAG) return put(b, "true");
+    if (d->type == MAGMA_T_FLAG) return magma_bytes_puts(b, "true");
     if (!parse_value(o, text, &v) || v.word || d->type == MAGMA_T_TEXT) return put_string(b, text);
     format_num(num, sizeof num, d->type, v.num);
-    return put(b, num);
+    return magma_bytes_puts(b, num);
 }
 
 static int push(char ***v, int *n, const char *s) {

@@ -59,6 +59,7 @@
 #include "states.h"
 #include "syscheck.h"
 #include "paths.h"
+#include "sys.h"
 #include "tokenizer.h"
 #include "unicode.h"
 #include "version.h"
@@ -1206,7 +1207,7 @@ static int test_cache_split(void) {
         // capped. So 10 and 4, nothing moved; 5 slots asked of a class of 4 refused.
         memcpy(c.uses, uses, sizeof uses);
         ok = magma_cache_split_within(&c, uses, 520, NU, slots) == 0 && slots[0] == 10 && slots[1] == 4 &&
-             magma_cache_split_within(&c, uses, 520, 5, slots) == -1 && magma_cache_shrink(&c, 520, NU, moves) == 0 &&
+             magma_cache_split_within(&c, uses, 520, 5, slots) == -1 && magma_cache_split_within(&c, uses, 520, NU, slots) == 0 && magma_cache_apply(&c, slots, moves) == 0 &&
              c.cls[0].n_slot == 10 && c.cls[1].n_slot == 4;
     }
     failed |= report(ok, "expert cache: a shrink by the counts gives no class more slots than it has");
@@ -1218,13 +1219,14 @@ static int test_cache_split(void) {
     }
     failed |= report(ok, "expert cache: a resize at the same budget follows the counts");
     if (ok) {
-        // An area's return from the 8 and 6 slots: back to 12 and 6 whatever the
-        // counts; a class asked to lose a slot is refused, changing nothing.
-        const uint32_t less[2] = {7, 6}, back[2] = {12, 6};
-        ok = magma_cache_grow(&c, less) == -1 && c.cls[0].n_slot == 8 && c.cls[1].n_slot == 6 &&
-             magma_cache_grow(&c, back) == 0 && c.cls[0].n_slot == 12 && c.cls[1].n_slot == 6;
+        // An area's return from the 8 and 6 slots: back to 12 and 6 whatever the counts. Slots for
+        // every expert, more than a class has or fewer than a step's are refused, changing nothing.
+        const uint32_t back[2] = {12, 6}, every[2] = {24, 8}, over[2] = {12, 9}, under[2] = {NU - 1, 6};
+        ok = magma_cache_apply(&c, every, moves) == MAGMA_CACHE_BAD && magma_cache_apply(&c, over, moves) == MAGMA_CACHE_BAD &&
+             magma_cache_apply(&c, under, moves) == MAGMA_CACHE_BAD && c.cls[0].n_slot == 8 && c.cls[1].n_slot == 6 &&
+             magma_cache_apply(&c, back, moves) == 0 && c.cls[0].n_slot == 12 && c.cls[1].n_slot == 6;
     }
-    failed |= report(ok, "expert cache: a grow gives every class back its slots and takes none");
+    failed |= report(ok, "expert cache: every class takes back the slots it had, and slots out of range are refused");
     magma_cache_free(&c);
     return failed;
 }
@@ -2125,12 +2127,6 @@ static int test_commit_wait(void) {
     for (int i = 0; i < 4; i++) magma_buf_free(bufs[i]);
     magma_gpu_close(gpu);
     return failed;
-}
-
-static double now(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
 // b's contents for pause k of test_pause: the dispatch before pause k reads pattern k, the one
@@ -4767,6 +4763,50 @@ static int test_json_escape(void) {
     return report(same && back && seen > 2900, "json: text escaped as character by character, and read back the same");
 }
 
+// The files found beside a model, and the drafter a command line gives: its own, the one beside the model, none.
+static int test_beside(void) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[900], gguf[1000], file[PATH_MAX], beside[PATH_MAX], deep[PATH_MAX + 8];
+    snprintf(dir, sizeof dir, "%s/magma-beside-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) return report(0, "beside: a temporary directory");
+    snprintf(gguf, sizeof gguf, "%s/m.gguf", dir);
+    snprintf(file, sizeof file, "%s.dflash", gguf);
+    memset(deep, 'a', sizeof deep);
+    deep[PATH_MAX - 7] = '\0';  // with .dflash and the 0 after it, one byte past PATH_MAX
+    int names = strcmp(magma_path_base(gguf), "m.gguf") == 0 && strcmp(magma_path_base("m"), "m") == 0 &&
+                strcmp(magma_path_base("/m/"), "") == 0 && !magma_path_beside(gguf, ".dflash", beside) &&
+                strcmp(beside, file) == 0 && !magma_path_beside(gguf, ".dflash", NULL) &&
+                !magma_path_beside(deep, ".dflash", beside) && !*beside && magma_file_size(file) == 0 &&
+                magma_file_size(dir) == 0;
+    // Per command line: the drafter with none beside the model, and with one (b: that one).
+    static const struct { const char *opt[2], *alone, *with; } v[] = {
+        {{NULL, NULL}, NULL, "b"}, {{"--dflash", "/d"}, "/d", "/d"}, {{"--no-draft", NULL}, NULL, NULL},
+        {{"--mtp", NULL}, NULL, NULL}, {{"--draft", "4"}, NULL, NULL}, {{"--exact", NULL}, NULL, "b"}};
+    int chosen = 1;
+    for (int there = 0; there < 2; there++) {
+        if (there) {
+            FILE *f = fopen(file, "w");
+            names = names && f && fputs("abc", f) >= 0 && fclose(f) == 0 && magma_file_size(file) == 3 &&
+                    magma_path_beside(gguf, ".dflash", NULL) && !magma_path_beside(gguf, ".ahead", NULL);
+        }
+        for (size_t k = 0; k < sizeof v / sizeof *v; k++) {
+            char *argv[8] = {"magma", "generate", gguf, "8", "/ids"};
+            int argc = 5;
+            for (int o = 0; o < 2 && v[k].opt[o]; o++) argv[argc++] = (char *)v[k].opt[o];
+            magma_args a;
+            const int parsed = magma_args_parse(argc, argv, &a) == 0;
+            const char *got = parsed ? magma_args_drafter(&a, gguf, beside) : NULL, *want = there ? v[k].with : v[k].alone;
+            if (want && !strcmp(want, "b")) want = file;
+            chosen = chosen && parsed && !got == !want && (!got || strcmp(got, want) == 0);
+            magma_args_free(&a);
+        }
+    }
+    unlink(file);
+    rmdir(dir);
+    return report(names, "beside: a file named as the model with a suffix, a path too long for one, sizes of files only") |
+           report(chosen, "beside: the drafter given, else the one beside the model unless another draft or none is asked");
+}
+
 // The settings file: every option of serve written and read back into the same command line.
 static int test_settings(void) {
     const char *tmp = getenv("TMPDIR");
@@ -4817,11 +4857,8 @@ static int test_settings(void) {
 
 // Whether two options set in a exclude each other.
 static int args_clash(const magma_args *a) {
-    for (size_t g = 0; g < magma_opt_n_conflicts; g++) {
-        int set = 0;
-        for (int x = 0; x < 4 && magma_opt_conflicts[g].opt[x]; x++) set += a->v[magma_opt_conflicts[g].opt[x]].set;
-        if (set > 1) return 1;
-    }
+    for (int o = 1; o < MAGMA_OPT_COUNT; o++)
+        if (a->v[o].set && magma_args_bars(a, (magma_opt)o)) return 1;
     return 0;
 }
 
@@ -5593,10 +5630,8 @@ static int test_penalties(void) {
         const uint32_t top = set[k].smp.temp <= 0 ? 1 : set[k].smp.top_k > 0 ? (uint32_t)set[k].smp.top_k : 0;
         const int screened = magma_pen_top(&p, top) != 0;
         memset(count, 0, sizeof count);
-        for (uint32_t i = 0; i < TOKENS; i++) {
-            text[i] = magma_mt_next(&g) % 150;
-            magma_pen_add(&p, text, i + 1);
-        }
+        for (uint32_t i = 0; i < TOKENS; i++) text[i] = magma_mt_next(&g) % 150;
+        magma_pen_start(&p, text, TOKENS);
         for (uint32_t n = TOKENS; n < TOKENS + STEPS; n++) {
             for (uint32_t i = 0; i < VOCAB; i++) {
                 const uint32_t r = magma_mt_next(&g);
@@ -7228,6 +7263,7 @@ int magma_selftest(void) {
     failed |= test_ask();
     failed |= test_models();
     failed |= test_json_escape();
+    failed |= test_beside();
     failed |= test_settings();
     failed |= test_server_carry();
     failed |= test_check();

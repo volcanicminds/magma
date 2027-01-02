@@ -2,7 +2,17 @@
 // runs from any folder, and the user's files (hardware profile, models, what is made for them) from
 // one folder, ~/.magma or the environment's MAGMA_HOME.
 #pragma once
+#include <limits.h>
 #include <stddef.h>
+
+// This program's path as it was started, links not followed; "" when it is longer than PATH_MAX. Never NULL.
+const char *magma_program(void);
+
+// path without its folders.
+const char *magma_path_base(const char *path);
+// Whether a file sits beside the model, named as it with suffix added (".dflash", ".ahead"). That name is
+// put in out when out is not NULL, whether or not the file is there; "" when it is too long.
+int magma_path_beside(const char *gguf, const char *suffix, char out[PATH_MAX]);
 
 // The kernels' folder: "../kernels" from the executable's folder in a build tree (engine/build/magma),
 // "../share/magma/kernels" in an install (bin/magma, links followed). With neither there the

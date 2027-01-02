@@ -56,10 +56,6 @@ void magma_benchmark_title(const magma_benchmark_facts *f, char out[256]);
 // and the options' numbers: no path, user or machine name. 0, or -1 when out of memory.
 int magma_benchmark_report(magma_bytes *b, const magma_benchmark_facts *f);
 
-// The address of a new issue of magma's public repository (MAGMA_REPO) with its title and text already written, for a
-// browser. 0, or -1 when out of memory.
-int magma_benchmark_url(magma_bytes *b, const char *title, const char *text, size_t len);
-
 // Asks whether to publish the report, kept at path, and calls publish(ctx, title, url, path, io->out) only
 // when the answer is ok, y or yes: a no, an empty line, any other word and the end of the input send
 // nothing. The question says the report becomes public under the user's GitHub name. 1 when publish was

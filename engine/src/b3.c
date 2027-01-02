@@ -8,7 +8,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "fileio.h"
 #include "gguf.h"
+#include "sys.h"
 
 // Where the experts held sit: each layer's count, then its parts, each from a page of its own as the file's tensors do.
 typedef struct {
@@ -70,7 +72,6 @@ static b3_layout layout(const magma_model *m, uint32_t n) {
         if (all_under(m, mid) <= n) lo = mid;
         else hi = mid - 1;
     }
-    const uint64_t page = (uint64_t)getpagesize();
     b3_layout l = {0};
     for (uint32_t il = 0; il < m->hp.n_layer; il++) {
         uint32_t has;
@@ -78,7 +79,7 @@ static b3_layout layout(const magma_model *m, uint32_t n) {
         l.n[il] = under(list, has, lo);
         for (int p = 0; p < MAGMA_B3_POOLS && l.n[il]; p++) {
             l.at[il][p] = l.bytes;
-            l.bytes += (l.n[il] * slice(m, il, p) + page - 1) / page * page;
+            l.bytes += page_up(l.n[il] * slice(m, il, p));
         }
     }
     return l;
@@ -188,15 +189,11 @@ int magma_b3_load(magma_b3 *b, char *err, size_t err_len) {
         for (int p = 0; p < MAGMA_B3_POOLS && b->l.n[il]; p++) {
             const uint64_t len = b->l.n[il] * slice(m, il, p),
                            off = m->gguf.data_start + m->layers[il].b3[MAGMA_B3_GATE + p]->offset;
-            for (uint64_t done = 0; done < len;) {
-                const ssize_t got = pread(m->gguf.fd, (uint8_t *)base + b->l.at[il][p] + done, len - done, (off_t)(off + done));
-                if (got < 0 && errno == EINTR) continue;
-                if (got <= 0) {
-                    magma_errf(err, err_len, "blk.%u: reading its experts at 3 bits: %s", il,
-                             got < 0 ? strerror(errno) : "the file ends before them");
-                    goto fail;
-                }
-                done += (uint64_t)got;
+            const int e = magma_read_all(m->gguf.fd, (uint8_t *)base + b->l.at[il][p], len, off);
+            if (e) {
+                magma_errf(err, err_len, "blk.%u: reading its experts at 3 bits: %s", il,
+                         e == EIO ? "the disk failed or the file ends before them" : strerror(e));
+                goto fail;
             }
         }
     if (!(b->buf = magma_buf_wrap(b->gpu, base, b->l.bytes))) {

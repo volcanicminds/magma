@@ -3,6 +3,7 @@
 // removed in one place. engine/check_opts.sh fails when code outside opts.c compares an argument
 // with an option's name.
 #pragma once
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -199,21 +200,6 @@ typedef struct {
 
 extern const magma_opt_def magma_opts[MAGMA_OPT_COUNT];
 
-// The options that cannot go together: each group's members are pairwise exclusive.
-typedef struct {
-    magma_opt opt[4];  // zero-terminated
-    const char *why;
-} magma_opt_conflict;
-extern const magma_opt_conflict magma_opt_conflicts[];
-extern const size_t magma_opt_n_conflicts;
-
-// An option that needs another one given.
-typedef struct {
-    magma_opt opt, needs;
-} magma_opt_need;
-extern const magma_opt_need magma_opt_needs[];
-extern const size_t magma_opt_n_needs;
-
 // The most depths magma speed times, and budgets magma cachesim replays.
 #define MAGMA_SPEED_DEPTHS 8
 #define MAGMA_CACHESIM_BUDGETS 16
@@ -267,6 +253,11 @@ int magma_args_bars(const magma_args *a, magma_opt o);
 double magma_args_num(const magma_args *a, magma_opt o);
 const char *magma_args_text(const magma_args *a, magma_opt o);
 int magma_args_has(const magma_args *a, magma_opt o);
+// The DFlash 2 drafter the options give for the model: --dflash's file, else the one beside the model
+// (magma_path_beside's .dflash, a link to the drafter does) unless --no-draft or another draft (--mtp,
+// --draft) is asked; NULL for none. beside gets the name looked for beside the model and may be what
+// returns.
+const char *magma_args_drafter(const magma_args *a, const char *gguf, char beside[PATH_MAX]);
 // Whether the command takes option o (before it or among its arguments).
 int magma_cmd_takes(magma_cmd c, magma_opt o);
 // The option o needs given with it, MAGMA_OPT_NONE for none.

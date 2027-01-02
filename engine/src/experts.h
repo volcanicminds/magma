@@ -4,7 +4,7 @@
 // the slot table the gathered product reads
 // (magma_k_matvec_id). The pools are filled from the file with uncached reads (F_NOCACHE), so the
 // file's pages do not take the same memory a second time: all at once when the cache holds every
-// expert, else expert by expert as the forward routes to them (magma_experts_load).
+// expert, else expert by expert as the forward routes to them (magma_experts_step).
 #ifndef MAGMA_EXPERTS_H
 #define MAGMA_EXPERTS_H
 
@@ -14,10 +14,6 @@
 #include "model.h"
 
 typedef struct magma_experts magma_experts;
-
-// The size of each read that fills a cache holding every expert; the hardware profile measures
-// reads of this size to choose how many threads make them.
-#define MAGMA_FILL_CHUNK ((uint64_t)8 << 20)
 
 // An uncached read (F_NOCACHE) goes straight from the SSD to the caller's memory only when its
 // file offset and its length are on the device's block grid; off it, the kernel sends the whole
@@ -41,7 +37,7 @@ int magma_read_aligned(int fd, uint8_t *dst, uint64_t len, uint64_t off, uint8_t
 
 // A cache of `budget` bytes of experts; at or above their total it holds every expert, all read
 // here on fill_threads threads (1 to MAGMA_PROFILE_MAX_THREADS); below, it starts empty and
-// magma_experts_load reads the experts as they are routed to. m must be opened from
+// magma_experts_read reads the experts as they are routed to. m must be opened from
 // a file (magma_model_open) and outlive the cache. n_b3 above 0 also holds the n_b3 best of the
 // experts the file keeps at 3 bits (b3.h), in memory past the budget: their slot table entries are
 // below -1, so the cache never reads or evicts them. NULL with the reason in err.
@@ -65,17 +61,14 @@ int magma_experts_b3(const magma_experts *x, uint32_t il, magma_arg pool[MAGMA_B
 // The reads magma_experts_new made: bytes and seconds.
 void magma_experts_fill_stats(const magma_experts *x, uint64_t *bytes, double *seconds);
 
-// One step of layer il (magma_cache_step): the ids[0..n) not cached take slots, evicting the least
-// recently used, and their three projections are read from the file into them, in parallel and
-// uncached, before the slot table points at them. No GPU work may read the slots meanwhile; the
-// slots evicted belong to experts the step does not name. Returns the number of experts read, or
-// -1 with the reason in err; after a failed read the slot table may point at a slot not read, so
-// every later call is refused.
-int magma_experts_load(magma_experts *x, uint32_t il, const int32_t *ids, uint32_t n, char *err, size_t err_len);
-// magma_experts_load's two halves, for a caller with work to start between them: the step names the
-// misses (room for n) and points the slot table at their slots, not read yet, and returns their count
-// or -1; the read fills them, 0 or -1. Between the two nothing may read a miss's slot, on the GPU
-// either; the slots of the step's other experts stay as they were.
+// One step of layer il (magma_cache_step) in two halves, for a caller with work to start between
+// them. The step gives the ids[0..n) not cached slots, evicting the least recently used experts it
+// does not name: it lists these misses (room for n) and points the slot table at their slots, not
+// read yet, and returns their count, or -1 with the reason in err. The read fills them from the
+// file, the three projections of each, in parallel and uncached: 0, or -1 with the reason in err, and
+// then every later call is refused, as the slot table points at a slot not read. Between the two
+// nothing may read a miss's slot, on the GPU either; the slots of the step's other experts stay as
+// they were.
 int magma_experts_step(magma_experts *x, uint32_t il, const int32_t *ids, uint32_t n, magma_cache_miss *miss, char *err,
                        size_t err_len);
 int magma_experts_read(magma_experts *x, uint32_t il, const magma_cache_miss *miss, uint32_t n_miss, char *err,
@@ -83,9 +76,9 @@ int magma_experts_read(magma_experts *x, uint32_t il, const magma_cache_miss *mi
 // Reads ahead the experts of a guess of layer il's next step (magma_cache_prefetch), at most max_new
 // of them, while the GPU may read layer keep_il's step keep, whose slots are left alone, as are the
 // slots of every other expert the GPU could read: the caller makes sure no other layer runs
-// meanwhile. The next magma_experts_load of layer il counts the guessed experts it uses. Returns
+// meanwhile. The next magma_experts_step of layer il counts the guessed experts it uses. Returns
 // the number read, or -1 with the reason in err; a failed read refuses every later call, as in
-// magma_experts_load.
+// magma_experts_read.
 int magma_experts_prefetch(magma_experts *x, uint32_t il, const int32_t *ids, uint32_t n, uint32_t max_new,
                          uint32_t keep_il, const int32_t *keep, uint32_t n_keep, char *err, size_t err_len);
 
@@ -115,7 +108,7 @@ int magma_experts_prefetch(magma_experts *x, uint32_t il, const int32_t *ids, ui
 // MAGMA_EXPERTS_LEND slots more each, as many as every class can lend, all its slots if need be;
 // nothing when they have grown already or the model needs no more. magma_experts_return gives the slots
 // back to the cache, free, and does nothing when none are lent. Both do nothing with a cache that
-// holds every expert. Between the two magma_experts_load and magma_experts_prefetch are refused. 0,
+// holds every expert. Between the two magma_experts_step and magma_experts_prefetch are refused. 0,
 // or -1 with the reason in err.
 int magma_experts_lend(magma_experts *x, int more, char *err, size_t err_len);
 // A batched prompt borrows an area of at least bytes for its scratch and,
@@ -154,13 +147,13 @@ int magma_experts_resize(magma_experts *x, uint64_t budget, char *err, size_t er
 void magma_experts_resize_range(const magma_experts *x, uint64_t *least, uint64_t *most);
 // The warm window of magma serve. magma_experts_hold with on locks the pools in
 // memory (mlock), so the system neither compresses nor swaps them between requests, until
-// magma_experts_hold with 0 or magma_experts_rest; magma_experts_resize keeps a held cache held.
+// magma_experts_hold with 0, magma_experts_rest or a magma_experts_resize that changes the pools.
 // Returns the bytes locked (0 when unlocking or with nothing to lock), or -1 with the reason in err
 // and nothing locked: the caller goes on without the lock. magma_experts_rest empties the cache, the
 // use counts kept, and maps its pools afresh, so they are no memory until written again and nothing
 // of them reaches the swap; no GPU work may run during it. It returns the bytes given back, 0 with a
 // cache that holds every expert or slots lent, -1 with the reason in err (a failed rest refuses every
-// later call, as in magma_experts_load). A rested cache refuses the lock until magma_experts_wake,
+// later call, as in magma_experts_read). A rested cache refuses the lock until magma_experts_wake,
 // which reads nothing of the cache: the next prompt's misses fill the slots, and locking them before
 // Metal has wired them for a run costs about 0.45 s a GB against 0.04 after. The experts at 3 bits
 // are locked and given back with the cache, and the wake reads them again.
@@ -177,7 +170,7 @@ int magma_experts_wake(magma_experts *x, char *err, size_t err_len);
 // halved, so each start weighs its predecessors half. No GPU work may run meanwhile; the load
 // statistics leave the warm out. Returns the experts read, their bytes in *bytes, 0 with a cache
 // that holds every expert, or -1 with the reason in err (a failed read refuses every later call,
-// as in magma_experts_load).
+// as in magma_experts_read).
 int64_t magma_experts_warm(magma_experts *x, const uint32_t *uses, int (*stop)(void *ctx), void *ctx, uint64_t *bytes,
                            char *err, size_t err_len);
 // A start with no use profile: each class's free slots, but the ones a prompt borrows for its
@@ -193,7 +186,7 @@ int64_t magma_experts_fill(magma_experts *x, int (*stop)(void *ctx), void *ctx, 
 // while any are left and are read into them; the rest go to rest (room for n), their count to
 // *n_rest, for magma_experts_stage. No GPU work may read the layer's slots meanwhile. Returns the
 // number of experts read, or -1 with the reason in err; a failed read refuses every later call, as
-// in magma_experts_load.
+// in magma_experts_read.
 int magma_experts_admit(magma_experts *x, uint32_t il, const int32_t *ids, uint32_t n, int32_t *rest, uint32_t *n_rest,
                       char *err, size_t err_len);
 // Layer il of a batched prompt's last group, after its magma_experts_admit (magma_cache_take):
@@ -210,8 +203,8 @@ int magma_experts_take(magma_experts *x, uint32_t il, const uint32_t *routes, co
 // holds every expert; the slots a set has now, 0 until magma_experts_lend and after
 // magma_experts_return; and the slots of its pools a gathered product may address, the cache's and
 // every set's, the same number whether slots are lent or not.
-uint32_t magma_experts_stage_slots(const magma_experts *x, uint32_t il);
-uint32_t magma_experts_set_slots(const magma_experts *x, uint32_t il);
+uint32_t magma_experts_stage_slots(const magma_experts *x);
+uint32_t magma_experts_set_slots(const magma_experts *x);
 uint32_t magma_experts_pool_slots(const magma_experts *x, uint32_t il);
 // Reads n distinct experts of layer il that the cache lacks into staging set set's slots 0 to
 // n - 1, and points the set's table at them and every other expert at -1. Past
@@ -234,7 +227,7 @@ uint32_t magma_experts_stage_join(magma_experts *x, uint32_t il, uint32_t set, i
 // Set's staging table, n_expert int32: a slot table for the experts magma_experts_stage read into
 // the set last, with the cached ones after magma_experts_stage_join.
 magma_arg magma_experts_stage_table(const magma_experts *x, uint32_t set);
-// What magma_experts_load did since the cache was made: steps, the steps that read (each a wait of
+// What magma_experts_step and magma_experts_read did since the cache was made: steps, the steps that read (each a wait of
 // the GPU on the SSD), experts and bytes read, seconds spent in the reads; magma_experts_admit's and
 // magma_experts_stage's reads count among experts, bytes and seconds too. rounds and staged count
 // magma_experts_stage's calls without ahead and the experts they read; staged_ahead the experts read
