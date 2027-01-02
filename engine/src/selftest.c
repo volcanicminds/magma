@@ -2474,6 +2474,104 @@ static int test_causal_mask(void) {
     return failed;
 }
 
+// magma_k_flash_attn_causal bit for bit against magma_k_causal_mask then magma_k_flash_attn, which finds
+// the block flags in the mask: the outputs, and for the matrix kernel the flags, every mask cell it
+// reads, and no cell written before the first query's block in the whole groups of rows. Query counts on
+// both sides of the matrix kernel's least and of its groups of 8, positions inside, at the end and at the
+// start of a block of 64; flags of all three kinds seen.
+static int test_flash_causal(void) {
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
+    if (!gpu) {
+        printf("FAIL flash attention's causal mask gpu: %s\n", err);
+        return 1;
+    }
+    enum { HD = 256, NH = 2, ROWS = OP_FLASH_ATTN_EXT_NQPSG, CELLS = OP_FLASH_ATTN_EXT_NCPSG };
+    const struct {
+        uint32_t pos, n_q, n_kv;
+        int mat;
+    } cases[] = {{0, 20, 64, 1},   {0, 200, 256, 1},   {63, 24, 128, 1}, {64, 32, 128, 1},
+                 {700, 75, 832, 1}, {1000, 24, 1024, 1}, {5, 19, 32, 0},   {7, 1, 32, 0}};
+    const uint16_t guard = 0x1234;
+    uint64_t seen[3] = {0};
+    int failed = 0;
+    for (size_t c = 0; !failed && c < sizeof cases / sizeof cases[0]; c++) {
+        const uint32_t pos = cases[c].pos, n_q = cases[c].n_q, n_kv = cases[c].n_kv;
+        const uint64_t cells = (uint64_t)n_q * n_kv, n_y = (uint64_t)n_q * NH * HD, kv_n = (uint64_t)n_kv * HD;
+        const uint64_t tmp_len = magma_k_flash_attn_tmp_bytes(n_q, NH);
+        magma_buf *qb = magma_buf_new(gpu, n_y * sizeof(float)), *kb = magma_buf_new(gpu, 2 * kv_n * sizeof(uint16_t));
+        magma_buf *mb[2], *tb[2], *yb[2];
+        int ok = qb && kb;
+        for (int i = 0; i < 2; i++) {
+            mb[i] = magma_buf_new(gpu, cells * sizeof(uint16_t));
+            tb[i] = magma_buf_new(gpu, tmp_len);
+            yb[i] = magma_buf_new(gpu, n_y * sizeof(float));
+            ok = ok && mb[i] && tb[i] && yb[i];
+        }
+        if (!ok) {
+            printf("FAIL flash attention's causal mask: out of memory\n");
+            failed = 1;
+        } else {
+            float *q = magma_buf_ptr(qb);
+            _Float16 *kv = magma_buf_ptr(kb);
+            uint32_t r = 1;
+            for (uint64_t i = 0; i < n_y; i++) q[i] = (float)((r = r * 1664525u + 1013904223u) >> 16) / 65536.0f - 0.5f;
+            for (uint64_t i = 0; i < 2 * kv_n; i++)
+                kv[i] = (_Float16)((float)((r = r * 1664525u + 1013904223u) >> 16) / 65536.0f - 0.5f);
+            uint16_t *got = magma_buf_ptr(mb[1]);
+            const uint16_t *want = magma_buf_ptr(mb[0]);
+            for (uint64_t i = 0; i < cells; i++) got[i] = guard;
+            const magma_arg qa = {qb, 0}, k = {kb, 0}, v = {kb, kv_n * sizeof(uint16_t)};
+            magma_batch *b = magma_batch_begin(gpu);
+            int rc = !b ||
+                     magma_k_causal_mask(b, pos, n_q, n_kv, (magma_arg){mb[0], 0}, err, sizeof err) ||
+                     magma_k_flash_attn(b, HD, NH, 1, HD, n_q, n_kv, 0.0625f, qa, k, v, (magma_arg){mb[0], 0},
+                                        (magma_arg){tb[0], 0}, (magma_arg){yb[0], 0}, err, sizeof err) ||
+                     magma_k_flash_attn_causal(b, HD, NH, 1, HD, n_q, pos, n_kv, 0.0625f, qa, k, v,
+                                               (magma_arg){mb[1], 0}, (magma_arg){tb[1], 0}, (magma_arg){yb[1], 0}, err,
+                                               sizeof err);
+            if (b && magma_batch_end(b, err, sizeof err) != 0) rc = 1;
+            if (rc) {
+                printf("FAIL flash attention's causal mask, %u queries at %u: %s\n", n_q, pos, err);
+                failed = 1;
+            }
+            uint64_t d_y = 0, d_blk = 0, d_cell = 0, early = 0;
+            const uint32_t *ya = magma_buf_ptr(yb[0]), *yc = magma_buf_ptr(yb[1]);
+            for (uint64_t i = 0; i < n_y; i++) d_y += ya[i] != yc[i];
+            const char *fa = magma_buf_ptr(tb[0]), *fc = magma_buf_ptr(tb[1]);
+            for (uint64_t i = 0; i < cells; i++) {
+                const uint32_t t = (uint32_t)(i / n_kv), j = (uint32_t)(i % n_kv);
+                const uint64_t blk = (uint64_t)(t / ROWS) * (n_kv / CELLS) + j / CELLS;
+                if (cases[c].mat && t % ROWS == 0 && j % CELLS == 0) {
+                    d_blk += fa[blk] != fc[blk];
+                    if (fa[blk] >= 0 && fa[blk] <= 2) seen[(int)fa[blk]]++;
+                }
+                if (!cases[c].mat || fa[blk] == 1) d_cell += got[i] != want[i];
+                else if (t < n_q / ROWS * ROWS && j < pos / CELLS * CELLS) early += got[i] != guard;
+            }
+            if (!failed && (d_y || d_blk || d_cell || early)) {
+                printf("FAIL flash attention's causal mask, %u queries at %u over %u cells: %llu outputs, %llu flags and "
+                       "%llu cells read differ, %llu cells written that no block reads\n",
+                       n_q, pos, n_kv, (unsigned long long)d_y, (unsigned long long)d_blk, (unsigned long long)d_cell,
+                       (unsigned long long)early);
+                failed = 1;
+            }
+        }
+        magma_buf_free(qb);
+        magma_buf_free(kb);
+        for (int i = 0; i < 2; i++) {
+            magma_buf_free(mb[i]);
+            magma_buf_free(tb[i]);
+            magma_buf_free(yb[i]);
+        }
+    }
+    if (!failed)
+        failed = report(seen[0] && seen[1] && seen[2],
+                        "flash attention's causal mask and block flags from the positions: the mask pass's, 8 shapes");
+    magma_gpu_close(gpu);
+    return failed;
+}
+
 // magma_k_ple_conv against the convolution written out in doubles on the CPU, in batches shorter than its
 // history, as long and longer: each residual within 1e-6 of the sizes of its terms, the state left the last
 // inputs bit for bit, and the batch the one-token calls bit for bit. With the taps read one position off the
@@ -7401,6 +7499,7 @@ int magma_selftest(void) {
     failed |= test_pause();
     failed |= test_argmax();
     failed |= test_causal_mask();
+    failed |= test_flash_causal();
     failed |= test_ple_conv();
     failed |= test_rms_norm_gate();
     failed |= test_conv_l2();

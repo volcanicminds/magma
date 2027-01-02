@@ -1391,17 +1391,29 @@ static inline uint qsa_key(float x) {
 
 // causal_mask: the causal attention masks of a batch's tokens, token t at pos + t, rows n_kv halves
 // apart (a multiple of 4): cell j 0 up to the token's position, -MAXHALF past it. Thread (i, t)
-// writes cells 4i to 4i + 3 of row t.
+// writes row t's cells from + 4i to from + 4i + 3.
 kernel void causal_mask(
         constant magma_kargs_causal_mask & args,
         device half4 * mask,
         uint2 i [[thread_position_in_grid]]) {
-    const int n4 = args.n_kv/4;
-    if ((int) i.x >= n4) return;
-    const int last = args.pos + (int) i.y, j = 4*(int) i.x;
+    const int last = args.pos + (int) i.y, j = args.from + 4*(int) i.x;
     half4 v;
     for (int c = 0; c < 4; ++c) v[c] = j + c <= last ? (half) 0.0f : (half) -65504.0f;
-    mask[(uint64_t) i.y*n4 + i.x] = v;
+    mask[((uint64_t) i.y*args.n_kv + j)/4] = v;
+}
+
+// causal_blk: what kernel_flash_attn_ext_blk finds in causal_mask's whole rows, from the positions
+// alone: a block of OP_FLASH_ATTN_EXT_NQPSG rows by OP_FLASH_ATTN_EXT_NCPSG cells all hidden (0), all
+// visible (2), or mixed or of fewer rows (1).
+kernel void causal_blk(
+        constant magma_kargs_causal_blk & args,
+        device char * blk,
+        uint2 i [[thread_position_in_grid]]) {
+    const int row = OP_FLASH_ATTN_EXT_NQPSG*(int) i.y, cell = OP_FLASH_ATTN_EXT_NCPSG*(int) i.x;
+    const int first = args.pos + row, last = first + OP_FLASH_ATTN_EXT_NQPSG - 1;
+    blk[i.y*args.n_blk + i.x] = row + OP_FLASH_ATTN_EXT_NQPSG > args.n_tok ? 1
+        : cell + OP_FLASH_ATTN_EXT_NCPSG - 1 <= first ? 2
+        : cell > last ? 0 : 1;
 }
 
 // One digit of qsa_list's radix select, its keys counted in histo: the buckets' totals, then the

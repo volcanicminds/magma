@@ -4461,9 +4461,9 @@ static int prompt_attention(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t 
         const magma_arg q_c = {qfull.buf, qfull.offset + (uint64_t)row * nh * 2 * hd * sizeof(float)},
                       attn_c = {attn.buf, attn.offset + (uint64_t)row * nh * hd * sizeof(float)};
         const magma_arg none = {NULL, 0};  // sparse queries read their index lists alone, no mask
-        rc = !sp ? magma_k_causal_mask(b, at, rows, kv, mask, err, err_len) || dense_rows_held(f, A, kv, err, err_len) ||
-                           magma_k_flash_attn(b, hd, nh, nkv, 2 * hd, rows, kv, scale, q_c, A->kcache, A->vcache, mask,
-                                              tmp, attn_c, err, err_len)
+        rc = !sp ? dense_rows_held(f, A, kv, err, err_len) ||
+                           magma_k_flash_attn_causal(b, hd, nh, nkv, 2 * hd, rows, at, kv, scale, q_c, A->kcache,
+                                                     A->vcache, mask, tmp, attn_c, err, err_len)
                      : index_select(f, b, il, row, at, rows, err, err_len) ||
                            segment(f, b, MAGMA_SEG_INDEXER, 1, err, err_len) ||
                            (A->q8 ? magma_k_flash_attn_sparse_q8(b, hd, nh, nkv, 2 * hd, rows, kv, f->n_sel, scale, q_c,

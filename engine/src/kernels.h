@@ -356,6 +356,13 @@ uint64_t magma_k_flash_attn_blk_bytes(uint32_t n_q, uint32_t n_kv);
 int magma_k_flash_attn(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n_head_kv, uint32_t q_stride,
                      uint32_t n_q, uint32_t n_kv, float scale, magma_arg q, magma_arg k, magma_arg v, magma_arg mask,
                      magma_arg tmp, magma_arg y, char *err, size_t err_len);
+// magma_k_flash_attn of queries at positions pos on, each seeing the cells up to its own: the mask, room
+// for [n_q][n_kv] halves, is written here. y is bit for bit what magma_k_causal_mask and that call give;
+// from 20 queries up of whole groups of 8 only the cells from the block of 64 of pos on are written,
+// the ones the kernel reads, and the block flags come from the positions.
+int magma_k_flash_attn_causal(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n_head_kv, uint32_t q_stride,
+                              uint32_t n_q, uint32_t pos, uint32_t n_kv, float scale, magma_arg q, magma_arg k, magma_arg v,
+                              magma_arg mask, magma_arg tmp, magma_arg y, char *err, size_t err_len);
 // Bytes of magma_k_flash_attn_sparse's idx argument for n_q queries of at most n_sel visible cells.
 uint64_t magma_k_flash_attn_idx_bytes(uint32_t n_q, uint32_t n_sel);
 // As magma_k_flash_attn for masks whose rows show at most n_sel cells (1 to 4,096), the attention

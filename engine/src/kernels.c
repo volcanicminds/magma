@@ -2302,6 +2302,23 @@ uint64_t magma_k_flash_attn_idx_bytes(uint32_t n_q, uint32_t n_sel) {
     return (uint64_t)n_q * sel_padded(n_sel) * sizeof(int32_t);
 }
 
+// causal_mask's cells from `from` on of n_tok rows.
+static int causal_cells(magma_batch *b, uint32_t pos, uint32_t n_tok, uint32_t n_kv, uint32_t from, magma_arg mask,
+                        char *err, size_t err_len) {
+    const magma_kargs_causal_mask args = {.pos = (int32_t)pos, .n_kv = (int32_t)n_kv, .from = (int32_t)from};
+    const magma_dispatch d = {
+        .kernel = "causal_mask",
+        .consts = &args,
+        .consts_len = sizeof args,
+        .args = &mask,
+        .n_args = 1,
+        .grid = {(n_kv - from) / 4, n_tok, 1},
+        .group = {256, 1, 1},
+        .per_thread = 1,
+    };
+    return magma_batch_add(b, &d, err, err_len);
+}
+
 int magma_k_causal_mask(magma_batch *b, uint32_t pos, uint32_t n_tok, uint32_t n_kv, magma_arg mask, char *err,
                         size_t err_len) {
     if (n_tok == 0 || n_kv == 0 || n_kv % 4 || n_kv > INT32_MAX || pos > INT32_MAX - n_tok || pos + n_tok > n_kv) {
@@ -2310,18 +2327,7 @@ int magma_k_causal_mask(magma_batch *b, uint32_t pos, uint32_t n_tok, uint32_t n
         return -1;
     }
     if (!fits(mask, (uint64_t)n_kv * n_tok * sizeof(uint16_t), "causal_mask output", err, err_len)) return -1;
-    const magma_kargs_causal_mask args = {.pos = (int32_t)pos, .n_kv = (int32_t)n_kv};
-    const magma_dispatch d = {
-        .kernel = "causal_mask",
-        .consts = &args,
-        .consts_len = sizeof args,
-        .args = &mask,
-        .n_args = 1,
-        .grid = {n_kv / 4, n_tok, 1},
-        .group = {256, 1, 1},
-        .per_thread = 1,
-    };
-    return magma_batch_add(b, &d, err, err_len);
+    return causal_cells(b, pos, n_tok, n_kv, 0, mask, err, err_len);
 }
 
 // qsa_list's threads per token; its 16-bit bucket counts hold up to 2047 pools per thread.
@@ -2383,11 +2389,43 @@ uint64_t magma_k_flash_attn_blk_bytes(uint32_t n_q, uint32_t n_kv) {
     return (n + 31) / 32 * 32;
 }
 
+static magma_arg fa_at(magma_arg a, uint64_t offset) {
+    a.offset += offset;
+    return a;
+}
+
+// The flags kernel_flash_attn_ext_blk gives the causal masks of n_q queries from pos on, and of the
+// masks the cells the matrix kernel then reads, those of the blocks flagged 1: none of a whole group of
+// rows before the block of pos; all of a last group short of OP_FLASH_ATTN_EXT_NQPSG rows.
+static int causal_blocks(magma_batch *b, uint32_t pos, uint32_t n_q, uint32_t n_kv, magma_arg mask, magma_arg blk,
+                         char *err, size_t err_len) {
+    const uint32_t rows = OP_FLASH_ATTN_EXT_NQPSG, cells = OP_FLASH_ATTN_EXT_NCPSG, whole = n_q / rows * rows;
+    const magma_kargs_causal_blk args = {.pos = (int32_t)pos, .n_tok = (int32_t)n_q, .n_blk = (int32_t)(n_kv / cells)};
+    const magma_dispatch d = {
+        .kernel = "causal_blk",
+        .consts = &args,
+        .consts_len = sizeof args,
+        .args = &blk,
+        .n_args = 1,
+        .grid = {n_kv / cells, (n_q + rows - 1) / rows, 1},
+        .group = {256, 1, 1},
+        .per_thread = 1,
+    };
+    const int own = group_open(b);
+    const int rc = magma_batch_add(b, &d, err, err_len) ||
+                   (whole && causal_cells(b, pos, whole, n_kv, pos / cells * cells, mask, err, err_len)) ||
+                   (whole < n_q && causal_cells(b, pos + whole, n_q - whole, n_kv, 0,
+                                                fa_at(mask, (uint64_t)whole * n_kv * sizeof(uint16_t)), err, err_len));
+    group_close(b, own);
+    return rc ? -1 : 0;
+}
+
 // The matrix path of flash_attn, its arguments checked there: blk flags each block of the mask
-// all hidden (skipped), mixed, or all visible (its mask not read), then the attention.
+// all hidden (skipped), mixed, or all visible (its mask not read), then the attention. With causal
+// the mask and the flags are written here, for queries from pos on.
 static int flash_attn_mat(magma_batch *b, uint32_t n_head, uint32_t n_head_kv, uint32_t q_stride, uint32_t n_q,
-                          uint32_t n_kv, float scale, magma_arg q, magma_arg k, magma_arg v, magma_arg mask, magma_arg blk,
-                          magma_arg y, char *err, size_t err_len) {
+                          uint32_t n_kv, int causal, uint32_t pos, float scale, magma_arg q, magma_arg k, magma_arg v,
+                          magma_arg mask, magma_arg blk, magma_arg y, char *err, size_t err_len) {
     const int32_t nqptg = OP_FLASH_ATTN_EXT_NQPSG, ncpsg = OP_FLASH_ATTN_EXT_NCPSG;
     const uint64_t f = sizeof(float), hf = sizeof(uint16_t);
     const uint64_t kv_row = (uint64_t)n_head_kv * FA_HEAD * hf, q_row = (uint64_t)n_head * q_stride * f,
@@ -2452,12 +2490,10 @@ static int flash_attn_mat(magma_batch *b, uint32_t n_head, uint32_t n_head_kv, u
         // rounded to 16 bytes (fa_smem)
         .shmem = (uint32_t)((nqptg * (FA_HEAD + 2 * FA_HEAD + 4 * ncpsg) * hf + 15) / 16 * 16),
     };
-    return magma_batch_add(b, &d_blk, err, err_len) || magma_batch_add(b, &d, err, err_len) ? -1 : 0;
-}
-
-static magma_arg fa_at(magma_arg a, uint64_t offset) {
-    a.offset += offset;
-    return a;
+    return (causal ? causal_blocks(b, pos, n_q, n_kv, mask, blk, err, err_len) : magma_batch_add(b, &d_blk, err, err_len)) ||
+                   magma_batch_add(b, &d, err, err_len)
+               ? -1
+               : 0;
 }
 
 // The attention's gate of n_q queries of n_head heads in q: the FA_HEAD values after each query
@@ -2631,9 +2667,11 @@ static int32_t fa_vec_nsg(int32_t nwg, int32_t walk) {
 // With steps, magma_k_flash_attn_steps: query r at position pos + r takes the split of one query
 // alone over its own blocks. With q8 (the 8-bit KV cache, sparse reads only), the sparse queries
 // read the q8_0 blocks of kq and vq; k and v, halves, serve a step's n_dense first queries and
-// hold the positions up to those queries' blocks.
+// hold the positions up to those queries' blocks. With causal (n_sel 0, no steps) the mask is
+// written here, for queries from pos on.
 static int flash_attn(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n_head_kv, uint32_t q_stride,
-                      uint32_t n_q, uint32_t n_kv, uint32_t n_sel, uint32_t n_dense, int steps, uint32_t pos, float scale,
+                      uint32_t n_q, uint32_t n_kv, uint32_t n_sel, uint32_t n_dense, int steps, int causal, uint32_t pos,
+                      float scale,
                       magma_arg q, magma_arg k, magma_arg v, magma_arg kq, magma_arg vq, int q8, magma_arg mask,
                       magma_arg idx, magma_arg tmp, magma_arg y, int gated, char *err, size_t err_len) {
     const int mat = !steps && n_sel == 0 && n_q >= FA_MAT_MIN_Q;
@@ -2666,6 +2704,10 @@ static int flash_attn(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n
                  n_dense, n_q, n_sel);
         return -1;
     }
+    if (causal && (pos > n_kv || n_q > n_kv - pos)) {
+        snprintf(err, err_len, "flash_attn_causal: %u queries from position %u, %u cached positions", n_q, pos, n_kv);
+        return -1;
+    }
     // The last query's own blocks are the cache's.
     if (steps && (n_q > MAGMA_FA_MAX_STEP || pos > n_kv - n_q || fa_own_cells(pos + n_q - 1) != n_kv)) {
         snprintf(err, err_len, "flash_attn_steps: %u queries (at most %d) from position %u, %u cached positions",
@@ -2684,8 +2726,10 @@ static int flash_attn(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n
             !fits(tmp, magma_k_flash_attn_blk_bytes(n_q, n_kv), "flash_attn block flags", err, err_len) ||
             !fits(y, (uint64_t)n_q * n_head * head * f, "flash_attn output", err, err_len))
             return -1;
-        return flash_attn_mat(b, n_head, n_head_kv, q_stride, n_q, n_kv, scale, q, k, v, mask, tmp, y, err, err_len);
+        return flash_attn_mat(b, n_head, n_head_kv, q_stride, n_q, n_kv, causal, pos, scale, q, k, v, mask, tmp, y, err,
+                              err_len);
     }
+    if (causal && magma_k_causal_mask(b, pos, n_q, n_kv, mask, err, err_len)) return -1;
     const int sparse = n_sel > 0;
     const int32_t padded = sparse ? (int32_t)sel_padded(n_sel) : 0;
     const int32_t nwg = n_q == 1 || steps ? FA_NWG : 1;
@@ -2771,8 +2815,15 @@ static int flash_attn(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n
 int magma_k_flash_attn(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n_head_kv, uint32_t q_stride,
                      uint32_t n_q, uint32_t n_kv, float scale, magma_arg q, magma_arg k, magma_arg v, magma_arg mask,
                      magma_arg tmp, magma_arg y, char *err, size_t err_len) {
-    return flash_attn(b, head, n_head, n_head_kv, q_stride, n_q, n_kv, 0, 0, 0, 0, scale, q, k, v, k, v, 0, mask, q, tmp,
-                      y, 0, err, err_len);
+    return flash_attn(b, head, n_head, n_head_kv, q_stride, n_q, n_kv, 0, 0, 0, 0, 0, scale, q, k, v, k, v, 0, mask, q,
+                      tmp, y, 0, err, err_len);
+}
+
+int magma_k_flash_attn_causal(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n_head_kv, uint32_t q_stride,
+                              uint32_t n_q, uint32_t pos, uint32_t n_kv, float scale, magma_arg q, magma_arg k, magma_arg v,
+                              magma_arg mask, magma_arg tmp, magma_arg y, char *err, size_t err_len) {
+    return flash_attn(b, head, n_head, n_head_kv, q_stride, n_q, n_kv, 0, 0, 0, 1, pos, scale, q, k, v, k, v, 0, mask, q,
+                      tmp, y, 0, err, err_len);
 }
 
 int magma_k_flash_attn_sparse(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n_head_kv, uint32_t q_stride,
@@ -2783,7 +2834,7 @@ int magma_k_flash_attn_sparse(magma_batch *b, uint32_t head, uint32_t n_head, ui
         snprintf(err, err_len, "flash_attn_sparse: no visible cell");
         return -1;
     }
-    return flash_attn(b, head, n_head, n_head_kv, q_stride, n_q, n_kv, n_sel, 0, 0, 0, scale, q, k, v, k, v, 0, mask, idx,
+    return flash_attn(b, head, n_head, n_head_kv, q_stride, n_q, n_kv, n_sel, 0, 0, 0, 0, scale, q, k, v, k, v, 0, mask, idx,
                       tmp, y, gated, err, err_len);
 }
 
@@ -2791,7 +2842,7 @@ int magma_k_flash_attn_sparse_q8(magma_batch *b, uint32_t head, uint32_t n_head,
                                  uint32_t n_q, uint32_t n_kv, uint32_t n_sel, float scale, magma_arg q, magma_arg kq,
                                  magma_arg vq, magma_arg mask, magma_arg idx, magma_arg tmp, magma_arg y, int gated,
                                  char *err, size_t err_len) {
-    return flash_attn(b, head, n_head, n_head_kv, q_stride, n_q, n_kv, n_sel, 0, 0, 0, scale, q, kq, vq, kq, vq, 1, mask,
+    return flash_attn(b, head, n_head, n_head_kv, q_stride, n_q, n_kv, n_sel, 0, 0, 0, 0, scale, q, kq, vq, kq, vq, 1, mask,
                       idx, tmp, y, gated, err, err_len);
 }
 
@@ -2799,7 +2850,7 @@ int magma_k_flash_attn_steps(magma_batch *b, uint32_t head, uint32_t n_head, uin
                            uint32_t n_q, uint32_t pos, uint32_t n_kv, uint32_t n_sel, uint32_t n_dense, float scale,
                            magma_arg q, magma_arg k, magma_arg v, magma_arg mask, magma_arg idx, magma_arg tmp, magma_arg y,
                            int gated, char *err, size_t err_len) {
-    return flash_attn(b, head, n_head, n_head_kv, q_stride, n_q, n_kv, n_sel, n_dense, 1, pos, scale, q, k, v, k, v, 0,
+    return flash_attn(b, head, n_head, n_head_kv, q_stride, n_q, n_kv, n_sel, n_dense, 1, 0, pos, scale, q, k, v, k, v, 0,
                       mask, idx, tmp, y, gated, err, err_len);
 }
 
@@ -2807,7 +2858,7 @@ int magma_k_flash_attn_steps_q8(magma_batch *b, uint32_t head, uint32_t n_head, 
                                 uint32_t n_q, uint32_t pos, uint32_t n_kv, uint32_t n_sel, uint32_t n_dense, float scale,
                                 magma_arg q, magma_arg k, magma_arg v, magma_arg kq, magma_arg vq, magma_arg mask,
                                 magma_arg idx, magma_arg tmp, magma_arg y, int gated, char *err, size_t err_len) {
-    return flash_attn(b, head, n_head, n_head_kv, q_stride, n_q, n_kv, n_sel, n_dense, 1, pos, scale, q, k, v, kq, vq, 1,
+    return flash_attn(b, head, n_head, n_head_kv, q_stride, n_q, n_kv, n_sel, n_dense, 1, 0, pos, scale, q, k, v, kq, vq, 1,
                       mask, idx, tmp, y, gated, err, err_len);
 }
 

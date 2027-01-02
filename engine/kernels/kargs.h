@@ -616,7 +616,14 @@ typedef struct {
 typedef struct {
     int32_t pos;
     int32_t n_kv;
+    int32_t from;  // the first cell written, a multiple of 4
 } magma_kargs_causal_mask;
+
+typedef struct {
+    int32_t pos;
+    int32_t n_tok;
+    int32_t n_blk;  // blocks of cells a row
+} magma_kargs_causal_blk;
 
 // The most query values (heads times values) of a token qsa_score stages, as halves, for each of a
 // tile's 8 tokens: 32 KB of threadgroup memory at most.
