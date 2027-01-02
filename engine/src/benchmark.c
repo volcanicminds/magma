@@ -90,7 +90,7 @@ void magma_benchmark_model(const char *path, const char *const *words, int n, ch
 }
 
 int magma_benchmark_checks(const char *out, magma_benchmark_facts *f) {
-    static const char none[] = "results not checked: ";
+    static const char none[] = MAGMA_CHECK_NONE;
     f->n_check = 0;
     *f->not_checked = '\0';
     for (const char *line = out; line && *line; line = strchr(line, '\n'), line += line != NULL) {
@@ -121,12 +121,11 @@ static void means(const magma_benchmark_facts *f, double *read, double *decode) 
 }
 
 void magma_benchmark_title(const magma_benchmark_facts *f, char out[256]) {
-    char said[MAGMA_CHECK_SAID];
     double read, decode;
     means(f, &read, &decode);
     snprintf(out, 256, "Benchmark: %s, %.0f GB, magma " MAGMA_VERSION ": %.0f read, %.0f written, results %s", f->chip,
              f->ram_bytes / 1073741824.0, read, decode,
-             !f->n_check ? "not checked" : magma_check_verdict(f->check, said) ? "within the limits" : "differ");
+             !f->n_check ? "not checked" : magma_check_within(f->check) ? "within the limits" : "differ");
 }
 
 // A text's name as a title has it.
@@ -147,9 +146,9 @@ static int put_speeds(magma_bytes *b, const magma_benchmark_facts *f) {
 
 // The report's last lines: the results' figures on each text, then one verdict on them all.
 static int put_results(magma_bytes *b, const magma_benchmark_facts *f) {
-    char t[512], name[16], said[MAGMA_CHECK_SAID];
+    char t[512], name[16];
     if (!f->n_check) {
-        snprintf(t, sizeof t, "\n**Results not checked: %s.**\n", f->not_checked);
+        snprintf(t, sizeof t, "\n**Results: not checked**, %s.\n", f->not_checked);
         return magma_bytes_puts(b, t);
     }
     int bad = magma_bytes_puts(b, "\n| Text | Same first choice | Expected | KL | Expected | Difference |\n"
@@ -160,9 +159,10 @@ static int put_results(magma_bytes *b, const magma_benchmark_facts *f) {
                  100 * r->want_same, r->kl, r->want_kl, off_percent(r));
         bad = magma_bytes_puts(b, t);
     }
-    const int within = magma_check_verdict(f->check, said);
-    snprintf(t, sizeof t, "\n*Against a less compressed copy of the same model. KL: lower is closer.*\n\n**%s**%s\n", said,
-             within ? "" : " This Mac's GPU may compute something wrong: please share this report.");
+    snprintf(t, sizeof t, "| Average, limit %.0f%% | | | | | %.1f%% |\n\n"
+             "*Against a less compressed copy of the same model. KL: lower is closer.*\n\n**%s**%s\n",
+             100 * MAGMA_CHECK_LIMIT, 100 * magma_check_average(f->check), magma_check_verdict(f->check),
+             magma_check_within(f->check) ? "" : " This Mac's GPU may compute something wrong: please share this report.");
     return bad || magma_bytes_puts(b, t);
 }
 
@@ -433,7 +433,7 @@ static void check_results(const magma_args *a, magma_benchmark_facts *f, magma_b
         f->n_check = 0;
         snprintf(f->not_checked, sizeof f->not_checked, "the check did not run");
     }
-    fprintf(out, f->n_check ? "checking the results:\n\n" : "results not checked: %s\n", f->not_checked);
+    fprintf(out, f->n_check ? "checking the results:\n\n" : MAGMA_CHECK_NONE "%s\n", f->not_checked);
     for (int k = 0; k < f->n_check; k++) magma_benchmark_check_line(&f->check[k], out);
 }
 

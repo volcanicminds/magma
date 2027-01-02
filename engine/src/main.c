@@ -2751,7 +2751,7 @@ static int check_text(engine *e, const magma_check_text *t, magma_check_sum *s) 
 static int cmd_check(const char *path, int changed) {
     char err[1024], ref_path[PATH_MAX];
     if (changed) {
-        printf("results not checked: %s changes them\n", magma_opts[changed].name);
+        printf(MAGMA_CHECK_NONE "%s changes them\n", magma_opts[changed].name);
         return 0;
     }
     magma_gguf g;
@@ -2763,7 +2763,7 @@ static int cmd_check(const char *path, int changed) {
     magma_gguf_close(&g);
     const magma_check_file *file = magma_check_find(key);
     if (!file) {
-        printf("results not checked: no reference for this model (key %016llx)\n", (unsigned long long)key);
+        printf(MAGMA_CHECK_NONE "no reference for this model (key %016llx)\n", (unsigned long long)key);
         return 0;
     }
     magma_check_ref ref;
@@ -2782,7 +2782,7 @@ static int cmd_check(const char *path, int changed) {
         }
         // The values hold for that many: the results move with the experts held.
         const int room = e.n_b3 == magma_check_b3(file);
-        if (ok && !room) printf("results not checked: the expert cache is too small for them\n");
+        if (ok && !room) printf(MAGMA_CHECK_NONE "the expert cache is too small for them\n");
         const double t0 = now();
         uint32_t n = 0;
         magma_check_result r[MAGMA_CHECK_TEXTS];
@@ -2794,11 +2794,9 @@ static int cmd_check(const char *path, int changed) {
             fflush(stdout);
             n += ref.text[k].n;
         }
-        if (ok && room) {
-            char said[MAGMA_CHECK_SAID];
-            magma_check_verdict(r, said);
-            printf("%u tokens checked in %.1f s, %u experts held at 3 bits\n%s\n", n, now() - t0, e.n_b3, said);
-        }
+        if (ok && room)
+            printf("%u tokens checked in %.1f s, %u experts held at 3 bits\naverage difference of the KL %.1f%%, limit %.0f%%\n%s\n",
+                   n, now() - t0, e.n_b3, 100 * magma_check_average(r), 100 * MAGMA_CHECK_LIMIT, magma_check_verdict(r));
         engine_close(&e);
     }
     magma_check_ref_free(&ref);

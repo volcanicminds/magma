@@ -4724,16 +4724,16 @@ static int test_benchmark_checks(const magma_benchmark_facts *with) {
                  strstr(title, differs ? "results differ" : "results within the limits") &&
                  strstr(b.p, differs ? "| Italian | 81.2% | 81.2% | 0.412345 | 0.186981 | +120.5% |\n"
                                      : "| Italian | 81.2% | 81.2% | 0.186981 | 0.186981 | +0.0% |\n") &&
-                 strstr(b.p, differs ? "**Results differ: the KL is 24.1% from its expected value on average, the limit is 8%.** "
-                                       "This Mac's GPU may compute something wrong: please share this report.\n"
-                                     : "**Everything within the limits: the KL is 0.0% from its expected value on average, "
-                                       "the limit is 8%.**\n");
+                 strstr(b.p, differs ? "| Average, limit 8% | | | | | 24.1% |\n" : "| Average, limit 8% | | | | | 0.0% |\n") &&
+                 strstr(b.p, differs ? "\n**Results: different from the expected.** This Mac's GPU may compute something "
+                                       "wrong: please share this report.\n"
+                                     : "\n**Results: everything within the limits.**\n");
         }
         if (kl) fclose(kl);
         if (out) fclose(out);
     }
     ok = ok && magma_benchmark_checks("check code: same first choice 1.00%, expected 1.00%; KL 0.1, expected 0.1\n", &f) != 0 &&
-         magma_benchmark_checks("results not checked: no reference for this model (key 12)\n", &f) == 0 && !f.n_check &&
+         magma_benchmark_checks(MAGMA_CHECK_NONE "no reference for this model (key 12)\n", &f) == 0 && !f.n_check &&
          strcmp(f.not_checked, "no reference for this model") == 0;
     magma_bytes_free(&b);
     return report(ok, "benchmark: the results' check read, said and reported, one that differs and one not done too");
@@ -4805,10 +4805,9 @@ static int test_check(void) {
                 {{1, 1, NAN, 1, 1}, 0}};
     for (size_t i = 0; i < sizeof seen / sizeof *seen; i++) {
         magma_check_result five[MAGMA_CHECK_TEXTS];
-        char said[MAGMA_CHECK_SAID];
         for (int k = 0; k < MAGMA_CHECK_TEXTS; k++) five[k] = (magma_check_result){.kl = 0.2 * seen[i].kl[k], .want_kl = 0.2};
-        ok = ok && magma_check_verdict(five, said) == seen[i].within && strstr(said, "the limit is 8%.") &&
-             (strncmp(said, "Everything within the limits", 28) == 0) == seen[i].within;
+        ok = ok && magma_check_within(five) == seen[i].within &&
+             (strcmp(magma_check_verdict(five), "Results: everything within the limits.") == 0) == seen[i].within;
     }
     magma_check_ref_free(&r);
     magma_bytes_free(&b);
@@ -4874,7 +4873,7 @@ static int test_benchmark(void) {
              strstr(b.p, "| 2 | 520 tok/s | 70.9 tok/s | 75% |") &&
              strstr(b.p, "| 9.86 GB, 74% of the experts in it, 1021 at 3 bits |") &&
              strncmp(b.p, "**520 tok/s read, 71 tok/s written**\n", 37) == 0 &&
-             strstr(b.p, "\n**Results not checked: no reference for this model.**\n");
+             strstr(b.p, "\n**Results: not checked**, no reference for this model.\n");
         magma_bytes_free(&b);
     }
     failed |= report(ok, "benchmark: a report with no folder and no name of the Mac or its user");

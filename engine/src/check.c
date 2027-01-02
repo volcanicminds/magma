@@ -10,9 +10,6 @@
 
 #define MAGIC "MAGMACHK"
 #define MAX_POSITIONS 4096
-// How far from the file's own values the texts' KL divergences may be on average, as a share of each. Rounding
-// alone moves one text by up to 17% and the five by up to 5% on average, a weight 3% off by 11%.
-#define KL_LIMIT 0.08
 
 struct magma_check_file {
     uint64_t key;
@@ -163,13 +160,17 @@ magma_check_result magma_check_score(const magma_check_text *t, const magma_chec
 
 double magma_check_off(const magma_check_result *r) { return r->kl / r->want_kl - 1; }
 
-int magma_check_verdict(const magma_check_result r[MAGMA_CHECK_TEXTS], char out[MAGMA_CHECK_SAID]) {
+double magma_check_average(const magma_check_result r[MAGMA_CHECK_TEXTS]) {
     double off = 0;
     for (int k = 0; k < MAGMA_CHECK_TEXTS; k++) off += fabs(magma_check_off(&r[k])) / MAGMA_CHECK_TEXTS;
-    const int within = off <= KL_LIMIT;  // not so for a result that is not a number
-    snprintf(out, MAGMA_CHECK_SAID, "%s: the KL is %.1f%% from its expected value on average, the limit is %.0f%%.",
-             within ? "Everything within the limits" : "Results differ", 100 * off, 100 * KL_LIMIT);
-    return within;
+    return off;
+}
+
+// Written so that a result that is not a number is not within.
+int magma_check_within(const magma_check_result r[MAGMA_CHECK_TEXTS]) { return magma_check_average(r) <= MAGMA_CHECK_LIMIT; }
+
+const char *magma_check_verdict(const magma_check_result r[MAGMA_CHECK_TEXTS]) {
+    return magma_check_within(r) ? "Results: everything within the limits." : "Results: different from the expected.";
 }
 
 void magma_check_print(const magma_check_result *r, FILE *out) {

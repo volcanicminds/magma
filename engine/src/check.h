@@ -12,7 +12,10 @@
 #define MAGMA_CHECK_TEXTS 5
 #define MAGMA_CHECK_TOP 20    // the likeliest tokens a scored position keeps, best first
 #define MAGMA_CHECK_CTX 8192  // the context the check opens, the benchmark's
-#define MAGMA_CHECK_SAID 160  // the bytes of the verdict's sentence
+// How far from the file's own values the texts' KL divergences may be on average, as a share of each. Rounding
+// alone moves one text by up to 17% and the five by up to 5% on average, a weight 3% off by 11%.
+#define MAGMA_CHECK_LIMIT 0.08
+#define MAGMA_CHECK_NONE "Results: not checked, "  // what magma kl says before the reason
 
 typedef struct {
     uint32_t id;
@@ -72,8 +75,11 @@ typedef struct {
 magma_check_result magma_check_score(const magma_check_text *t, const magma_check_sum *s, magma_check_want want);
 // How far the KL is from the expected one, as a share of it: 0.1 for 10% over.
 double magma_check_off(const magma_check_result *r);
-// The verdict on the five texts in a sentence, and whether they are within the limits.
-int magma_check_verdict(const magma_check_result r[MAGMA_CHECK_TEXTS], char out[MAGMA_CHECK_SAID]);
+// The mean of the five texts' distances, over or under alike; whether it is within MAGMA_CHECK_LIMIT; and the
+// sentence that says so.
+double magma_check_average(const magma_check_result r[MAGMA_CHECK_TEXTS]);
+int magma_check_within(const magma_check_result r[MAGMA_CHECK_TEXTS]);
+const char *magma_check_verdict(const magma_check_result r[MAGMA_CHECK_TEXTS]);
 void magma_check_print(const magma_check_result *r, FILE *out);
 // The result on the line at s; 0, or -1 when the line is not one.
 int magma_check_parse(const char *s, magma_check_result *r);
