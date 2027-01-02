@@ -39,8 +39,10 @@
 // word and the sums written as fma chains;
 // the experts' low-bit types have their gathered kernels in iq_rows.metal, only Q4_0's and Q4_K's
 // are instantiated here.
-// Every other line of this file
-// occurs in the upstream sources.
+// This engine's own, not upstream's: the kernels for several vectors in one launch (_nt, hosts _t2 to
+// _t4) with helper_mv_totals_nt, helper_mv_reduce_and_write_nt and helper_mv_sg_write_nt, and
+// those for a layout of their own (Q8_0's sg and wide, Q6_K's r1 and k256).
+// Every other line of this file occurs in the upstream sources.
 // Host side: the constants FC_mul_mv_* are set per pipeline and the grid is llama.cpp's
 // (src/kernels.c).
 //
@@ -627,22 +629,19 @@ kernel void kernel_mul_mv_q4_0_f32(
     mul_vec_q_n_f32_impl<block_q4_0, N_R0_Q4_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
-// helper_mv_reduce_and_write for NT vectors with one barrier in all. Each row's sums take that
+// helper_mv_reduce_and_write's totals for NT vectors with one barrier in all. Each row's sums take that
 // helper's operations: simd_sum in each simdgroup, then simd_sum over 32 lanes holding the nsg
 // simdgroup sums and zeros; here the zeros come from the lane test instead of a cleared slot, and
-// only simdgroup 0, the one that writes, takes the second sum. Vector t's NR0 rows sit in
-// threadgroup memory from t * NW * NR0 floats, its results at dst_f32 + t * ne0.
+// only simdgroup 0 takes the second sum: true there, every lane holding tot. Vector t's NR0 rows sit in
+// threadgroup memory from t * NW * NR0 floats.
 template<short NR0, short NT>
-static inline void helper_mv_reduce_and_write_nt(
-        device float * dst_f32,
+static inline bool helper_mv_totals_nt(
         float sumf[NT][NR0],
-        const int r0,
-        const int ne01,
-        const int ne0,
         const short nsg,
         ushort tiisg,
         ushort sgitg,
-        threadgroup char * shmem) {
+        threadgroup char * shmem,
+        thread float (&tot)[NT][NR0]) {
     constexpr short NW = N_SIMDWIDTH;
 
     threadgroup float * shmem_f32 = (threadgroup float *) shmem;
@@ -659,16 +658,36 @@ static inline void helper_mv_reduce_and_write_nt(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sgitg != 0) {
-        return;
+        return false;
     }
 
     FOR_UNROLL (short t = 0; t < NT; ++t) {
-        for (short row = 0; row < NR0 && r0 + row < ne01; ++row) {
-            const float tot = simd_sum(tiisg < nsg ? shmem_f32[(t*NR0 + row)*NW + tiisg] : 0.0f);
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            tot[t][row] = simd_sum(tiisg < nsg ? shmem_f32[(t*NR0 + row)*NW + tiisg] : 0.0f);
+        }
+    }
+    return true;
+}
 
-            if (tiisg == 0) {
-                dst_f32[(uint64_t)t*ne0 + r0 + row] = tot;
-            }
+// The same, vector t's totals written at dst_f32 + t * ne0 from row r0, rows past the matrix left out.
+template<short NR0, short NT>
+static inline void helper_mv_reduce_and_write_nt(
+        device float * dst_f32,
+        float sumf[NT][NR0],
+        const int r0,
+        const int ne01,
+        const int ne0,
+        const short nsg,
+        ushort tiisg,
+        ushort sgitg,
+        threadgroup char * shmem) {
+    float tot[NT][NR0];
+    if (!helper_mv_totals_nt<NR0, NT>(sumf, nsg, tiisg, sgitg, shmem, tot) || tiisg != 0) {
+        return;
+    }
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        for (short row = 0; row < NR0 && r0 + row < ne01; ++row) {
+            dst_f32[(uint64_t)t*ne0 + r0 + row] = tot[t][row];
         }
     }
 }
@@ -683,15 +702,15 @@ static inline void helper_mv_reduce_and_write_nt(
 // result at t * ne0, and with SG 0 its reduction in threadgroup memory of its own, NW * NR0 floats
 // from t * NW * NR0.
 template<short NR0, short NT, bool SG>
-void kernel_mul_mv_q8_0_f32_nt_impl(
+kernel void kernel_mul_mv_q8_0_f32_nt(
         constant ggml_metal_kargs_mul_mv & args,
         device const char * src0,
         device const char * src1,
         device       char * dst,
-        threadgroup  char * shmem,
-        uint3  tgpig,
-        ushort tiisg,
-        ushort sgitg) {
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     const short NSG = FC_mul_mv_nsg;
 
     constexpr short NW = N_SIMDWIDTH;
@@ -766,19 +785,6 @@ void kernel_mul_mv_q8_0_f32_nt_impl(
         helper_mv_reduce_and_write_nt<NR0, NT>((device float *) dst, sumf, r0, args.ne01, args.ne0, NSG, tiisg, sgitg,
                                                shmem);
     }
-}
-
-template<short NR0, short NT, bool SG>
-kernel void kernel_mul_mv_q8_0_f32_nt(
-        constant ggml_metal_kargs_mul_mv & args,
-        device const char * src0,
-        device const char * src1,
-        device       char * dst,
-        threadgroup  char * shmem [[threadgroup(0)]],
-        uint3  tgpig[[threadgroup_position_in_grid]],
-        ushort tiisg[[thread_index_in_simdgroup]],
-        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    kernel_mul_mv_q8_0_f32_nt_impl<NR0, NT, SG>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
 typedef decltype(kernel_mul_mv_q8_0_f32_nt<N_R0_Q8_0, 2, false>) kernel_mul_mv_q8_0_nt_t;
@@ -1384,6 +1390,26 @@ kernel void kernel_mul_mv_q5_K_r8_f32(
     kernel_mul_mv_q5_K_f32_impl<8, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
 }
 
+// NT vectors' NR0 rows from r0, each summed by one simdgroup: vector t's at dst_f32 + t * ne0, rows past
+// the matrix left out.
+template<short NR0, short NT>
+static inline void helper_mv_sg_write_nt(
+        device float * dst_f32,
+        float sumf[NT][NR0],
+        const int r0,
+        const int ne01,
+        const int ne0,
+        ushort tiisg) {
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        for (short row = 0; row < NR0 && r0 + row < ne01; ++row) {
+            const float tot = simd_sum(sumf[t][row]);
+            if (tiisg == 0) {
+                dst_f32[(uint64_t)t*ne0 + r0 + row] = tot;
+            }
+        }
+    }
+}
+
 // The Q4_K and Q5_K kernels above for NT vectors in one launch: each thread loads
 // its part of a block's quants, scales and minimum once per row, then runs every vector through the
 // 1-vector kernel's operations in the same order. Same source order is not enough for the same
@@ -1393,14 +1419,14 @@ kernel void kernel_mul_mv_q5_K_r8_f32(
 // to ten times slower from 3 vectors. Rows past the matrix read its last row and write nothing.
 // Launched with grid y 1; vector t at t * nb11, its result at t * ne0.
 template<short NR0, short NT>
-void kernel_mul_mv_q4_K_f32_nt_impl(
+kernel void kernel_mul_mv_q4_K_f32_nt(
         constant ggml_metal_kargs_mul_mv & args,
         device const char * src0,
         device const char * src1,
         device       char * dst,
-        uint3  tgpig,
-        ushort tiisg,
-        ushort sgitg) {
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     const short NSG = FC_mul_mv_nsg;
 
     constexpr uint16_t kmask1 = 0x3f3f;
@@ -1511,26 +1537,18 @@ void kernel_mul_mv_q4_K_f32_nt_impl(
         y4 += 4 * QK_K;
     }
 
-    FOR_UNROLL (short t = 0; t < NT; ++t) {
-        device float * dst_f32 = (device float *) dst + (uint64_t)t*args.ne0;
-        for (short row = 0; row < NR0 && first_row + row < args.ne01; ++row) {
-            const float sum_all = simd_sum(sumf[t][row]);
-            if (tiisg == 0) {
-                dst_f32[first_row + row] = sum_all;
-            }
-        }
-    }
+    helper_mv_sg_write_nt<NR0, NT>((device float *) dst, sumf, first_row, args.ne01, args.ne0, tiisg);
 }
 
 template<short NR0, short NT>
-void kernel_mul_mv_q5_K_f32_nt_impl(
+kernel void kernel_mul_mv_q5_K_f32_nt(
         constant ggml_metal_kargs_mul_mv & args,
         device const char * src0,
         device const char * src1,
         device       char * dst,
-        uint3  tgpig,
-        ushort tiisg,
-        ushort sgitg) {
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     const short NSG = FC_mul_mv_nsg;
 
     const int nb = args.ne00/QK_K;
@@ -1641,39 +1659,7 @@ void kernel_mul_mv_q5_K_f32_nt_impl(
         y1 += 4 * QK_K;
     }
 
-    FOR_UNROLL (short t = 0; t < NT; ++t) {
-        device float * dst_f32 = (device float *) dst + (uint64_t)t*args.ne0;
-        for (short row = 0; row < NR0 && first_row + row < args.ne01; ++row) {
-            const float tot = simd_sum(sumf[t][row]);
-            if (tiisg == 0) {
-                dst_f32[first_row + row] = tot;
-            }
-        }
-    }
-}
-
-template<short NR0, short NT>
-kernel void kernel_mul_mv_q4_K_f32_nt(
-        constant ggml_metal_kargs_mul_mv & args,
-        device const char * src0,
-        device const char * src1,
-        device       char * dst,
-        uint3  tgpig[[threadgroup_position_in_grid]],
-        ushort tiisg[[thread_index_in_simdgroup]],
-        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    kernel_mul_mv_q4_K_f32_nt_impl<NR0, NT>(args, src0, src1, dst, tgpig, tiisg, sgitg);
-}
-
-template<short NR0, short NT>
-kernel void kernel_mul_mv_q5_K_f32_nt(
-        constant ggml_metal_kargs_mul_mv & args,
-        device const char * src0,
-        device const char * src1,
-        device       char * dst,
-        uint3  tgpig[[threadgroup_position_in_grid]],
-        ushort tiisg[[thread_index_in_simdgroup]],
-        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    kernel_mul_mv_q5_K_f32_nt_impl<NR0, NT>(args, src0, src1, dst, tgpig, tiisg, sgitg);
+    helper_mv_sg_write_nt<NR0, NT>((device float *) dst, sumf, first_row, args.ne01, args.ne0, tiisg);
 }
 
 typedef decltype(kernel_mul_mv_q4_K_f32_nt<N_R0_Q4_K, 2>) kernel_mul_mv_k_nt_t;

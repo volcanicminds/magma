@@ -120,20 +120,13 @@ static inline void moe_sh_rows(device const uchar * base, int first, int ncols, 
     }
 }
 
-// The run of a threadgroup: its pairs, the last one's repeated to NQ, and its expert's slot, -1 for none.
+// The run of a threadgroup, its slot -1 for none.
 template <short NQ>
-struct moe_sh_job {
-    int slot, n;
-    int at[NQ];
-};
-template <short NQ>
-static inline moe_sh_job<NQ> moe_sh_take(constant magma_kargs_moe_shared & args, device const int32_t * slots,
-                                         device const magma_moe_runs & head, device const magma_moe_run * runs, uint i) {
-    device const magma_moe_run & r = runs[head.first[args.cls] + i];
-    moe_sh_job<NQ> j;
-    j.n = r.n, j.slot = slots[r.expert];
+static inline moe_job<NQ> moe_sh_take(constant magma_kargs_moe_shared & args, device const int32_t * slots,
+                                      device const magma_moe_runs & head, device const magma_moe_run * runs, uint i) {
+    moe_job<NQ> j = moe_run_take<NQ>(runs[head.first[args.cls] + i]);
+    j.slot = slots[j.expert];
     if (j.slot >= args.n_slot) j.slot = -1;
-    FOR_UNROLL (short q = 0; q < NQ; q++) j.at[q] = r.at[min((int) q, j.n - 1)];
     return j;
 }
 
@@ -147,7 +140,7 @@ kernel void moe_sh_swiglu(constant magma_kargs_moe_shared & args [[buffer(0)]], 
                           threadgroup uint2 * T [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
                           ushort tiitg [[thread_index_in_threadgroup]], ushort tiisg [[thread_index_in_simdgroup]],
                           ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    const moe_sh_job<NQ> j = moe_sh_take<NQ>(args, slots, head, runs, tg.y);
+    const moe_job<NQ> j = moe_sh_take<NQ>(args, slots, head, runs, tg.y);
     threadgroup float * park = (threadgroup float *) (T + MAGMA_MOE_TABLES/8);
     if (j.slot >= 0) {
         moe_sh_fill(T, tiitg, 256);
@@ -164,7 +157,7 @@ kernel void moe_sh_swiglu(constant magma_kargs_moe_shared & args [[buffer(0)]], 
     }
     // Simdgroup q writes the run's pair q, 4 rows a lane.
     if (sgitg >= j.n) return;
-    device float4 * d = (device float4 *) (y + (uint64_t) j.at[min((short) sgitg, (short) (NQ - 1))]*args.nrows + tg.x*MAGMA_MOE_ROWS) + tiisg;
+    device float4 * d = (device float4 *) (y + (uint64_t) moe_job_at(j, sgitg)*args.nrows + tg.x*MAGMA_MOE_ROWS) + tiisg;
     if (j.slot < 0) { *d = 0.f; return; }
     threadgroup const float4 * p = (threadgroup const float4 *) (park + MAGMA_MOE_ROWS*sgitg) + tiisg;
     const float4 g = p[0]*0.25f, u = p[MAGMA_MOE_ROWS/4*NQ]*0.25f;
@@ -180,7 +173,7 @@ kernel void moe_sh_mv(constant magma_kargs_moe_shared & args [[buffer(0)]], devi
                       threadgroup uint2 * T [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
                       ushort tiitg [[thread_index_in_threadgroup]], ushort tiisg [[thread_index_in_simdgroup]],
                       ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    const moe_sh_job<NQ> j = moe_sh_take<NQ>(args, slots, head, runs, tg.y);
+    const moe_job<NQ> j = moe_sh_take<NQ>(args, slots, head, runs, tg.y);
     threadgroup float * park = (threadgroup float *) (T + MAGMA_MOE_TABLES/8);
     if (j.slot >= 0) {
         moe_sh_fill(T, tiitg, 256);
@@ -192,7 +185,7 @@ kernel void moe_sh_mv(constant magma_kargs_moe_shared & args [[buffer(0)]], devi
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (sgitg >= j.n) return;
-    device float4 * d = (device float4 *) (y + (uint64_t) j.at[min((short) sgitg, (short) (NQ - 1))]*args.nrows + tg.x*MAGMA_MOE_ROWS) + tiisg;
+    device float4 * d = (device float4 *) (y + (uint64_t) moe_job_at(j, sgitg)*args.nrows + tg.x*MAGMA_MOE_ROWS) + tiisg;
     *d = j.slot >= 0 ? ((threadgroup const float4 *) (park + MAGMA_MOE_ROWS*sgitg))[tiisg]*0.25f : 0.f;
 }
 

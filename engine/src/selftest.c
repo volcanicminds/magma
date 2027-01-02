@@ -2474,6 +2474,108 @@ static int test_causal_mask(void) {
     return failed;
 }
 
+// magma_k_ple_conv against the convolution written out in doubles on the CPU, in batches shorter than its
+// history, as long and longer: each residual within 1e-6 of the sizes of its terms, the state left the last
+// inputs bit for bit, and the batch the one-token calls bit for bit. With the taps read one position off the
+// same bound must fail.
+static int test_ple_conv(void) {
+    char err[512];
+    magma_gpu *gpu = magma_gpu_open(magma_kernel_dir(), err, sizeof err);
+    if (!gpu) {
+        printf("FAIL ple_conv gpu: %s\n", err);
+        return 1;
+    }
+    enum { CH = 1000, TAPS = 4, DIL = 3, HIST = (TAPS - 1) * DIL, MAX_TOK = 40 };
+    const uint32_t n_toks[] = {1, 2, HIST, HIST + 1, MAX_TOK};
+    const uint64_t io = (uint64_t)MAX_TOK * CH, st = (uint64_t)HIST * CH;
+    magma_buf *xb = magma_buf_new(gpu, io * sizeof(float)), *wb = magma_buf_new(gpu, CH * TAPS * sizeof(float)),
+              *gb = magma_buf_new(gpu, io * sizeof(float)), *sb[2], *rb[2];
+    int ok = xb && wb && gb, failed = 0;
+    for (int i = 0; i < 2; i++) {
+        sb[i] = magma_buf_new(gpu, st * sizeof(float));
+        rb[i] = magma_buf_new(gpu, io * sizeof(float));
+        ok = ok && sb[i] && rb[i];
+    }
+    float *hist = malloc((st + io) * sizeof *hist), *res = malloc(io * sizeof *res);  // the inputs in order: state, then x
+    if (!ok || !hist || !res) {
+        printf("FAIL ple_conv: out of memory\n");
+        failed = 1;
+    }
+    double worst = 0, off = 0;
+    for (size_t c = 0; !failed && c < sizeof n_toks / sizeof n_toks[0]; c++) {
+        const uint32_t n = n_toks[c];
+        const uint64_t vals = (uint64_t)n * CH;
+        float *x = magma_buf_ptr(xb), *w = magma_buf_ptr(wb), *g = magma_buf_ptr(gb);
+        uint32_t r = 7 + n;
+#define NEXT ((float)((r = r * 1664525u + 1013904223u) >> 8) / 8388608.0f - 1.0f)
+        for (uint64_t i = 0; i < st + vals; i++) hist[i] = 3.0f * NEXT;
+        for (uint64_t i = 0; i < CH * TAPS; i++) w[i] = NEXT;
+        for (uint64_t i = 0; i < vals; i++) g[i] = NEXT, res[i] = NEXT;
+#undef NEXT
+        memcpy(x, hist + st, vals * sizeof *x);
+        for (int i = 0; i < 2; i++) {
+            memcpy(magma_buf_ptr(sb[i]), hist, st * sizeof(float));
+            memcpy(magma_buf_ptr(rb[i]), res, vals * sizeof(float));
+        }
+        magma_batch *b = magma_batch_begin(gpu);
+        int rc = !b || magma_k_ple_conv(b, CH, TAPS, DIL, n, (magma_arg){xb, 0}, (magma_arg){wb, 0}, (magma_arg){sb[0], 0},
+                                        (magma_arg){gb, 0}, (magma_arg){rb[0], 0}, err, sizeof err);
+        for (uint64_t t = 0; !rc && t < n; t++) {
+            const uint64_t at = t * CH * sizeof(float);
+            rc = magma_k_ple_conv(b, CH, TAPS, DIL, 1, (magma_arg){xb, at}, (magma_arg){wb, 0}, (magma_arg){sb[1], 0},
+                                  (magma_arg){gb, at}, (magma_arg){rb[1], at}, err, sizeof err);
+        }
+        if (b && magma_batch_end(b, err, sizeof err) != 0) rc = 1;
+        if (rc) {
+            printf("FAIL ple_conv, %u tokens: %s\n", n, err);
+            failed = 1;
+            break;
+        }
+        const float *y = magma_buf_ptr(rb[0]);
+        for (uint32_t t = 0; t < n; t++)
+            for (uint32_t ch = 0; ch < CH; ch++) {
+                double acc[2] = {0, 0}, size = 0;
+                for (uint32_t k = 0; k < TAPS; k++) {
+                    const uint32_t row = t + k * DIL;  // of hist
+                    acc[0] += (double)hist[(uint64_t)row * CH + ch] * w[ch * TAPS + k];
+                    acc[1] += (double)hist[(uint64_t)(row ? row - 1 : 0) * CH + ch] * w[ch * TAPS + k];
+                    size += fabs((double)hist[(uint64_t)row * CH + ch] * w[ch * TAPS + k]);
+                }
+                const uint64_t i = (uint64_t)t * CH + ch;
+                size += fabs((double)res[i]) + fabs((double)g[i]);
+                for (int o = 0; o < 2; o++) {
+                    const double e = fabs(y[i] - ((double)res[i] + g[i] + acc[o] / (1 + exp(-acc[o])))) / size;
+                    if (o) off = fmax(off, e);
+                    else worst = fmax(worst, e);
+                }
+            }
+        if (memcmp(magma_buf_ptr(sb[0]), hist + vals, st * sizeof(float)) ||
+            memcmp(magma_buf_ptr(sb[1]), hist + vals, st * sizeof(float))) {
+            printf("FAIL ple_conv, %u tokens: the state is not the last %d inputs\n", n, HIST);
+            failed = 1;
+        } else if (memcmp(y, magma_buf_ptr(rb[1]), vals * sizeof(float))) {
+            printf("FAIL ple_conv, %u tokens: the batch and the one-token calls differ\n", n);
+            failed = 1;
+        }
+    }
+    if (!failed) {
+        printf("%s ple_conv: %.1e at most of its terms' size from the CPU's doubles, %.1e with the taps one position off\n",
+               worst < 1e-6 && off > 1e-2 ? "ok" : "FAIL", worst, off);
+        failed = !(worst < 1e-6 && off > 1e-2);
+    }
+    free(hist);
+    free(res);
+    magma_buf_free(xb);
+    magma_buf_free(wb);
+    magma_buf_free(gb);
+    for (int i = 0; i < 2; i++) {
+        magma_buf_free(sb[i]);
+        magma_buf_free(rb[i]);
+    }
+    magma_gpu_close(gpu);
+    return failed;
+}
+
 // magma_k_rms_norm_gate bit for bit against magma_k_rms_norm then
 // magma_k_sigmoid_mul, or magma_k_swiglu with silu, into its own output and in place, with nothing
 // written past the rows: the DeltaNet's heads of 128, a row count off the 8 rows a threadgroup, rows
@@ -2553,8 +2655,8 @@ static int test_rms_norm_gate(void) {
     return failed;
 }
 
-// magma_k_conv_l2 bit for bit against magma_k_conv_steps with one window then
-// magma_k_l2_norm, outputs and live window, its window read from another window of the state and
+// magma_k_conv_l2 bit for bit against magma_k_conv then
+// magma_k_l2_norm, outputs and window, the window read from elsewhere in the state's buffer and
 // in place, with nothing written past them: the DeltaNet's shape over a token count off the runs,
 // batches shorter than the window, the longest window, heads of 32 and 256, none or all normed.
 static int test_conv_l2(void) {
@@ -2598,7 +2700,7 @@ static int test_conv_l2(void) {
             const magma_arg xa = {xb, 0}, wa = {wb, 0}, sa = {sb, 0}, rsa = {rsb, 0}, ya = {yb, 0}, rya = {ryb, 0},
                             wina = {sb, in_at}, rwina = {rsb, in_at};
             magma_batch *b = magma_batch_begin(gpu);
-            int rc = !b || magma_k_conv_steps(b, n_ch, dc, n_tok, 1, xa, wa, rwina, rsa, rya, err, sizeof err) ||
+            int rc = !b || magma_k_conv(b, n_ch, dc, n_tok, xa, wa, rwina, rsa, rya, err, sizeof err) ||
                      (n_norm && magma_k_l2_norm(b, head, n_norm, n_tok, n_ch, eps, rya, rya, err, sizeof err)) ||
                      magma_k_conv_l2(b, n_ch, head, n_norm, dc, n_tok, eps, xa, wa, wina, sa, ya, err, sizeof err);
             if (b && magma_batch_end(b, err, sizeof err) != 0) rc = 1;
@@ -3577,23 +3679,18 @@ static int test_guards(void) {
         memset(magma_buf_ptr(buf), 0, state);
         const magma_arg A = {buf, 0}, short_state = {buf, 16}, short_conv = {buf, state - conv_state + 16};
         int refused = 0;
-        refused += magma_k_gated_delta_net(b, 64, nk, nv, 1, 0, A, A, A, A, A, A, A, A, A, err, sizeof err) != 0;
-        refused += magma_k_gated_delta_net(b, hd, 0, nv, 1, 0, A, A, A, A, A, A, A, A, A, err, sizeof err) != 0;
-        refused += magma_k_gated_delta_net(b, hd, nk, nv, 0, 0, A, A, A, A, A, A, A, A, A, err, sizeof err) != 0;
+        refused += magma_k_gated_delta_net(b, 64, nk, nv, 1, 0, A, A, A, A, A, A, A, A, A, A, err, sizeof err) != 0;
+        refused += magma_k_gated_delta_net(b, hd, 0, nv, 1, 0, A, A, A, A, A, A, A, A, A, A, err, sizeof err) != 0;
+        refused += magma_k_gated_delta_net(b, hd, nk, nv, 0, 0, A, A, A, A, A, A, A, A, A, A, err, sizeof err) != 0;
         refused +=
-            magma_k_gated_delta_net(b, hd, nk, nv, 1, 0, A, A, A, A, A, A, A, short_state, A, err, sizeof err) != 0;
-        refused += magma_k_conv(b, nch, 1, 1, A, A, A, A, err, sizeof err) != 0;
-        refused += magma_k_conv(b, nch, MAGMA_CONV_MAX_DC + 1, 1, A, A, A, A, err, sizeof err) != 0;
-        refused += magma_k_conv(b, nch, dc, 1, A, A, short_conv, A, err, sizeof err) != 0;
+            magma_k_gated_delta_net(b, hd, nk, nv, 1, 0, A, A, A, A, A, A, A, short_state, A, A, err, sizeof err) != 0;
+        refused +=
+            magma_k_gated_delta_net(b, hd, nk, nv, 1, 0, A, A, A, A, A, A, A, A, short_state, A, err, sizeof err) != 0;
+        refused += magma_k_conv(b, nch, 1, 1, A, A, A, A, A, err, sizeof err) != 0;
+        refused += magma_k_conv(b, nch, MAGMA_CONV_MAX_DC + 1, 1, A, A, A, A, A, err, sizeof err) != 0;
+        refused += magma_k_conv(b, nch, dc, 1, A, A, short_conv, A, A, err, sizeof err) != 0;
+        refused += magma_k_conv(b, nch, dc, 1, A, A, A, short_conv, A, err, sizeof err) != 0;
         refused += magma_k_l2_norm(b, hd, nv * hd + 1, 1, 0, 1e-6f, A, A, err, sizeof err) != 0;
-        // A verification's kept states: none, more than its tokens, two where one state fits.
-        refused += magma_k_gated_delta_net_steps(b, hd, nk, nv, 2, nch, 0, A, A, A, A, A, A, A, A, A, A, err,
-                                               sizeof err) != 0;
-        refused += magma_k_gated_delta_net_steps(b, hd, nk, nv, 2, nch, 3, A, A, A, A, A, A, A, A, A, A, err,
-                                               sizeof err) != 0;
-        refused += magma_k_gated_delta_net_steps(b, hd, nk, nv, 2, nch, 2, A, A, A, A, A, A, A, A, A, A, err,
-                                               sizeof err) != 0;
-        refused += magma_k_conv_steps(b, nch, dc, 2, 3, A, A, A, A, A, err, sizeof err) != 0;
         // Ornith's attention: 16 query heads of 256 over 2 KV heads, a query row of 512 with its gate.
         const uint32_t ah = 256, anh = 16, ankv = 2, aqs = 2 * ah, n_rot = 64;
         const float scale = 0.0625f, base = 1e7f;
@@ -3626,13 +3723,10 @@ static int test_guards(void) {
                                         sizeof err) != 0;
         // The batched forms: two tokens a DeltaNet convolution row apart, two queries.
         const int accepted =
-            magma_k_gated_delta_net(b, hd, nk, nv, 1, 0, A, A, A, A, A, A, A, A, A, err, sizeof err) == 0 &&
-            magma_k_gated_delta_net(b, hd, nk, nv, 2, nch, A, A, A, A, A, A, A, A, A, err, sizeof err) == 0 &&
-            magma_k_conv(b, nch, dc, 1, A, A, A, A, err, sizeof err) == 0 &&
-            magma_k_conv(b, nch, dc, 2, A, A, A, A, err, sizeof err) == 0 &&
-            magma_k_gated_delta_net_steps(b, hd, nk, nv, 2, nch, 1, A, A, A, A, A, A, A, A, A, A, err, sizeof err) ==
-                0 &&
-            magma_k_conv_steps(b, nch, dc, 2, 2, A, A, A, A, A, err, sizeof err) == 0 &&
+            magma_k_gated_delta_net(b, hd, nk, nv, 1, 0, A, A, A, A, A, A, A, A, A, A, err, sizeof err) == 0 &&
+            magma_k_gated_delta_net(b, hd, nk, nv, 2, nch, A, A, A, A, A, A, A, A, A, A, err, sizeof err) == 0 &&
+            magma_k_conv(b, nch, dc, 1, A, A, A, A, A, err, sizeof err) == 0 &&
+            magma_k_conv(b, nch, dc, 2, A, A, A, A, A, err, sizeof err) == 0 &&
             magma_k_l2_norm(b, hd, 2 * nk, 1, 0, 1e-6f, A, A, err, sizeof err) == 0 &&
             magma_k_l2_norm(b, hd, 2 * nk, 2, nch, 1e-6f, A, A, err, sizeof err) == 0 &&
             magma_k_head_norm_rope(b, ah, anh, 1, aqs, aqs, n_rot, 5, base, 1e-6f, 0, A, A, A, err, sizeof err) == 0 &&
@@ -3646,7 +3740,7 @@ static int test_guards(void) {
                                     sizeof err) == 0 &&
             magma_k_sigmoid_mul(b, ah, anh, aqs, A, A, A, err, sizeof err) == 0;
         const int ran = magma_batch_end(b, err, sizeof err) == 0;  // the accepted ones, on zeros
-        failed = report(refused == 25 && accepted && ran,
+        failed = report(refused == 23 && accepted && ran,
                         "DeltaNet and attention launchers refuse heads of 64 or 128, no heads, no tokens or queries, "
                         "a window of 1 or past MAGMA_CONV_MAX_DC, uneven head groups, a cache not in whole blocks, odd rotary, short "
                         "arguments, too many verification queries, a cache past their blocks or misplaced dense ones, "
@@ -7307,6 +7401,7 @@ int magma_selftest(void) {
     failed |= test_pause();
     failed |= test_argmax();
     failed |= test_causal_mask();
+    failed |= test_ple_conv();
     failed |= test_rms_norm_gate();
     failed |= test_conv_l2();
     failed |= test_gdn_scan();

@@ -173,8 +173,8 @@ static inline void rt_tile(
     constexpr int H = FMT == RT_Q6_K || FMT == RT_IQ4_XS ? 4 : 8, G = FMT == RT_Q6_K || FMT == RT_IQ4_XS ? 16 : 4;
     constexpr int T = NF * 64;
     const int ne0 = args.ne0, ne1 = args.ne1;
-    const ushort fm = ((tiisg >> 2) & 4) | ((tiisg >> 1) & 3);
-    const ushort fn = (((tiisg >> 2) & 2) << 1) | ((tiisg & 1) << 1);
+    const ushort fm = mma_row(tiisg);
+    const ushort fn = mma_col(tiisg);
     const ushort c = fn >> 1;
     const uint lb = H * (fm >> 1) + 2 * (fm & 1);
     constexpr int CH = 2 * NF;

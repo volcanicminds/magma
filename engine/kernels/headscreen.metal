@@ -41,8 +41,9 @@ kernel void headscreen_turn(
         part[0][sg] = base;
         part[1][sg] = nn;
     }
+    // Barriers only where a value changes thread: the load, the signs, the radix 4 step and the maximum all
+    // give thread tid the values tid + HS_THREADS m.
     for (int round = 0; round < MAGMA_HS_ROUNDS; ++round) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int i = tid; i < MAGMA_HS_DIM; i += HS_THREADS) x[i] *= signs[round*MAGMA_HS_DIM + i];
         for (int s = 0; s < 9; s += 3) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -69,7 +70,6 @@ kernel void headscreen_turn(
             x[c + 1536] = (s1 - s3)*k;
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     float top = 0;
     for (int i = tid; i < MAGMA_HS_DIM; i += HS_THREADS) top = max(top, fabs(x[i]));
     top = simd_max(top);

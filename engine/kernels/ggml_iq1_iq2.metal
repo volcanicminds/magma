@@ -1,11 +1,13 @@
 // llama.cpp's Metal matrix-vector kernels for IQ2_XXS, IQ2_S, IQ1_S and IQ1_M, the types of GSQ-RCO's
 // experts that ggml.metal lacks. Copied from llama.cpp at commit
-// d7b28968306207fd176e7ff10796ccb6be607865, function bodies unchanged:
+// d7b28968306207fd176e7ff10796ccb6be607865, function bodies unchanged but for the two changes below:
 //   ggml/src/ggml-common.h                      block layouts and iq1m_scale_t (lines 409-413, 424-430,
 //       453-458, 461-466, 469-472)
 //   ggml/src/ggml-metal/kernels/mul_mv.metal    the iq2_xxs, iq2_s, iq1_s and iq1_m kernels (lines
 //       2846-2976, 3394-3529, 3531-3652, 3654-3785)
-// Changes: ggml_half is typedef'd to half here (ggml.metal writes half in its blocks). The grids are
+// Changes: ggml_half is typedef'd to half here (ggml.metal writes half in its blocks); the four
+// kernels can split a short row's blocks among lane groups (FC_mul_mv_split, FC_mul_mv_nrep) and store
+// their sums through helper_mv_iq_reduce_and_write, as ggml.metal's IQ kernels. The grids are
 // in iq1_iq2_tables.h, the rest (QK_K, FOR_UNROLL, the FC constants) in ggml.metal, which gpu.m
 // concatenates before this file; the gathered kernels of these types are iq_rows.metal's.
 // Host side: src/kernels.c, as for ggml.metal.

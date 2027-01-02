@@ -8,16 +8,21 @@ using namespace metal;
 // and rope_multi for the attention heads; sigmoid and mul for its gate; set_rows for the f16 cache).
 // Infinities are avoided on purpose: the library is built with fast math, which assumes none.
 
-// Sum of a[i]*b[i] over the n values of a row, returned to every thread of the threadgroup.
-// Threadgroups are a multiple of 32 threads; partial holds 32 floats.
-static inline float row_dot(device const float * a, device const float * b, int n, threadgroup float * partial,
-                            ushort tid, ushort ntg, ushort lane, ushort sg) {
-    float ss = 0.0f;
-    for (int i = tid; i < n; i += ntg) ss += a[i]*b[i];
+// The sum of the threads' parts ss, returned to every thread of the threadgroup. Threadgroups are a
+// multiple of 32 threads; partial holds 32 floats.
+static inline float row_sum(float ss, threadgroup float * partial, ushort ntg, ushort lane, ushort sg) {
     ss = simd_sum(ss);
     if (lane == 0) partial[sg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return simd_sum(lane < ntg/32 ? partial[lane] : 0.0f);
+}
+
+// Sum of a[i]*b[i] over the n values of a row, by row_sum.
+static inline float row_dot(device const float * a, device const float * b, int n, threadgroup float * partial,
+                            ushort tid, ushort ntg, ushort lane, ushort sg) {
+    float ss = 0.0f;
+    for (int i = tid; i < n; i += ntg) ss += a[i]*b[i];
+    return row_sum(ss, partial, ntg, lane, sg);
 }
 
 // Where row r of a norm kernel starts (magma_kargs_norm): groups of contiguous rows, group_stride
@@ -77,17 +82,25 @@ kernel void l2_norm(
 // channel's weights w[c][0..d_conv), as llama.cpp's ssm_conv and silu. Then the state, [d_conv -
 // 1][n_ch] oldest first, drops its oldest input and keeps x[t][c]. x and y hold n_ch values per
 // token. The host bounds d_conv >= 2.
-// state holds n_snap windows of d_conv - 1 inputs: the first is the live one, written after the
-// last token (taped, after the tape's n_pend rows: magma_kargs_conv), and window s gets the live
-// window as it was s tokens before the last. The window
+// The window is read from state_in and written to state after the last token (taped, after the tape's
+// n_pend rows: magma_kargs_conv). The window
 // and the weights stay in registers (through device memory each token's state
 // reads waited on its writes): the loops run to MAGMA_CONV_MAX_DC, unrolled, each step guarded by
 // d_conv, so no register array takes a runtime index. Each thread reads its own channel of
-// state_in and of the tape before it writes any window or tape row, so state_in may be any window
-// of state. The fold's rows enter the window as a token's input does, without an output.
+// state_in and of the tape before it writes the window or a tape row, so state_in may be
+// state. The fold's rows enter the window as a token's input does, without an output.
 // FC_deltanet_tape false (the host's pick for n_pend 0, untaped) compiles the fold and the tape
 // out: their code alone cost the one-token decode 0.15 ms a token (5.114r, kerneltime).
 constant bool FC_deltanet_tape [[function_constant(FC_DELTANET_TAPE)]];
+
+// A channel's window of d_conv - 1 inputs, oldest first, drops its oldest and takes xc. s's spare last
+// entry keeps the shift's s[k + 1] inside the array.
+static inline void window_push(thread float (&s)[MAGMA_CONV_MAX_DC], float xc, int dc) {
+    FOR_UNROLL (short k = 0; k < MAGMA_CONV_MAX_DC - 1; k++) {
+        if (k + 2 < dc) s[k] = s[k + 1];
+        else if (k + 2 == dc) s[k] = xc;
+    }
+}
 
 kernel void deltanet_conv(
         constant magma_kargs_conv & args,
@@ -103,9 +116,8 @@ kernel void deltanet_conv(
     const int dc = args.d_conv;
     const int n_pend = FC_deltanet_tape ? args.n_pend : 0;
     const bool taped = FC_deltanet_tape && args.taped;
-    const uint64_t window = (uint64_t) (dc - 1)*args.n_ch;
     device const float * wc = w + (uint64_t) c*dc;
-    float s[MW + 1], wk[MW];  // s's spare last entry keeps the shift's s[k + 1] inside the array
+    float s[MW + 1], wk[MW];
     FOR_UNROLL (short k = 0; k <= MW; k++) s[k] = 0.0f;
     FOR_UNROLL (short k = 0; k < MW; k++) {
         wk[k] = 0.0f;
@@ -116,10 +128,7 @@ kernel void deltanet_conv(
     }
     for (int t = 0; t < n_pend; ++t) {
         const float xc = tape[(uint64_t) t*args.n_ch + c];
-        FOR_UNROLL (short k = 0; k < MW; k++) {
-            if (k + 2 < dc) s[k] = s[k + 1];
-            else if (k + 2 == dc) s[k] = xc;
-        }
+        window_push(s, xc, dc);
     }
     if (taped) {
         FOR_UNROLL (short k = 0; k < MW; k++) {
@@ -135,18 +144,9 @@ kernel void deltanet_conv(
         float acc = 0.0f;
         FOR_UNROLL (short k = 0; k < MW; k++) acc = fma(s[k], wk[k], acc);
         acc = fma(xc, wl, acc);
-        FOR_UNROLL (short k = 0; k < MW; k++) {
-            if (k + 2 < dc) s[k] = s[k + 1];
-            else if (k + 2 == dc) s[k] = xc;
-        }
+        window_push(s, xc, dc);
         y[at] = acc/(1.0f + exp(-acc));
         if (taped) tape[at] = xc;
-        const int snap = args.n_tok - 1 - t;
-        if (snap > 0 && snap < args.n_snap) {
-            FOR_UNROLL (short k = 0; k < MW; k++) {
-                if (k + 1 < dc) state[snap*window + (uint64_t) k*args.n_ch + c] = s[k];
-            }
-        }
     }
     if (!taped) {
         FOR_UNROLL (short k = 0; k < MW; k++) {
@@ -197,10 +197,7 @@ kernel void conv_l2(
         float acc = 0.0f;
         FOR_UNROLL (short k = 0; k < MW; k++) acc = fma(s[k], wk[k], acc);
         acc = fma(xc, wl, acc);
-        FOR_UNROLL (short k = 0; k < MW; k++) {
-            if (k + 2 < dc) s[k] = s[k + 1];
-            else if (k + 2 == dc) s[k] = xc;
-        }
+        window_push(s, xc, dc);
         const float v = acc/(1.0f + exp(-acc));
         if (norm) {
             const float run = simd_sum(0.0f + v*v);
@@ -499,7 +496,7 @@ template [[host_name("kv_to_q8_0_v4")]] kernel kv_to_q8_0_k kv_to_q8_0_t<true>;
 
 // y = silu(g) * u, one value per thread.
 kernel void swiglu(
-        constant magma_kargs_swiglu & args,
+        constant magma_kargs_count & args,
         device const float * g,
         device const float * u,
         device       float * y,
@@ -571,7 +568,7 @@ template [[host_name("rms_norm_silu")]] kernel rms_norm_gate_k rms_norm_gate_t<t
 // simdgroup s sums values 32s to 32s + 31, then one simd_sum over the four partial sums with zeros
 // after them. Fast math lets the compiler reorder o * scale * w * gate within one thread (it did,
 // 1 ulp apart on a third of the values), so o * scale and its product with w each pass through
-// threadgroup memory to another thread, which keeps the separate launches' order. state_in may be
+// the neighbouring lane (simd_shuffle_xor), which keeps the separate launches' order. state_in may be
 // state: each thread reads its part of a row before writing it. One state is kept, and a
 // verification's rows wait on the tape to be folded in by the next launch (magma_kargs_dn_tail).
 // The host checks hd = 128; threadgroup memory holds 400 floats.
@@ -716,8 +713,9 @@ kernel void deltanet_tail(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // The RMSNorm of the head's output, then its gate.
+        float v = 0.0f;
         if (sg < 4) {
-            const float v = o[sg*32 + lane];
+            v = o[tid];
             float ss = 0.0f;
             ss += v*v;
             ss = simd_sum(ss);
@@ -726,15 +724,8 @@ kernel void deltanet_tail(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 128) {
             const float sc = 1.0f/sqrt(simd_sum(lane < 4 ? part[8 + lane] : 0.0f)/hd + args.eps);
-            o[tid] = o[tid]*sc;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid >= 128 && tid < 256) {
-            kn[tid - 128] = o[tid - 128]*w[tid - 128];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 128) {
-            const float nm = kn[tid];
+            const float xs = simd_shuffle_xor(v*sc, 1);           // the neighbour's value, scaled
+            const float nm = simd_shuffle_xor(xs*w[tid ^ 1], 1);  // and back, normed
             const float g = z[(uint64_t) t*args.z_stride + h*128 + tid];
             y[(uint64_t) (t*args.nv + (int) h)*128 + tid] = args.silu_gate ? g/(1.0f + exp(-g))*nm : nm*sigmoid(g);
         }
@@ -752,7 +743,7 @@ constexpr constant thread_scope magma_thread_scope_system = static_cast<thread_s
 
 // One simdgroup per token: softmax over its router logits, the n_used most probable experts
 // (highest first, ties to the lower id), their probabilities over the sum of the n_norm most
-// probable, clamped from below at min_sum. Each lane holds experts lane, lane + 32, ...; the host
+// probable, clamped from below at MAGMA_MOE_MIN_WEIGHT_SUM. Each lane holds experts lane, lane + 32, ...; the host
 // bounds n_expert by MAGMA_ROUTE_MAX_EXPERTS, n_norm by n_expert and 32, n_used by n_norm.
 // Streaming's service reads ids and the guess on the CPU at the pause that follows, while the
 // command buffer runs: the stores are system-coherent and fenced at system scope before the
@@ -802,7 +793,7 @@ static inline void route_one(
         }
         wsum += top/sum;
     }
-    wsum = max(wsum, args.min_sum);
+    wsum = max(wsum, MAGMA_MOE_MIN_WEIGHT_SUM);
     if (lane < args.n_used) {
         ids[lane] = mine_e;
         weights[lane] = mine/wsum;
@@ -888,7 +879,7 @@ kernel void moe_combine(
 
 // y = a + b, one value per thread; y may be a or b.
 kernel void add(
-        constant magma_kargs_add & args,
+        constant magma_kargs_count & args,
         device const float * a,
         device const float * b,
         device       float * y,
@@ -955,8 +946,8 @@ kernel void hc_mixed(
 }
 
 // The shared expert's gate and up with swiglu's SwiGLU after them in one launch,
-// Q8_0 rows for one vector: each threadgroup runs kernel_mul_mv_q8_0_f32_impl's loop and
-// helper_mv_reduce_and_write's reduction (ggml.metal, copied, the tuned kernel left as it is) on
+// Q8_0 rows for one vector: each threadgroup runs kernel_mul_mv_q8_0_f32_impl's loop (ggml.metal,
+// copied, the tuned kernel left as it is) and helper_mv_reduce_and_write's sums (helper_mv_totals_nt) on
 // N_R0_Q8_0 rows of the gate and the same rows of the up, one pass over the vector for both, so
 // each sum is that kernel's bit for bit; the first lane then writes swiglu's x/(1 + exp(-x))*u.
 // Grid: ne01/N_R0_Q8_0 threadgroups of FC_mul_mv_nsg simdgroups; 32*4*2*N_R0_Q8_0 bytes of
@@ -988,7 +979,7 @@ kernel void kernel_mul_mv_q8_0_swiglu_f32(
         ax[row] = (device const block_q8_0 *) ((row < NR0 ? src0g : src0u) + (uint64_t)(r0 + row%NR0)*args.nb01);
     }
 
-    float sumf[NR] = { 0.f };
+    float sumf[1][NR] = { { 0.f } };
 
     const short ix = tiisg/(NW/NQ);
     const short il = tiisg%(NW/NQ);
@@ -1012,45 +1003,27 @@ kernel void kernel_mul_mv_q8_0_swiglu_f32(
                 sumq += qs[i] * yl[i];
             }
 
-            sumf[row] += sumq*ax[row][ib].d;
+            sumf[0][row] += sumq*ax[row][ib].d;
         }
 
         yb += NSG*NQ*QK8_0;
     }
 
-    threadgroup float * shmem_f32[NR];
-
-    for (short row = 0; row < NR; ++row) {
-        shmem_f32[row] = (threadgroup float *) shmem + NW*row;
-
-        if (sgitg == 0) {
-            shmem_f32[row][tiisg] = 0.0f;
-        }
-
-        sumf[row] = simd_sum(sumf[row]);
+    float tot[1][NR];
+    if (!helper_mv_totals_nt<NR, 1>(sumf, NSG, tiisg, sgitg, shmem, tot) || tiisg != 0) return;
+    for (short row = 0; row < NR0 && r0 + row < args.ne01; ++row) {
+        const float x = tot[0][row];
+        dst[r0 + row] = x/(1.0f + exp(-x))*tot[0][NR0 + row];
     }
+}
 
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (short row = 0; row < NR; ++row) {
-        if (tiisg == 0) {
-            shmem_f32[row][sgitg] = sumf[row];
-        }
+// hc_mixed's value c of one vector from its 4 gates, in stream order.
+static inline float hc_mean4(device const float * xn, int n, int c, thread const float (&g)[4]) {
+    float acc = 0.0f;
+    for (int s = 0; s < 4; ++s) {
+        acc += xn[(uint64_t) s*n + c]*sigmoid(g[s]);
     }
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float tot[NR];
-    for (short row = 0; row < NR; ++row) {
-        tot[row] = simd_sum(shmem_f32[row][tiisg]);
-    }
-
-    if (tiisg == 0 && sgitg == 0) {
-        for (short row = 0; row < NR0 && r0 + row < args.ne01; ++row) {
-            const float x = tot[row];
-            dst[r0 + row] = x/(1.0f + exp(-x))*tot[NR0 + row];
-        }
-    }
+    return acc/4;
 }
 
 // qwen4exp's up product of one vector with the mixed stream in its epilogue, for
@@ -1074,11 +1047,7 @@ kernel void kernel_mul_mv_q8_0_hc_mixed_f32(
     float g[hc];
     kernel_mul_mv_q8_0_sg_rows<hc>(args, src0, src1, c, n, 0, 0, tiisg, g);
     if (tiisg != 0) return;
-    float acc = 0.0f;
-    for (int s = 0; s < hc; ++s) {
-        acc += xn[(uint64_t) s*n + c]*sigmoid(g[s]);
-    }
-    y[c] = acc/hc;
+    y[c] = hc_mean4(xn, n, c, g);
 }
 
 // The same for a Q6_K matrix of rows of one block: each simdgroup takes
@@ -1121,11 +1090,7 @@ kernel void kernel_mul_mv_q6_K_hc_mixed_f32(
         g[NR0 + row] = simd_sum(ln.ix == 0 ? odd : 0.f);
     }
     if (tiisg != 0) return;
-    float acc = 0.0f;
-    for (int s = 0; s < hc; ++s) {
-        acc += xn[(uint64_t) s*n + c]*sigmoid(g[s]);
-    }
-    y[c] = acc/hc;
+    y[c] = hc_mean4(xn, n, c, g);
 }
 
 // qwen4exp's up product with the mixed streams in its epilogue, for a batched
@@ -1234,10 +1199,7 @@ kernel void hc_combine_norm(
         res[i] = v;
         ss += v*v;
     }
-    ss = simd_sum(ss);
-    if (lane == 0) partial[sg] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float scale = 1.0f/sqrt(simd_sum(lane < ntg/32 ? partial[lane] : 0.0f)/args.n + args.eps);
+    const float scale = 1.0f/sqrt(row_sum(ss, partial, ntg, lane, sg)/args.n + args.eps);
     for (int i = tid; i < args.n; i += ntg) y[i] = res[i]*scale*w[i];
 }
 
@@ -1363,8 +1325,8 @@ kernel void qsa_score_t(
     const int n_pool = (args.pos + t0 + n_t)/args.pool;
     const int p0 = ((int) tg.x*MAGMA_QSA_NSG + (int) sg)*8*T;
     if (p0 >= n_pool) return;
-    const short fm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
-    const short fn = (((lane >> 2) & 2) << 1) | ((lane & 1) << 1);
+    const short fm = mma_row(lane);
+    const short fn = mma_col(lane);
     const short u = fn/2;
     // Rows past the tile's pools read the last one; their scores are not stored.
     device const half * kr[T];
@@ -1444,6 +1406,7 @@ kernel void causal_mask(
 
 // One digit of qsa_list's radix select, its keys counted in histo: the buckets' totals, then the
 // bucket holding the desired-th key from the top. Returns whether it holds just the keys still wanted.
+// The next call writes found only past two barriers, so none follows its read here.
 static inline bool qsa_digit(
         threadgroup atomic_uint * histo,
         threadgroup uint * total,
@@ -1480,9 +1443,7 @@ static inline bool qsa_digit(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     prefix |= found[0] << (uint) shift;
     desired -= found[1];
-    const bool whole = found[2] == desired;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return whole;
+    return found[2] == desired;
 }
 
 // The most words of a thread's marks: 32 pools a word, 262,144 pools over 1,024 threads.
@@ -1557,7 +1518,6 @@ kernel void qsa_list(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint marked = 0;
         for (int g = 0; g < (int) nsg; ++g) marked += part_kept[g];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         // Fewer marked than wanted: the floor was too high, every pool is looked at.
         if (marked < (uint) args.n_top)
             for (int w = 0; w < n_word; ++w) live[w] = 0xFFFFFFFFu >> (uint) max(0, 32 - (hi - lo - 32*w));
@@ -1612,7 +1572,6 @@ kernel void qsa_list(
     // The run's kept pools: all of them, or those above the threshold and its ties ranked in time.
     const uint kept = all ? (uint) (hi - lo) : above + min(ties, keep_ties - min(rank, keep_ties));
     const uint kept_before_lane = simd_prefix_exclusive_sum(kept), sg_kept = simd_sum(kept);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane == 0) part_kept[sg] = sg_kept;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint kept_all = 0, at = kept_before_lane;
@@ -1645,7 +1604,7 @@ static inline void argmax_merge(thread int32_t & key, thread int32_t & id) {
     key = top;
 }
 
-// Argmax, pass 1: threadgroup g reduces values [g*chunk, min(n, (g+1)*chunk)) to the largest key
+// Argmax, pass 1: threadgroup g reduces the g-th MAGMA_ARGMAX_CHUNK values to the largest key
 // (MAGMA_ARGMAX_KEY) and its lowest index, written to part[2g] and part[2g + 1]. Each thread scans
 // its values in index order and keeps the first of equal keys; a thread's first value is always
 // taken, so a run of NaN still yields its lowest index. The host makes every chunk non-empty.
@@ -1660,7 +1619,7 @@ kernel void argmax_part(
         ushort sg   [[simdgroup_index_in_threadgroup]],
         ushort nsg  [[simdgroups_per_threadgroup]]) {
     threadgroup int32_t keys[32], ids[32];
-    const int lo = (int) g*args.chunk, hi = min(args.n, lo + args.chunk);
+    const int lo = (int) g*MAGMA_ARGMAX_CHUNK, hi = min(args.n, lo + MAGMA_ARGMAX_CHUNK);
     int32_t key = MAGMA_ARGMAX_LOWEST, id = INT_MAX;
     for (int i = lo + tid; i < hi; i += ntg) {
         const int32_t b = as_type<int32_t>(x[i]);

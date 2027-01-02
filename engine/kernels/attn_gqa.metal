@@ -12,6 +12,13 @@ using namespace metal;
 // f32. A chunk whose mask hides every position is skipped, and positions at or past n_kv are
 // neither read nor counted; the library is built with fast math, so maxima start at -FLT_MAX/2.
 
+// Where a workgroup's partial of value d, a multiple of 2, of row rid = query * n_head + head goes, in
+// the vector kernel's layout: for each value index i of 4, the NWG workgroups' float4 side by side.
+static inline uint64_t gqa_out_at(int rid, int d, int iwg) {
+    constexpr int D = MAGMA_FA_GQA_D, NWG = MAGMA_FA_GQA_NWG;
+    return ((uint64_t) rid*(D/4)*NWG + NWG*(d/4) + iwg)*4 + d%4;
+}
+
 kernel void fa_gqa(
         constant magma_kargs_fa_gqa & args,
         device const float * q,
@@ -33,7 +40,9 @@ kernel void fa_gqa(
     threadgroup half  * sq = (threadgroup half *) shmem;  // [G][D]
     threadgroup float * ss = shmem + G*D/2;                 // [G][C] scores, then P
     threadgroup float * sd = ss + G*C;                      // [G][G] the rescale's diagonal
-    threadgroup float * sx = sd + G*G + sg*64;              // [NSG][8][8] an output tile on its way out
+
+    const short fm = mma_row(lane);
+    const short fn = mma_col(lane);
 
     q    += (uint64_t) r*args.q_row + (uint64_t) g*G*args.q_stride;
     mask += (uint64_t) r*args.mask_row;
@@ -146,8 +155,7 @@ kernel void fa_gqa(
         threadgroup_barrier(mem_flags::mem_threadgroup);  // the next chunk rewrites ss and sd
     }
 
-    // The vector kernel's layout: row rid = query * n_head + head holds, for each value index i of
-    // 4, the NWG workgroups' float4 side by side; every row's sum and maximum per workgroup follow.
+    // gqa_out_at's layout, every row's sum and maximum per workgroup after it
     const int row0 = r*args.n_head + g*G;
     device float * dst1 = tmp + (uint64_t) ntg.z*args.n_head*D*NWG;
     if (lane == 0) {
@@ -160,15 +168,8 @@ kernel void fa_gqa(
     }
 #pragma clang loop unroll(full)
     for (short t = 0; t < DT; ++t) {
-        simdgroup_store(o[t], sx, 8);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-#pragma clang loop unroll(full)
-        for (short e = lane; e < 64; e += 32) {
-            const short h = e/8;
-            const int d = 8*(DT*sg + t) + e%8;
-            tmp[((uint64_t) (row0 + h)*(D/4)*NWG + NWG*(d/4) + iwg)*4 + d%4] = sx[e];
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        *((device float2 *) (tmp + gqa_out_at(row0 + fm, 8*(DT*sg + t) + fn, iwg))) =
+            reinterpret_cast<thread float2 &>(o[t].thread_elements());
     }
 }
 
@@ -250,10 +251,9 @@ kernel void fa_gqa_sparse_t(
     // chunk's scores while another may still read this one's P
     threadgroup float * ss = shmem + G*D/2;
     threadgroup float * sd = ss + 2*G*C;                    // [G] the rescale's factors, then 1/S
-    threadgroup float * sx = sd + G + sg*64;                // [NSG][8][8] an output tile on its way out
 
-    const short fm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
-    const short fn = (((lane >> 2) & 2) << 1) | ((lane & 1) << 1);
+    const short fm = mma_row(lane);
+    const short fn = mma_col(lane);
 
     q    += (uint64_t) r*args.q_row + (uint64_t) g*G*args.q_stride;
     idx  += (uint64_t) r*args.idx_row;
@@ -388,17 +388,14 @@ kernel void fa_gqa_sparse_t(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma clang loop unroll(full)
         for (short t = 0; t < DT; ++t) {
-            simdgroup_store(o[t], sx, 8);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-#pragma clang loop unroll(full)
-            for (short e = lane; e < 64; e += 32) {
-                const short h = e/8, c = e%8;
-                const int d = 8*DT*sg + 32*(t/4) + 8*(c/2) + 2*(t%4) + c%2;
-                // sigmoid_mul's step on the value as it would have stored it
-                const float y = sx[e]*sd[h];
-                tmp[(uint64_t) (row0 + h)*D + d] = args.gated ? y*sigmoid(q[h*args.q_stride + D + d]) : y;
+            const int d = 8*DT*sg + 32*(t/4) + 8*u + 2*(t%4);
+            // sigmoid_mul's step on the values as it would have stored them
+            float2 y = reinterpret_cast<thread float2 &>(o[t].thread_elements())*sd[fm];
+            if (args.gated) {
+                device const float * z = q + fm*args.q_stride + D + d;
+                y *= float2(sigmoid(z[0]), sigmoid(z[1]));
             }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            *((device float2 *) (tmp + (uint64_t) (row0 + fm)*D + d)) = y;
         }
         return;
     }
@@ -415,15 +412,8 @@ kernel void fa_gqa_sparse_t(
     }
 #pragma clang loop unroll(full)
     for (short t = 0; t < DT; ++t) {
-        simdgroup_store(o[t], sx, 8);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-#pragma clang loop unroll(full)
-        for (short e = lane; e < 64; e += 32) {
-            const short h = e/8, c = e%8;
-            const int d = 8*DT*sg + 32*(t/4) + 8*(c/2) + 2*(t%4) + c%2;
-            tmp[((uint64_t) (row0 + h)*(D/4)*NWG + NWG*(d/4) + iwg)*4 + d%4] = sx[e];
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        *((device float2 *) (tmp + gqa_out_at(row0 + fm, 8*DT*sg + 32*(t/4) + 8*u + 2*(t%4), iwg))) =
+            reinterpret_cast<thread float2 &>(o[t].thread_elements());
     }
 }
 

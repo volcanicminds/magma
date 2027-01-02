@@ -78,10 +78,17 @@ static const mv_type *mv_type_of(uint32_t type) {
 // lane groups that split each row's blocks (the IQ kernels' split variants), 1 when the row is whole.
 typedef struct {
     const char *kernel;
+    const char *hc_mixed;  // the kernel that fuses this launch with hc_mixed (magma_k_matvec_hc_mixed), or NULL
     short nsg, nr0;
     short nrep;
     uint32_t rows_per_group;
 } mv_launch;
+
+// A simdgroup per channel, its rows the channel's in each of MM64_HC streams (ops.metal), computed as the
+// launch with simdgroups of their own rows computes them: kernel_mul_mv_q8_0_sg_f32 and its _r4, and
+// kernel_mul_mv_q6_K_k256_f32, whose 2 N_R0_Q6_K rows are one channel's 4.
+#define MV_HC_Q8_0 "kernel_mul_mv_q8_0_hc_mixed_f32"
+#define MV_HC_Q6_K "kernel_mul_mv_q6_K_hc_mixed_f32"
 
 // Below this many threadgroups a type with a one-row kernel switches to it, doubling the simdgroups
 // in flight: Qwen4's hyper-connection down and inject products (Q6_K, 260 rows) give 65 threadgroups
@@ -97,23 +104,24 @@ static const struct {
     uint32_t type, ncols, nrows;
     const char *kernel;
     short nsg, nr0;
+    const char *hc_mixed;
 } MV_SHAPES[] = {
     // Qwen4's 38 products a step and Ornith's 10: 1.781 ms against 1.846, 0.471 against 0.490
-    {MAGMA_T_Q5_K, 4096, 2048, "kernel_mul_mv_q5_K_f32", 4, N_R0_Q5_K},
+    {MAGMA_T_Q5_K, 4096, 2048, "kernel_mul_mv_q5_K_f32", 4, N_R0_Q5_K, NULL},
     // Ornith's output head: 2.186 ms against 2.245
-    {MAGMA_T_Q5_K, 2048, 248320, "kernel_mul_mv_q5_K_r8_f32", N_SG_Q5_K, 8},
+    {MAGMA_T_Q5_K, 2048, 248320, "kernel_mul_mv_q5_K_r8_f32", N_SG_Q5_K, 8, NULL},
     // Qwen4's 62 hyper-connection up products a step, four rows a simdgroup in place of two:
     // 1.106 ms against 1.25
-    {MAGMA_T_Q8_0, 256, 8192, "kernel_mul_mv_q8_0_sg_r4_f32", N_SG_Q8_0, 4},
+    {MAGMA_T_Q8_0, 256, 8192, "kernel_mul_mv_q8_0_sg_r4_f32", N_SG_Q8_0, 4, MV_HC_Q8_0},
 };
 
-// nrows 0: the default grouping (magma_k_rows_per_group, the gathered products), which every other
-// grouping divides, except the one-pass Q8_0 and one-block Q6_K groupings, which nrows must fill
+// nrows 0: the default grouping, the gathered products', which every other grouping divides, except the one-pass Q8_0 and one-block Q6_K groupings, which nrows must fill
 // exactly. n_tok 1 takes MV_SHAPES' launch for its shape.
 static mv_launch launch_of(const mv_type *t, uint32_t ncols, uint32_t nrows, uint32_t n_tok) {
     for (size_t i = 0; n_tok == 1 && i < sizeof MV_SHAPES / sizeof MV_SHAPES[0]; i++)
         if (MV_SHAPES[i].type == t->type && MV_SHAPES[i].ncols == ncols && MV_SHAPES[i].nrows == nrows)
             return (mv_launch){.kernel = MV_SHAPES[i].kernel,
+                               .hc_mixed = MV_SHAPES[i].hc_mixed,
                                .nsg = MV_SHAPES[i].nsg,
                                .nr0 = MV_SHAPES[i].nr0,
                                .nrep = 1,
@@ -131,6 +139,7 @@ static mv_launch launch_of(const mv_type *t, uint32_t ncols, uint32_t nrows, uin
             // each: this kernel gives each of nsg simdgroups its own rows instead, the same sums,
             // and reads no row past the matrix since the rows fill whole threadgroups.
             l.kernel = "kernel_mul_mv_q8_0_sg_f32";
+            l.hc_mixed = MV_HC_Q8_0;
             l.rows_per_group = (uint32_t)l.nr0 * (uint32_t)l.nsg;
             return l;
         }
@@ -150,6 +159,7 @@ static mv_launch launch_of(const mv_type *t, uint32_t ncols, uint32_t nrows, uin
         // in turn, so half its lanes would idle; this one gives each half its own rows, and reads no
         // row past the matrix since the rows fill whole threadgroups.
         l.kernel = "kernel_mul_mv_q6_K_k256_f32";
+        l.hc_mixed = MV_HC_Q6_K;
         l.rows_per_group *= 2;
         return l;
     }
@@ -196,11 +206,6 @@ static mv_launch launch_id(const mv_type *t, uint32_t ncols) {
     return l;
 }
 
-uint32_t magma_k_rows_per_group(uint32_t type, uint32_t ncols) {
-    const mv_type *t = mv_type_of(type);
-    return t ? launch_of(t, ncols, 0, 1).rows_per_group : 0;
-}
-
 int magma_k_matvec_id_has(uint32_t type) {
     const mv_type *t = mv_type_of(type);
     return t && (t->kernel_id || id_rows_of(type)) && t->kernel_mm_id;
@@ -214,6 +219,17 @@ const char *magma_k_matvec_kernel(uint32_t type, uint32_t ncols, uint32_t nrows)
 // Whether the byte ranges [a, a + a_len) and [b, b + b_len) share a byte of one buffer.
 static int overlaps(magma_arg a, uint64_t a_len, magma_arg b, uint64_t b_len) {
     return a.buf == b.buf && a_len && b_len && a.offset < b.offset + b_len && b.offset < a.offset + a_len;
+}
+
+// Opens a concurrent group unless the caller's is open; group_close ends only the one opened here.
+static int group_open(magma_batch *b) {
+    const int own = !magma_batch_in_group(b);
+    if (own) magma_batch_concurrent(b, 1);
+    return own;
+}
+
+static void group_close(magma_batch *b, int own) {
+    if (own) magma_batch_concurrent(b, 0);
 }
 
 // The argument holds `bytes` bytes inside its buffer, at an aligned offset.
@@ -371,25 +387,24 @@ static const mv_multi_t MV_MULTI[] = {
      {NULL, NULL, "kernel_mul_mv_bf16_f32_4_t2", "kernel_mul_mv_bf16_f32_4_t3", "kernel_mul_mv_bf16_f32_4_t4"}},
 };
 
-static const mv_multi_t *mv_multi(const char *kernel, uint32_t ncols, uint32_t nrows, uint32_t n_tok) {
-    if (n_tok < 2 || n_tok > MV_MULTI_MAX) return NULL;
+// A 1-vector kernel's variants on such a matrix, NULL for none.
+static const mv_multi_t *mv_multi(const char *kernel, uint32_t ncols, uint32_t nrows) {
     for (size_t i = 0; i < sizeof MV_MULTI / sizeof MV_MULTI[0]; i++)
         if (strcmp(MV_MULTI[i].kernel, kernel) == 0 && ncols >= MV_MULTI[i].min_ncols && nrows >= MV_MULTI[i].min_nrows)
-            return MV_MULTI[i].multi[n_tok] ? &MV_MULTI[i] : NULL;
+            return &MV_MULTI[i];
     return NULL;
 }
 
-// One launch for n_tok vectors (MV_MULTI_MAX at most when the kernel has variants): its variant for
-// n_tok runs once, or the 1-vector kernel on a grid of n_tok rows of threadgroups, each on its vector
-// alone, reading the weights once per vector.
-static int matvec_launch(magma_batch *b, const mv_type *t, const mv_launch *l, uint32_t type, uint32_t ncols,
-                         uint32_t nrows, uint32_t n_tok, uint64_t row_bytes, magma_arg w, magma_arg x, magma_arg y,
-                         char *err, size_t err_len) {
+// One launch for n_tok vectors: m's variant for n_tok (2 to MV_MULTI_MAX) once, or with m NULL the
+// 1-vector kernel on a grid of n_tok rows of threadgroups, each on its vector alone, reading the
+// weights once per vector.
+static int matvec_launch(magma_batch *b, const mv_type *t, const mv_launch *l, const mv_multi_t *m, uint32_t type,
+                         uint32_t ncols, uint32_t nrows, uint32_t n_tok, uint64_t row_bytes, magma_arg w, magma_arg x,
+                         magma_arg y, char *err, size_t err_len) {
     const ggml_metal_kargs_mul_mv args = mv_args(type, ncols, nrows, n_tok, row_bytes, l);
     magma_fc fc[MV_N_FC];
     mv_constants(l, fc);
     const magma_arg bufs[] = {w, x, y};
-    const mv_multi_t *m = mv_multi(l->kernel, ncols, nrows, n_tok);
     const uint32_t rows_per_group = m ? (uint32_t)m->nr0 * (m->per_sg ? (uint32_t)l->nsg : 1) : l->rows_per_group;
     const magma_dispatch d = {
         .kernel = m ? m->multi[n_tok] : l->kernel,
@@ -425,23 +440,23 @@ int magma_k_matvec_n(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nro
         !fits(y, y_bytes, "matvec output", err, err_len))
         return -1;
     // The launches read x while they write y, and the chunks of a group run at once.
-    if (x.buf == y.buf && x.offset < y.offset + y_bytes && y.offset < x.offset + x_bytes) {
+    if (overlaps(x, x_bytes, y, y_bytes)) {
         snprintf(err, err_len, "matvec: input and output overlap");
         return -1;
     }
-    const uint32_t n_chunk = mv_multi(l.kernel, ncols, nrows, 2) ?(n_tok + MV_MULTI_MAX - 1) / MV_MULTI_MAX : 1;
-    if (n_chunk == 1) return matvec_launch(b, t, &l, type, ncols, nrows, n_tok, row_bytes, w, x, y, err, err_len);
-    const int own_group = !magma_batch_in_group(b);
-    if (own_group) magma_batch_concurrent(b, 1);
+    const mv_multi_t *m = n_tok > 1 ? mv_multi(l.kernel, ncols, nrows) : NULL;
+    const uint32_t n_chunk = m ? (n_tok + MV_MULTI_MAX - 1) / MV_MULTI_MAX : 1;
+    if (n_chunk == 1) return matvec_launch(b, t, &l, m, type, ncols, nrows, n_tok, row_bytes, w, x, y, err, err_len);
+    const int own = group_open(b);
     int rc = 0;
     for (uint32_t c = 0, first = 0; rc == 0 && c < n_chunk; c++) {
         const uint32_t n = n_tok / n_chunk + (c < n_tok % n_chunk);
         const magma_arg xc = {x.buf, x.offset + (uint64_t)first * ncols * sizeof(float)},
                         yc = {y.buf, y.offset + (uint64_t)first * nrows * sizeof(float)};
-        rc = matvec_launch(b, t, &l, type, ncols, nrows, n, row_bytes, w, xc, yc, err, err_len);
+        rc = matvec_launch(b, t, &l, m, type, ncols, nrows, n, row_bytes, w, xc, yc, err, err_len);
         first += n;
     }
-    if (own_group) magma_batch_concurrent(b, 0);
+    group_close(b, own);
     return rc;
 }
 
@@ -696,8 +711,8 @@ static int matvec_id(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nro
     const magma_arg entries = {runs->buf, runs->offset + sizeof(magma_moe_runs)};
     const magma_arg one[] = {w, x, y, ids, slots, w_b ? *w_b : entries, entries},
                     more_sw[] = {w, w_b ? *w_b : w, x, slots, y, *runs, entries}, more[] = {w, x, slots, y, *runs, entries};
+    const int own = group_open(b);
     int rc = 0;
-    magma_batch_concurrent(b, 1);
     // The widest first: its threadgroups are the longest, and one that starts last keeps the rest waiting.
     for (uint32_t left = MAGMA_MOE_CLASS(n_tok) + 1; left > 0 && !rc; left--) {
         const uint32_t c = left - 1;
@@ -718,7 +733,7 @@ static int matvec_id(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nro
         }
         rc = magma_batch_add(b, &dc, err, err_len);
     }
-    magma_batch_concurrent(b, 0);
+    group_close(b, own);
     return rc;
 }
 
@@ -765,7 +780,6 @@ int magma_k_matvec_id_runs(magma_batch *b, uint32_t type, uint32_t ncols, uint32
 // expert), four simdgroups, as ggml_metal_library_get_pipeline_mul_mm and _mul_mm_id set them on a
 // GPU without the tensor API (the M1 Pro).
 #define MM_NR0 64
-#define MM_NR1 32
 #define MM_NSG 4
 // The map0 built, by experts per token: 1 to 8, the models' 8 and the fewer of --experts.
 // The gathered product takes the count as an argument, map0 as a template parameter.
@@ -793,8 +807,6 @@ static const char *const mm_id_map0_count[] = {
 };
 #define MM_ID_MAX_USED (sizeof mm_id_map0 / sizeof mm_id_map0[0] - 1)
 _Static_assert(sizeof mm_id_map0 == sizeof mm_id_map0_count, "a counting map0 for every map0");
-// Tokens a threadgroup of kernel_mul_mm_id_map0 and its counting kernel, as in ggml_mm.metal.
-#define MM_ID_MAP_CHUNK 128
 
 // Checks a matrix of nrows rows of ncols values of `type` for the matrix-matrix kernels and gives
 // its row bytes. Rows are a multiple of 32 values, so the kernels take no bounds checks on the
@@ -850,28 +862,57 @@ static int mm_prepare(uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_
 // kernel_mul_mm64's tile (ggml_mm.metal): 64 matrix rows by 64 vectors, each of the four simdgroups
 // 32 rows by 32 vectors; threadgroup memory for the 64 rows' and the 64 vectors' 32 staged values,
 // or the 64 by 64 results of a partial tile. Every output equals kernel_mul_mm's bit for bit. The
-// rows' 32 values take 72 halves each and a 32-half gap (ggml_mm.metal's MM_SA_LD, MM_SA_PAD).
+// rows' 32 values take MM_SA_LD halves each and a gap of MM_SA_PAD (kargs.h).
 #define MM64_NR1 64
-#define MM64_SHMEM ((32 * 72 + 32) * 2 + 4096)
+#define MM64_SHMEM ((32 * MM_SA_LD + MM_SA_PAD) * 2 + 4096)
 #define MM64_SHMEM_BC (64 * 64 * 4)
 #define MM64_MIN_TOK 64  // fewer vectors leave the tile's second half idle
 
-// The kernel_mul_mm64 instantiation of a kernel_mul_mm one, NULL for a kernel without one.
-static const char *mm64_kernel(const char *mm) {
-    static const char *const pairs[][2] = {
-        {"kernel_mul_mm_f32_f32", "kernel_mul_mm64_f32_f32"},
-        {"kernel_mul_mm_q8_0_f32", "kernel_mul_mm64_q8_0_f32"},
-        {"kernel_mul_mm_q4_K_f32", "kernel_mul_mm64_q4_K_f32"},
-        {"kernel_mul_mm_q5_K_f32", "kernel_mul_mm64_q5_K_f32"},
-        {"kernel_mul_mm_q6_K_f32", "kernel_mul_mm64_q6_K_f32"},
-        {"kernel_mul_mm_iq4_xs_f32", "kernel_mul_mm64_iq4_xs_f32"},
-        {"kernel_mul_mm_bf16_f32", "kernel_mul_mm64_bf16_f32"},
-        {"kernel_mul_mm_bf16_f32_as_f32", "kernel_mul_mm64_bf16_f32_as_f32"},
-    };
-    for (size_t i = 0; i < sizeof pairs / sizeof pairs[0]; i++) {
-        if (strcmp(mm, pairs[i][0]) == 0) return pairs[i][1];
-    }
-    return NULL;
+// A type's kernels for a dense matrix beside MV_TYPES' own, NULL for one not built. The tiles of
+// ggml_mm.metal: 64 rows by 64 vectors, 64 by 8, and the matrix decoded to halves. Those of rtile.metal,
+// over blocks of rt_qk values: the register tile of 16 rows, of 8, over listed rows, of a gate and an up
+// with their SwiGLU, and with the streams mixed, hc_ch channels a group (2 NF of its instances: Q6_K's
+// four fragments spill registers); then the product of one vector, the same bits as the tile's at about
+// one multiply-add a weight, which BF16 goes without, its tile a small share of a step.
+typedef struct {
+    uint32_t type;
+    const char *mm64, *mm8, *unpack;
+    uint32_t rt_qk;
+    const char *rt8, *rt8_r8, *rt8_rows, *rt8_swiglu, *rt8_hc;
+    const char *rt1, *rt1_swiglu, *rt1_hc;
+    uint32_t hc_ch;
+} dense_kernels;
+
+#define DENSE_MM(t) .mm64 = "kernel_mul_mm64_" t "_f32", .mm8 = "kernel_mul_mm8_" t "_f32"
+#define DENSE_RT(qk, t) \
+    .rt_qk = qk, .rt8 = "kernel_mul_rt8_" t "_f32", .rt8_r8 = "kernel_mul_rt8_" t "_f32_r8", \
+    .rt8_rows = "kernel_mul_rt8_rows_" t "_f32"
+#define DENSE_RT1(t) .rt1 = "kernel_mul_rt1_" t "_f32"
+#define DENSE_SWIGLU(t) .rt8_swiglu = "kernel_mul_rt8_swiglu_" t "_f32"
+#define DENSE_SWIGLU1(t) .rt1_swiglu = "kernel_mul_rt1_swiglu_" t "_f32"
+#define DENSE_HC(ch, t) \
+    .hc_ch = ch, .rt8_hc = "kernel_mul_rt8_hc_mixed_" t "_f32", .rt1_hc = "kernel_mul_rt1_hc_mixed_" t "_f32"
+
+static const dense_kernels DENSE[] = {
+    {MAGMA_T_F32, DENSE_MM("f32")},
+    {MAGMA_T_Q8_0, DENSE_MM("q8_0"), DENSE_RT(32, "q8_0"), DENSE_RT1("q8_0"), DENSE_SWIGLU("q8_0"),
+     DENSE_SWIGLU1("q8_0"), DENSE_HC(8, "q8_0")},
+    {MAGMA_T_Q4_K, DENSE_MM("q4_K"), .unpack = "mm_unpack_q4_K", DENSE_RT(256, "q4_K"), DENSE_RT1("q4_K"),
+     DENSE_SWIGLU("q4_K"), DENSE_SWIGLU1("q4_K")},
+    {MAGMA_T_Q5_K, DENSE_MM("q5_K"), .unpack = "mm_unpack_q5_K", DENSE_RT(256, "q5_K"), DENSE_RT1("q5_K"),
+     DENSE_SWIGLU("q5_K"), DENSE_SWIGLU1("q5_K")},
+    {MAGMA_T_Q6_K, DENSE_MM("q6_K"), .unpack = "mm_unpack_q6_K", DENSE_RT(256, "q6_K"), DENSE_RT1("q6_K"),
+     DENSE_SWIGLU("q6_K"), DENSE_SWIGLU1("q6_K"), DENSE_HC(4, "q6_K")},
+    {MAGMA_T_IQ4_XS, DENSE_MM("iq4_xs"), DENSE_RT(256, "iq4_xs"), DENSE_RT1("iq4_xs")},
+    {MAGMA_T_BF16, DENSE_MM("bf16"), DENSE_RT(32, "bf16"), DENSE_SWIGLU("bf16")},
+};
+
+// The type's row, every kernel NULL for a type with none.
+static const dense_kernels *dense_of(uint32_t type) {
+    static const dense_kernels none;
+    for (size_t i = 0; i < sizeof DENSE / sizeof DENSE[0]; i++)
+        if (DENSE[i].type == type) return &DENSE[i];
+    return &none;
 }
 
 // A kernel_mul_mm64 launch of args over its first nrows rows: all, or whole tiles.
@@ -892,16 +933,14 @@ static int mm64_add(magma_batch *b, const char *kernel, const ggml_metal_kargs_m
     return magma_batch_add(b, &d, err, err_len);
 }
 
-// magma_k_matmul through the kernel named kernel, or type's own when NULL; tile64 lets it take the
-// kernel's kernel_mul_mm64 twin from MM64_MIN_TOK vectors on.
-static int matmul_with(magma_batch *b, uint32_t type, const char *kernel, int tile64, uint32_t ncols, uint32_t nrows,
+// magma_k_matmul through the kernel named mm, or type's own when NULL, and from MM64_MIN_TOK vectors on
+// through mm64, its tile of 64 vectors, unless NULL.
+static int matmul_with(magma_batch *b, uint32_t type, const char *mm, const char *mm64, uint32_t ncols, uint32_t nrows,
                        uint32_t n_tok, magma_arg w, magma_arg x, magma_arg y, char *err, size_t err_len) {
     const mv_type *t;
     ggml_metal_kargs_mul_mm args;
     if (mm_prepare(type, ncols, nrows, n_tok, w, x, y, &t, &args, err, err_len) != 0) return -1;
-    const char *mm = kernel ? kernel : t->kernel_mm;
-    const char *mm64 = tile64 && n_tok >= MM64_MIN_TOK ? mm64_kernel(mm) : NULL;
-    if (mm64) return mm64_add(b, mm64, &args, nrows, w, x, y, err, err_len);
+    if (mm64 && n_tok >= MM64_MIN_TOK) return mm64_add(b, mm64, &args, nrows, w, x, y, err, err_len);
     const int bc_out = nrows % MM_NR0 != 0 || n_tok % MM_NR1 != 0;
     const magma_fc fc[] = {
         {FC_MUL_MM + 0, MAGMA_FC_BOOL, 0},  // bc_inp: rows a multiple of 32
@@ -913,7 +952,7 @@ static int matmul_with(magma_batch *b, uint32_t type, const char *kernel, int ti
     };
     const magma_arg bufs[] = {w, x, y};
     const magma_dispatch d = {
-        .kernel = mm,
+        .kernel = mm ? mm : t->kernel_mm,
         .fc = fc,
         .n_fc = 6,
         .consts = &args,
@@ -929,25 +968,15 @@ static int matmul_with(magma_batch *b, uint32_t type, const char *kernel, int ti
 
 int magma_k_matmul(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_tok, magma_arg w, magma_arg x,
                  magma_arg y, char *err, size_t err_len) {
-    return matmul_with(b, type, NULL, 1, ncols, nrows, n_tok, w, x, y, err, err_len);
+    return matmul_with(b, type, NULL, dense_of(type)->mm64, ncols, nrows, n_tok, w, x, y, err, err_len);
 }
 
 int magma_k_matmul32(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_tok, magma_arg w,
                      magma_arg x, magma_arg y, char *err, size_t err_len) {
-    return matmul_with(b, type, NULL, 0, ncols, nrows, n_tok, w, x, y, err, err_len);
+    return matmul_with(b, type, NULL, NULL, ncols, nrows, n_tok, w, x, y, err, err_len);
 }
 
-// The kernel that decodes a matrix of this type to halves (ggml_mm.metal), NULL for a type without one.
-static const char *mm_unpack_kernel(uint32_t type) {
-    switch (type) {
-    case MAGMA_T_Q4_K: return "mm_unpack_q4_K";
-    case MAGMA_T_Q5_K: return "mm_unpack_q5_K";
-    case MAGMA_T_Q6_K: return "mm_unpack_q6_K";
-    default: return NULL;
-    }
-}
-
-int magma_k_matmul_halves_has(uint32_t type) { return mm_unpack_kernel(type) != NULL; }
+int magma_k_matmul_halves_has(uint32_t type) { return dense_of(type)->unpack != NULL; }
 
 #define MM_PIECE_ALIGN 128
 
@@ -1021,7 +1050,7 @@ int magma_k_matmul_group(magma_batch *b, const magma_k_mm *p, uint32_t n, magma_
     for (uint32_t i = 0; i < n && !rc; i++) {
         const magma_k_mm *q = &p[i];
         const mv_type *t;
-        const char *unpack = mm_unpack_kernel(q->type);
+        const char *unpack = dense_of(q->type)->unpack;
         if (mm_prepare(q->type, q->ncols, q->nrows, q->n_tok, q->w, q->x, q->y, &t, &args[i], err, err_len) != 0) {
             rc = -1;
             break;
@@ -1066,15 +1095,12 @@ int magma_k_matmul_group(magma_batch *b, const magma_k_mm *p, uint32_t n, magma_
     return rc ? -1 : 0;
 }
 
-int magma_k_matmul64_has(uint32_t type) {
-    const mv_type *t = mv_type_of(type);
-    return t && t->kernel_mm && mm64_kernel(t->kernel_mm) != NULL;
-}
+int magma_k_matmul64_has(uint32_t type) { return dense_of(type)->mm64 != NULL; }
 
 int magma_k_matmul_bf16_as_f32(magma_batch *b, uint32_t ncols, uint32_t nrows, uint32_t n_tok, magma_arg w,
                                magma_arg x, magma_arg y, char *err, size_t err_len) {
-    return matmul_with(b, MAGMA_T_BF16, "kernel_mul_mm_bf16_f32_as_f32", 1, ncols, nrows, n_tok, w, x, y, err,
-                       err_len);
+    return matmul_with(b, MAGMA_T_BF16, "kernel_mul_mm_bf16_f32_as_f32", "kernel_mul_mm64_bf16_f32_as_f32", ncols,
+                       nrows, n_tok, w, x, y, err, err_len);
 }
 
 // kernel_mul_mm8's tile (ggml_mm.metal): 64 matrix rows by 8 vectors, four simdgroups of 16 rows;
@@ -1083,25 +1109,11 @@ int magma_k_matmul_bf16_as_f32(magma_batch *b, uint32_t ncols, uint32_t nrows, u
 #define MM8_NR1 8
 #define MM8_SHMEM (4096 + 512)
 
-// The type's kernel_mul_mm8 instantiation, NULL for a type without one.
-static const char *mm8_kernel(uint32_t type) {
-    switch (type) {
-    case MAGMA_T_F32: return "kernel_mul_mm8_f32_f32";
-    case MAGMA_T_Q8_0: return "kernel_mul_mm8_q8_0_f32";
-    case MAGMA_T_Q4_K: return "kernel_mul_mm8_q4_K_f32";
-    case MAGMA_T_Q5_K: return "kernel_mul_mm8_q5_K_f32";
-    case MAGMA_T_Q6_K: return "kernel_mul_mm8_q6_K_f32";
-    case MAGMA_T_IQ4_XS: return "kernel_mul_mm8_iq4_xs_f32";
-    case MAGMA_T_BF16: return "kernel_mul_mm8_bf16_f32";
-    default: return NULL;
-    }
-}
-
-int magma_k_matmul8_has(uint32_t type) { return mm8_kernel(type) != NULL; }
+int magma_k_matmul8_has(uint32_t type) { return dense_of(type)->mm8 != NULL; }
 
 int magma_k_matmul8(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_tok, magma_arg w,
                     magma_arg x, magma_arg y, char *err, size_t err_len) {
-    const char *kernel = mm8_kernel(type);
+    const char *kernel = dense_of(type)->mm8;
     if (!kernel) {
         snprintf(err, err_len, "matmul8: type %u has no 8-vector kernel", type);
         return -1;
@@ -1143,23 +1155,11 @@ int magma_k_matmul8(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrow
 #define RT_LONG_K 16
 #define RT_SPLIT_NSG 4
 
-// The type's kernel_mul_rt8 instantiation of 16 rows (rows8: of 8) and its block of values, NULL for
-// a type without one.
-static const char *rt_kernel(uint32_t type, int rows8, uint32_t *qk) {
-    switch (type) {
-    case MAGMA_T_Q4_K: *qk = 256; return rows8 ? "kernel_mul_rt8_q4_K_f32_r8" : "kernel_mul_rt8_q4_K_f32";
-    case MAGMA_T_Q5_K: *qk = 256; return rows8 ? "kernel_mul_rt8_q5_K_f32_r8" : "kernel_mul_rt8_q5_K_f32";
-    case MAGMA_T_Q6_K: *qk = 256; return rows8 ? "kernel_mul_rt8_q6_K_f32_r8" : "kernel_mul_rt8_q6_K_f32";
-    case MAGMA_T_Q8_0: *qk = 32; return rows8 ? "kernel_mul_rt8_q8_0_f32_r8" : "kernel_mul_rt8_q8_0_f32";
-    case MAGMA_T_BF16: *qk = 32; return rows8 ? "kernel_mul_rt8_bf16_f32_r8" : "kernel_mul_rt8_bf16_f32";
-    case MAGMA_T_IQ4_XS: *qk = 256; return rows8 ? "kernel_mul_rt8_iq4_xs_f32_r8" : "kernel_mul_rt8_iq4_xs_f32";
-    default: return NULL;
-    }
-}
-
-// The simdgroups a group of a matrix of shape_tgs groups takes when its rows' blocks are not split
-// across groups: doubled while the matrix stays within RT_SG and each keeps min_blocks.
-static uint32_t rt_nsg(uint32_t shape_tgs, uint32_t blocks, uint32_t min_blocks, uint32_t max_threads) {
+// The simdgroups a group of a matrix of shape_tgs groups takes when its rows of ncols, in blocks of qk,
+// are not split across groups: doubled while the matrix stays within RT_SG and each keeps RT_MIN_GROUPS
+// groups of 32 values.
+static uint32_t rt_nsg(uint32_t shape_tgs, uint32_t ncols, uint32_t qk, uint32_t max_threads) {
+    const uint32_t blocks = ncols / qk, min_blocks = (RT_MIN_GROUPS * 32 + qk - 1) / qk;
     uint32_t nsg = 1;
     while (nsg < RT_MAX_NSG && (nsg * 2) * 32 <= max_threads && (uint64_t)shape_tgs * nsg * 2 <= RT_SG &&
            blocks / (nsg * 2) >= min_blocks)
@@ -1167,18 +1167,17 @@ static uint32_t rt_nsg(uint32_t shape_tgs, uint32_t blocks, uint32_t min_blocks,
     return nsg;
 }
 
-// The tile's product of one vector (kernel_mul_rt1), the same bits as the tile's at
-// about one multiply-add a weight; NULL for a type that keeps the tile at one vector (BF16, whose
-// tile is a small share of a step). swiglu: the gate and up pair's.
-static const char *rt1_kernel(uint32_t type, int swiglu) {
-    switch (type) {
-    case MAGMA_T_Q4_K: return swiglu ? "kernel_mul_rt1_swiglu_q4_K_f32" : "kernel_mul_rt1_q4_K_f32";
-    case MAGMA_T_Q5_K: return swiglu ? "kernel_mul_rt1_swiglu_q5_K_f32" : "kernel_mul_rt1_q5_K_f32";
-    case MAGMA_T_Q6_K: return swiglu ? "kernel_mul_rt1_swiglu_q6_K_f32" : "kernel_mul_rt1_q6_K_f32";
-    case MAGMA_T_Q8_0: return swiglu ? "kernel_mul_rt1_swiglu_q8_0_f32" : "kernel_mul_rt1_q8_0_f32";
-    case MAGMA_T_IQ4_XS: return swiglu ? NULL : "kernel_mul_rt1_iq4_xs_f32";
-    default: return NULL;
+// kernel's pipeline and the threads its group may hold, which its registers set: 0, with the reason in
+// err, when it does not build or holds fewer than need.
+static uint32_t rt_threads(magma_batch *b, const char *what, const char *kernel, uint32_t need, const void **pipe,
+                           char *err, size_t err_len) {
+    uint32_t max_threads = 0;
+    *pipe = magma_batch_pipeline(b, kernel, &max_threads, err, err_len);
+    if (*pipe && max_threads < need) {
+        snprintf(err, err_len, "%s: %s holds %u threads per group, %u needed", what, kernel, max_threads, need);
+        return 0;
     }
+    return max_threads;
 }
 
 // The epilogues of the tile's and rt1's products: the plain rows; SwiGLU of a gate and an up
@@ -1198,11 +1197,9 @@ static int rt1_add(magma_batch *b, const char *kernel, uint32_t type, uint32_t n
     const uint32_t nrs = nsg >= RT1_MIN_JOBS ? 1 : RT1_MIN_JOBS / nsg, jobs = nsg * nrs;
     const uint32_t blocks = type == MAGMA_T_Q8_0 ? 0 : (ncols / 256 + parts - 1) / parts;
     const uint32_t n_sums = type == MAGMA_T_IQ4_XS ? 256 : blocks * 8 * (type == MAGMA_T_Q6_K ? 2 : 1);
-    const uint32_t max_threads = magma_batch_max_threads(b, kernel, err, err_len);
-    if (max_threads < 32) {
-        if (max_threads) snprintf(err, err_len, "matmul_rt: %s holds %u threads per group", kernel, max_threads);
-        return -1;
-    }
+    const void *pipe;
+    const uint32_t max_threads = rt_threads(b, "matmul_rt", kernel, 32, &pipe, err, err_len);
+    if (!max_threads) return -1;
     const uint32_t sgs = jobs < max_threads / 32 ? jobs : max_threads / 32;
     const magma_kargs_rt1 args = {.ne00 = (int32_t)ncols,
                                   .ne0 = (int32_t)nrows,
@@ -1212,6 +1209,7 @@ static int rt1_add(magma_batch *b, const char *kernel, uint32_t type, uint32_t n
                                   .nrs = (int32_t)nrs};
     const magma_dispatch d = {
         .kernel = kernel,
+        .pipe = pipe,
         .consts = &args,
         .consts_len = sizeof args,
         .args = bufs,
@@ -1223,15 +1221,12 @@ static int rt1_add(magma_batch *b, const char *kernel, uint32_t type, uint32_t n
     return magma_batch_add(b, &d, err, err_len);
 }
 
-int magma_k_matmul_rt_has(uint32_t type) {
-    uint32_t qk;
-    return rt_kernel(type, 0, &qk) != NULL;
-}
+int magma_k_matmul_rt_has(uint32_t type) { return dense_of(type)->rt8 != NULL; }
 
 uint32_t magma_k_matmul_rt_parts(uint32_t type, uint32_t ncols, uint32_t shape_rows) {
-    uint32_t qk;
-    return rt_kernel(type, 0, &qk) && (shape_rows + 15) / 16 < RT_FEW && ncols / RT_LONG_K >= shape_rows &&
-                   ncols / qk >= MAGMA_K_RT_SPLIT * RT_SPLIT_NSG
+    const dense_kernels *k = dense_of(type);
+    return k->rt8 && (shape_rows + 15) / 16 < RT_FEW && ncols / RT_LONG_K >= shape_rows &&
+                   ncols / k->rt_qk >= MAGMA_K_RT_SPLIT * RT_SPLIT_NSG
                ? MAGMA_K_RT_SPLIT
                : 1;
 }
@@ -1240,13 +1235,14 @@ uint32_t magma_k_matmul_rt_parts(uint32_t type, uint32_t ncols, uint32_t shape_r
 // a group and simdgroups, which set each row's sum order. 0, or -1 with err.
 typedef struct {
     const char *kernel;
+    const void *pipe;
     uint32_t rows, nsg;
 } rt_plan;
 
 static int rt_plan_of(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t shape_rows, uint32_t parts,
                       rt_plan *p, char *err, size_t err_len) {
-    uint32_t qk;
-    if (!rt_kernel(type, 0, &qk)) {
+    const dense_kernels *k = dense_of(type);
+    if (!k->rt8) {
         snprintf(err, err_len, "matmul_rt: type %u has no register tile", type);
         return -1;
     }
@@ -1261,26 +1257,11 @@ static int rt_plan_of(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t sh
     const int split = parts > 1;
     const int rows8 = (shape_rows + 15) / 16 < RT_FEW && !split;
     const uint32_t rows = rows8 ? 8 : 16;
-    const char *kernel = rt_kernel(type, rows8, &qk);
-    const uint32_t shape_tgs = (shape_rows + rows - 1) / rows, blocks = ncols / qk;
-    const uint32_t min_blocks = (RT_MIN_GROUPS * 32 + qk - 1) / qk;
-    const uint32_t max_threads = magma_batch_max_threads(b, kernel, err, err_len);
-    if (max_threads < 32) {
-        if (max_threads) snprintf(err, err_len, "matmul_rt: %s holds %u threads per group", kernel, max_threads);
-        return -1;
-    }
-    uint32_t nsg = 1;
-    if (split) {
-        nsg = RT_SPLIT_NSG;
-        if (nsg * 32 > max_threads) {
-            snprintf(err, err_len, "matmul_rt: %s holds %u threads per group, a split takes %u", kernel, max_threads,
-                     nsg * 32);
-            return -1;
-        }
-    } else {
-        nsg = rt_nsg(shape_tgs, blocks, min_blocks, max_threads);
-    }
-    *p = (rt_plan){.kernel = kernel, .rows = rows, .nsg = nsg};
+    *p = (rt_plan){.kernel = rows8 ? k->rt8_r8 : k->rt8, .rows = rows, .nsg = RT_SPLIT_NSG};
+    const uint32_t max_threads =
+        rt_threads(b, "matmul_rt", p->kernel, split ? RT_SPLIT_NSG * 32 : 32, &p->pipe, err, err_len);
+    if (!max_threads) return -1;
+    if (!split) p->nsg = rt_nsg((shape_rows + rows - 1) / rows, ncols, k->rt_qk, max_threads);
     return 0;
 }
 
@@ -1303,10 +1284,11 @@ int magma_k_matmul_rt(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nr
         !fits(y, (uint64_t)parts * n_tok * nrows * sizeof(float), "matmul_rt's partial sums", err, err_len))
         return -1;
     const magma_arg bufs[] = {w, x, y};
-    const char *one = n_tok == 1 ? rt1_kernel(type, 0) : NULL;
+    const char *one = n_tok == 1 ? dense_of(type)->rt1 : NULL;
     if (one) return rt1_add(b, one, type, ncols, nrows, args.nb01, p.nsg, parts, RT_EPI_PLAIN, bufs, err, err_len);
     const magma_dispatch d = {
         .kernel = p.kernel,
+        .pipe = p.pipe,
         .consts = &args,
         .consts_len = sizeof args,
         .args = bufs,
@@ -1318,27 +1300,14 @@ int magma_k_matmul_rt(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nr
     return magma_batch_add(b, &d, err, err_len);
 }
 
-// kernel_mul_rt8_rows, the tile of 16 rows reading its rows through a list.
-static const char *rt_rows_kernel(uint32_t type) {
-    switch (type) {
-    case MAGMA_T_Q4_K: return "kernel_mul_rt8_rows_q4_K_f32";
-    case MAGMA_T_Q5_K: return "kernel_mul_rt8_rows_q5_K_f32";
-    case MAGMA_T_Q6_K: return "kernel_mul_rt8_rows_q6_K_f32";
-    case MAGMA_T_Q8_0: return "kernel_mul_rt8_rows_q8_0_f32";
-    case MAGMA_T_BF16: return "kernel_mul_rt8_rows_bf16_f32";
-    case MAGMA_T_IQ4_XS: return "kernel_mul_rt8_rows_iq4_xs_f32";
-    default: return NULL;
-    }
-}
-
 int magma_k_matmul_rt_rows_has(uint32_t type, uint32_t shape_rows) {
-    return rt_rows_kernel(type) && (shape_rows + 15) / 16 >= RT_FEW;
+    return dense_of(type)->rt8_rows && (shape_rows + 15) / 16 >= RT_FEW;
 }
 
 int magma_k_matmul_rt_rows(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t n_rows, uint32_t shape_rows,
                            uint32_t n_tok, magma_arg w, magma_arg rows, magma_arg x, magma_arg y, char *err,
                            size_t err_len) {
-    const char *kernel = rt_rows_kernel(type);
+    const char *kernel = dense_of(type)->rt8_rows;
     if (!kernel) {
         snprintf(err, err_len, "matmul_rt_rows: type %u has no register tile over listed rows", type);
         return -1;
@@ -1356,13 +1325,8 @@ int magma_k_matmul_rt_rows(magma_batch *b, uint32_t type, uint32_t ncols, uint32
                  shape_rows);
         return -1;
     }
-    const uint32_t max_threads = magma_batch_max_threads(b, kernel, err, err_len);
-    if (max_threads < p.nsg * 32) {
-        if (max_threads)
-            snprintf(err, err_len, "matmul_rt_rows: %s holds %u threads per group, the matrix takes %u", kernel,
-                     max_threads, p.nsg * 32);
-        return -1;
-    }
+    const void *pipe;
+    if (!rt_threads(b, "matmul_rt_rows", kernel, p.nsg * 32, &pipe, err, err_len)) return -1;
     const mv_type *t;
     ggml_metal_kargs_mul_mm args;
     if (mm_prepare(type, ncols, n_rows, n_tok, w, x, y, &t, &args, err, err_len) != 0 ||
@@ -1372,6 +1336,7 @@ int magma_k_matmul_rt_rows(magma_batch *b, uint32_t type, uint32_t ncols, uint32
     const magma_arg bufs[] = {w, x, rows, y};
     const magma_dispatch d = {
         .kernel = kernel,
+        .pipe = pipe,
         .consts = &args,
         .consts_len = sizeof args,
         .args = bufs,
@@ -1383,22 +1348,10 @@ int magma_k_matmul_rt_rows(magma_batch *b, uint32_t type, uint32_t ncols, uint32
     return magma_batch_add(b, &d, err, err_len);
 }
 
-static const char *rt_swiglu_kernel(uint32_t type) {
-    switch (type) {
-    case MAGMA_T_Q4_K: return "kernel_mul_rt8_swiglu_q4_K_f32";
-    case MAGMA_T_Q5_K: return "kernel_mul_rt8_swiglu_q5_K_f32";
-    case MAGMA_T_Q6_K: return "kernel_mul_rt8_swiglu_q6_K_f32";
-    case MAGMA_T_Q8_0: return "kernel_mul_rt8_swiglu_q8_0_f32";
-    case MAGMA_T_BF16: return "kernel_mul_rt8_swiglu_bf16_f32";
-    default: return NULL;
-    }
-}
-
 int magma_k_matmul_rt_swiglu(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_tok,
                              magma_arg wg, magma_arg wu, magma_arg x, magma_arg y, char *err, size_t err_len) {
-    const char *kernel = rt_swiglu_kernel(type);
-    uint32_t qk;
-    if (!kernel || !rt_kernel(type, 0, &qk)) {
+    const dense_kernels *k = dense_of(type);
+    if (!k->rt8_swiglu) {
         snprintf(err, err_len, "matmul_rt_swiglu: type %u has no register tile", type);
         return -1;
     }
@@ -1412,18 +1365,17 @@ int magma_k_matmul_rt_swiglu(magma_batch *b, uint32_t type, uint32_t ncols, uint
         !fits(wu, (uint64_t)nrows * args.nb01, "matmul_rt_swiglu up weights", err, err_len))
         return -1;
     // a group reads 8 rows of each matrix, 16 in all, as the plain tile's 16-row group does
-    const uint32_t tgs = (nrows + 7) / 8, blocks = ncols / qk, min_blocks = (RT_MIN_GROUPS * 32 + qk - 1) / qk;
-    const uint32_t max_threads = magma_batch_max_threads(b, kernel, err, err_len);
-    if (max_threads < 32) {
-        if (max_threads) snprintf(err, err_len, "matmul_rt_swiglu: %s holds %u threads per group", kernel, max_threads);
-        return -1;
-    }
-    const uint32_t nsg = rt_nsg(tgs, blocks, min_blocks, max_threads);
+    const uint32_t tgs = (nrows + 7) / 8;
+    const void *pipe;
+    const uint32_t max_threads = rt_threads(b, "matmul_rt_swiglu", k->rt8_swiglu, 32, &pipe, err, err_len);
+    if (!max_threads) return -1;
+    const uint32_t nsg = rt_nsg(tgs, ncols, k->rt_qk, max_threads);
     const magma_arg bufs[] = {wg, wu, x, y};
-    const char *one = n_tok == 1 ? rt1_kernel(type, 1) : NULL;
-    if (one) return rt1_add(b, one, type, ncols, nrows, args.nb01, nsg, 1, RT_EPI_SWIGLU, bufs, err, err_len);
+    if (n_tok == 1 && k->rt1_swiglu)
+        return rt1_add(b, k->rt1_swiglu, type, ncols, nrows, args.nb01, nsg, 1, RT_EPI_SWIGLU, bufs, err, err_len);
     const magma_dispatch d = {
-        .kernel = kernel,
+        .kernel = k->rt8_swiglu,
+        .pipe = pipe,
         .consts = &args,
         .consts_len = sizeof args,
         .args = bufs,
@@ -1647,7 +1599,6 @@ static const struct {
 
 // The down kernel's tile: MM_H_NSG simdgroups of 32 matrix rows, each staging 32 inputs of its rows
 // (MM_GU_LD halves an input); the format's grid is the kernel's own threadgroup array.
-#define MM_H_NSG  4  // MM_H_NSG in ggml_mm.metal
 #define MM_H_ROWS (32 * MM_H_NSG)
 
 static int mm_id_h_at(uint32_t type) {
@@ -1687,7 +1638,7 @@ int magma_k_matmul_id_h(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t 
         .n_args = 6,
         .grid = {(uint32_t)mm_id_max_tiles(n_tok, n_used, n_expert), nrows / MM_H_ROWS, 1},
         .group = {32, MM_H_NSG, 1},
-        .shmem = MM_H_NSG * 32 * 40 * 2,
+        .shmem = MM_H_NSG * 32 * MM_GU_LD * 2,
     };
     return magma_batch_add(b, &d, err, err_len);
 }
@@ -1711,7 +1662,7 @@ static const char *const MM_ID_SWIGLU[MM_GU_N][MM_GU_N] = {
 // gate sums, 32 by 32 fp32, then cover the stages. The formats' grids (one when gate and up share
 // it) are the kernel's own threadgroup arrays, outside this length.
 #define MM_GU_ROWS  64
-#define MM_GU_SHMEM (4 * 32 * 40 * 2)
+#define MM_GU_SHMEM (MM_GU_THREADS * MM_GU_LD * 2)
 
 static const char *mm_id_swiglu_kernel(uint32_t type_g, uint32_t type_u) {
     size_t g = 0, u = 0;
@@ -1758,7 +1709,7 @@ int magma_k_matmul_id_swiglu(magma_batch *b, uint32_t type_g, uint32_t type_u, u
         .args = bufs,
         .n_args = 7,
         .grid = {(uint32_t)mm_id_max_tiles(n_tok, n_used, n_expert), nrows / MM_GU_ROWS, 1},
-        .group = {32, 4, 1},  // MM_GU_THREADS in ggml_mm.metal
+        .group = {32, MM_GU_THREADS / 32, 1},
         .shmem = MM_GU_SHMEM,
     };
     return magma_batch_add(b, &d, err, err_len);
@@ -1805,8 +1756,7 @@ int magma_k_rms_norm_rows(magma_batch *b, uint32_t n, uint32_t rows, uint32_t w_
     // Few rows spread over more GPU cores: each row's threadgroups write slices of 512 values and
     // each reads the whole row for its sum, which a write into x would race.
     const uint64_t bytes = (uint64_t)rows * n * sizeof(float);
-    const int overlap = x.buf == y.buf && x.offset < y.offset + bytes && y.offset < x.offset + bytes;
-    const uint32_t split = rows < RMS_SPLIT_ROWS && !overlap ? (n + 511) / 512 : 1;
+    const uint32_t split = rows < RMS_SPLIT_ROWS && !overlaps(x, bytes, y, bytes) ? (n + 511) / 512 : 1;
     const magma_arg bufs[] = {x, w, y};
     return row_norm(b, "rms_norm_mul", n, rows, split, rows, 0, w_rows, eps, bufs, 3, err, err_len);
 }
@@ -1856,32 +1806,28 @@ int magma_k_l2_norm(magma_batch *b, uint32_t n, uint32_t rows, uint32_t n_tok, u
     return row_norm(b, "l2_norm", n, rows * n_tok, 1, rows, tok_stride, 1, eps, bufs, 2, err, err_len);
 }
 
-// deltanet_conv for magma_k_conv_steps (n_pend 0, untaped) and magma_k_conv_tape (n_snap 1).
-static int conv_launch(magma_batch *b, uint32_t n_ch, uint32_t d_conv, uint32_t n_tok, uint32_t n_snap, uint32_t n_pend,
-                       int taped, magma_arg x, magma_arg w, magma_arg state_in, magma_arg state, magma_arg tape,
+// deltanet_conv for magma_k_conv (n_pend 0, untaped) and magma_k_conv_tape.
+static int conv_launch(magma_batch *b, uint32_t n_ch, uint32_t d_conv, uint32_t n_tok, uint32_t n_pend, int taped, magma_arg x, magma_arg w, magma_arg state_in, magma_arg state, magma_arg tape,
                        magma_arg y, char *err, size_t err_len) {
     // d_conv >= 2: the kernel keeps d_conv - 1 inputs, in registers up to MAGMA_CONV_MAX_DC; the
     // bound keeps every index in 32 bits. No tokens: a fold alone, which keeps the window after it.
     const uint64_t tape_rows = n_pend > n_tok || !taped ? n_pend : n_tok;
     if (n_ch == 0 || d_conv < 2 || d_conv > MAGMA_CONV_MAX_DC || n_ch > INT32_MAX / d_conv || n_tok > INT32_MAX ||
-        (n_tok == 0 && (n_pend == 0 || taped)) || n_snap == 0 || n_snap > (n_tok ? n_tok : 1) ||
-        (n_snap > 1 && (n_pend || taped)) || (uint64_t)n_snap * (d_conv - 1) * n_ch > INT32_MAX ||
-        tape_rows * n_ch > INT32_MAX) {
-        snprintf(err, err_len, "conv: %u tokens of %u channels with windows of %u, %u windows kept, %u rows folded%s",
-                 n_tok, n_ch, d_conv, n_snap, n_pend, taped ? ", taped" : "");
+        (n_tok == 0 && (n_pend == 0 || taped)) || tape_rows * n_ch > INT32_MAX) {
+        snprintf(err, err_len, "conv: %u tokens of %u channels with windows of %u, %u rows folded%s", n_tok, n_ch, d_conv,
+                 n_pend, taped ? ", taped" : "");
         return -1;
     }
     const uint64_t io_bytes = (uint64_t)n_tok * n_ch * sizeof(float), window = (uint64_t)n_ch * (d_conv - 1) * sizeof(float);
     if (!fits(x, io_bytes, "conv input", err, err_len) ||
         !fits(w, (uint64_t)n_ch * d_conv * sizeof(float), "conv weights", err, err_len) ||
         !fits(state_in, window, "conv state read", err, err_len) ||
-        !fits(state, n_snap * window, "conv state", err, err_len) || !fits(y, io_bytes, "conv output", err, err_len) ||
+        !fits(state, window, "conv state", err, err_len) || !fits(y, io_bytes, "conv output", err, err_len) ||
         !fits(tape, tape_rows * n_ch * sizeof(float), "conv tape", err, err_len))
         return -1;
     const magma_kargs_conv args = {.n_ch = (int32_t)n_ch,
                                  .d_conv = (int32_t)d_conv,
                                  .n_tok = (int32_t)n_tok,
-                                 .n_snap = (int32_t)n_snap,
                                  .n_pend = (int32_t)n_pend,
                                  .taped = taped != 0};
     const magma_fc fc[] = {{FC_DELTANET_TAPE, MAGMA_FC_BOOL, n_pend || taped}};  // false: no fold or tape code
@@ -1901,14 +1847,14 @@ static int conv_launch(magma_batch *b, uint32_t n_ch, uint32_t d_conv, uint32_t 
     return magma_batch_add(b, &d, err, err_len);
 }
 
-int magma_k_conv_steps(magma_batch *b, uint32_t n_ch, uint32_t d_conv, uint32_t n_tok, uint32_t n_snap, magma_arg x,
-                     magma_arg w, magma_arg state_in, magma_arg state, magma_arg y, char *err, size_t err_len) {
-    return conv_launch(b, n_ch, d_conv, n_tok, n_snap, 0, 0, x, w, state_in, state, state, y, err, err_len);
+int magma_k_conv(magma_batch *b, uint32_t n_ch, uint32_t d_conv, uint32_t n_tok, magma_arg x, magma_arg w,
+                 magma_arg state_in, magma_arg state, magma_arg y, char *err, size_t err_len) {
+    return conv_launch(b, n_ch, d_conv, n_tok, 0, 0, x, w, state_in, state, state, y, err, err_len);
 }
 
 int magma_k_conv_tape(magma_batch *b, uint32_t n_ch, uint32_t d_conv, uint32_t n_tok, uint32_t n_pend, int taped,
                       magma_arg x, magma_arg w, magma_arg state, magma_arg tape, magma_arg y, char *err, size_t err_len) {
-    return conv_launch(b, n_ch, d_conv, n_tok, 1, n_pend, taped, x, w, state, state, tape, y, err, err_len);
+    return conv_launch(b, n_ch, d_conv, n_tok, n_pend, taped, x, w, state, state, tape, y, err, err_len);
 }
 
 _Static_assert(MAGMA_CONV_L2_RUN >= MAGMA_CONV_MAX_DC - 1, "conv_l2: only run 0 may read the window before the batch");
@@ -1916,7 +1862,7 @@ _Static_assert(MAGMA_CONV_L2_RUN >= MAGMA_CONV_MAX_DC - 1, "conv_l2: only run 0 
 int magma_k_conv_l2(magma_batch *b, uint32_t n_ch, uint32_t head, uint32_t n_norm, uint32_t d_conv, uint32_t n_tok,
                     float eps, magma_arg x, magma_arg w, magma_arg state_in, magma_arg state, magma_arg y, char *err,
                     size_t err_len) {
-    // conv_steps's bounds, heads of whole simdgroups up to row_dot's 256 threads, and y apart from x:
+    // conv_launch's bounds, heads of whole simdgroups up to row_dot's 256 threads, and y apart from x:
     // a run's window reads the inputs of the run before.
     if (head == 0 || head % 32 || head > 256 || n_ch == 0 || n_ch % head || n_norm > n_ch / head || d_conv < 2 ||
         d_conv > MAGMA_CONV_MAX_DC || n_ch > INT32_MAX / d_conv || n_tok == 0 || n_tok > INT32_MAX / n_ch ||
@@ -1931,7 +1877,7 @@ int magma_k_conv_l2(magma_batch *b, uint32_t n_ch, uint32_t head, uint32_t n_nor
         !fits(state_in, window, "conv_l2 state read", err, err_len) || !fits(state, window, "conv_l2 state", err, err_len) ||
         !fits(y, io_bytes, "conv_l2 output", err, err_len))
         return -1;
-    if (x.buf == y.buf && x.offset < y.offset + io_bytes && y.offset < x.offset + io_bytes) {
+    if (overlaps(x, io_bytes, y, io_bytes)) {
         snprintf(err, err_len, "conv_l2: the output overlaps the input");
         return -1;
     }
@@ -1955,26 +1901,19 @@ int magma_k_conv_l2(magma_batch *b, uint32_t n_ch, uint32_t head, uint32_t n_nor
     return magma_batch_add(b, &d, err, err_len);
 }
 
-int magma_k_conv(magma_batch *b, uint32_t n_ch, uint32_t d_conv, uint32_t n_tok, magma_arg x, magma_arg w, magma_arg state,
-               magma_arg y, char *err, size_t err_len) {
-    return magma_k_conv_steps(b, n_ch, d_conv, n_tok, 1, x, w, state, state, y, err, err_len);
-}
-
 // The gated delta rule with lanes threads per state row (8 or 4), 32 / lanes rows per simdgroup.
 static int gated_delta_net(magma_batch *b, uint32_t head, uint32_t n_k_heads, uint32_t n_v_heads, uint32_t n_tok,
-                           uint32_t tok_stride, uint32_t n_snap, magma_arg q, magma_arg k, magma_arg v, magma_arg alpha,
-                           magma_arg beta, magma_arg dt_bias, magma_arg a, magma_arg state_in, magma_arg state,
+                           uint32_t tok_stride, magma_arg q, magma_arg k, magma_arg v, magma_arg alpha, magma_arg beta,
+                           magma_arg dt_bias, magma_arg a, magma_arg state_in, magma_arg state,
                            magma_arg y, uint32_t lanes, char *err, size_t err_len) {
     // A head of 32 * nsg values; only nsg 4 is built (ggml_metal_library_get_pipeline_gated_delta_net
     // takes nsg = head / 32). The kernel counts tokens in a short.
     const short nsg = 4;
     if (head != 32u * nsg || n_k_heads == 0 || n_v_heads == 0 || n_k_heads > 65535 || n_v_heads > 65535 ||
-        n_tok == 0 || n_tok > INT16_MAX || tok_stride > INT32_MAX || n_snap == 0 || n_snap > n_tok ||
-        n_snap > INT16_MAX || (uint64_t)n_snap * head * head * n_v_heads > UINT32_MAX) {
+        n_tok == 0 || n_tok > INT16_MAX || tok_stride > INT32_MAX || (uint64_t)head * head * n_v_heads > UINT32_MAX) {
         snprintf(err, err_len,
-                 "gated_delta_net: %u tokens %u values apart, %u key and %u value heads of %u (heads of %d only), "
-                 "%u states kept",
-                 n_tok, tok_stride, n_k_heads, n_v_heads, head, 32 * nsg, n_snap);
+                 "gated_delta_net: %u tokens %u values apart, %u key and %u value heads of %u (heads of %d only)", n_tok,
+                 tok_stride, n_k_heads, n_v_heads, head, 32 * nsg);
         return -1;
     }
     const uint64_t f = sizeof(float);
@@ -1990,14 +1929,13 @@ static int gated_delta_net(magma_batch *b, uint32_t head, uint32_t n_k_heads, ui
         !fits(dt_bias, g_bytes, "gated_delta_net dt_bias", err, err_len) ||
         !fits(a, g_bytes, "gated_delta_net a", err, err_len) ||
         !fits(state_in, v_bytes * head, "gated_delta_net state read", err, err_len) ||
-        !fits(state, n_snap * v_bytes * head, "gated_delta_net state", err, err_len) ||
+        !fits(state, v_bytes * head, "gated_delta_net state", err, err_len) ||
         !fits(y, n_tok * v_bytes, "gated_delta_net output", err, err_len))
         return -1;
     // n_tok tokens of one sequence, as ggml_metal_op_gated_delta_net fills the arguments for the
     // views llama.cpp builds (q, k, v [head][heads][n_tok], the gates [heads][n_tok]); the state is
-    // read from s, state_in, and written to dst_fuse (nb_out > 0), state, its K snapshots a
-    // state's floats apart. Each thread reads its rows of the state before writing them and
-    // touches no other, so state_in may be any snapshot of state.
+    // read from s, state_in, and written to dst_fuse (nb_out > 0), state. Each thread reads its rows
+    // of the state before writing them and touches no other, so state_in may be state.
     const int32_t hd = (int32_t)head, nk = (int32_t)n_k_heads, nv = (int32_t)n_v_heads, nt = (int32_t)n_tok;
     const uint64_t ts = (uint64_t)tok_stride * f;
     const ggml_metal_kargs_gated_delta_net args = {
@@ -2015,7 +1953,7 @@ static int gated_delta_net(magma_batch *b, uint32_t head, uint32_t n_k_heads, ui
     const magma_fc fc[] = {
         {FC_GATED_DELTA_NET + 0, MAGMA_FC_SHORT, hd},  // S_v
         {FC_GATED_DELTA_NET + 1, MAGMA_FC_SHORT, 1},   // G: one decay per head
-        {FC_GATED_DELTA_NET + 2, MAGMA_FC_SHORT, (int32_t)n_snap},  // K: the states of the last K tokens
+        {FC_GATED_DELTA_NET + 2, MAGMA_FC_SHORT, 1},   // K: the last token's state alone
         {FC_GATED_DELTA_NET + 3, MAGMA_FC_BOOL, 0},    // no cache row indices
         {FC_GATED_DELTA_NET_WRITE_ROWS, MAGMA_FC_BOOL, 0},
         {FC_GATED_DELTA_NET_RAW_GATES, MAGMA_FC_BOOL, 1},  // sigmoid(beta), a * softplus(alpha + dt_bias)
@@ -2043,13 +1981,13 @@ static int gated_delta_net(magma_batch *b, uint32_t head, uint32_t n_k_heads, ui
     return magma_batch_add(b, &d, err, err_len);
 }
 
-int magma_k_gated_delta_net_steps(magma_batch *b, uint32_t head, uint32_t n_k_heads, uint32_t n_v_heads, uint32_t n_tok,
-                                uint32_t tok_stride, uint32_t n_snap, magma_arg q, magma_arg k, magma_arg v, magma_arg alpha,
-                                magma_arg beta, magma_arg dt_bias, magma_arg a, magma_arg state_in, magma_arg state, magma_arg y,
-                                char *err, size_t err_len) {
+int magma_k_gated_delta_net(magma_batch *b, uint32_t head, uint32_t n_k_heads, uint32_t n_v_heads, uint32_t n_tok,
+                          uint32_t tok_stride, magma_arg q, magma_arg k, magma_arg v, magma_arg alpha, magma_arg beta,
+                          magma_arg dt_bias, magma_arg a, magma_arg state_in, magma_arg state, magma_arg y, char *err,
+                          size_t err_len) {
     // Eight lanes a row, as for one token: the sums of a row run in the same order.
-    return gated_delta_net(b, head, n_k_heads, n_v_heads, n_tok, tok_stride, n_snap, q, k, v, alpha, beta, dt_bias, a,
-                           state_in, state, y, 8, err, err_len);
+    return gated_delta_net(b, head, n_k_heads, n_v_heads, n_tok, tok_stride, q, k, v, alpha, beta, dt_bias, a, state_in,
+                           state, y, 8, err, err_len);
 }
 
 int magma_k_gated_delta_net_l4(magma_batch *b, uint32_t head, uint32_t n_k_heads, uint32_t n_v_heads, uint32_t n_tok,
@@ -2058,8 +1996,8 @@ int magma_k_gated_delta_net_l4(magma_batch *b, uint32_t head, uint32_t n_k_heads
                              size_t err_len) {
     // Four lanes a row: one shuffle fewer a token, faster over a batch;
     // with 2 lanes a thread holds 64 floats of state and the time doubles.
-    return gated_delta_net(b, head, n_k_heads, n_v_heads, n_tok, tok_stride, 1, q, k, v, alpha, beta, dt_bias, a,
-                           state_in, state, y, 4, err, err_len);
+    return gated_delta_net(b, head, n_k_heads, n_v_heads, n_tok, tok_stride, q, k, v, alpha, beta, dt_bias, a, state_in,
+                           state, y, 4, err, err_len);
 }
 
 int magma_k_gated_delta_net_prompt(magma_batch *b, uint32_t head, uint32_t n_k_heads, uint32_t n_v_heads, uint32_t n_tok,
@@ -2106,13 +2044,6 @@ int magma_k_gated_delta_net_prompt(magma_batch *b, uint32_t head, uint32_t n_k_h
         .shmem = (2 * blk * 4 * (32 + 4) + blk * 32 + 2 * blk) * sizeof(float),  // gdn_scan's ks, qs, vs, gs, bs
     };
     return magma_batch_add(b, &d, err, err_len);
-}
-
-int magma_k_gated_delta_net(magma_batch *b, uint32_t head, uint32_t n_k_heads, uint32_t n_v_heads, uint32_t n_tok,
-                          uint32_t tok_stride, magma_arg q, magma_arg k, magma_arg v, magma_arg alpha, magma_arg beta,
-                          magma_arg dt_bias, magma_arg a, magma_arg state, magma_arg y, char *err, size_t err_len) {
-    return magma_k_gated_delta_net_steps(b, head, n_k_heads, n_v_heads, n_tok, tok_stride, 1, q, k, v, alpha, beta,
-                                       dt_bias, a, state, state, y, err, err_len);
 }
 
 int magma_k_dn_tail(magma_batch *b, uint32_t head, uint32_t n_k_heads, uint32_t n_v_heads, uint32_t n_tok,
@@ -2356,6 +2287,11 @@ int magma_k_qsa_score(magma_batch *b, uint32_t n, uint32_t n_head, uint32_t pool
 
 // ggml_metal_op_flash_attn_ext_n_kv_max_sparse's bound on the sparse path's index lists.
 #define FA_SEL_MAX 4096
+
+// The end of the vector kernel's block of cells that holds cell p: what a row at position p reads.
+static uint64_t fa_own_cells(uint64_t p) {
+    return p / OP_FLASH_ATTN_EXT_VEC_NCPSG * OP_FLASH_ATTN_EXT_VEC_NCPSG + OP_FLASH_ATTN_EXT_VEC_NCPSG;
+}
 
 // n_sel cells rounded up to whole blocks of the vector kernel.
 static uint32_t sel_padded(uint32_t n_sel) {
@@ -2731,7 +2667,7 @@ static int flash_attn(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n
         return -1;
     }
     // The last query's own blocks are the cache's.
-    if (steps && (n_q > MAGMA_FA_MAX_STEP || pos > n_kv - n_q || (pos + n_q - 1) / ncpsg * ncpsg + ncpsg != n_kv)) {
+    if (steps && (n_q > MAGMA_FA_MAX_STEP || pos > n_kv - n_q || fa_own_cells(pos + n_q - 1) != n_kv)) {
         snprintf(err, err_len, "flash_attn_steps: %u queries (at most %d) from position %u, %u cached positions",
                  n_q, MAGMA_FA_MAX_STEP, pos, n_kv);
         return -1;
@@ -2764,7 +2700,7 @@ static int flash_attn(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n
     const int gqa = nwg > 1 && gqa_heads, gqa_sparse = gqa && sparse;
     const uint32_t mask_rows = gqa_sparse || gqa_whole ? n_dense : n_q;
     // The halves the dense queries read: the whole cache, or with q8 the first n_dense queries' blocks.
-    const uint64_t f16_rows = !q8 ? n_kv : n_dense ? (pos + n_dense - 1) / ncpsg * ncpsg + ncpsg : 0;
+    const uint64_t f16_rows = !q8 ? n_kv : n_dense ? fa_own_cells(pos + n_dense - 1) : 0;
     const uint64_t q8_row = (uint64_t)n_head_kv * magma_k_q8_bytes(head);
     if (!fits(q, (n_q - 1) * q_row + ((uint64_t)(n_head - 1) * q_stride + head) * f, "flash_attn q", err, err_len) ||
         (f16_rows && (!fits(k, f16_rows * kv_row, "flash_attn k", err, err_len) ||
@@ -2792,7 +2728,7 @@ static int flash_attn(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n
     if (!steps) {
         const int32_t walk = sparse ? padded : (int32_t)n_kv;
         return fa_vec(b, n_head, n_head_kv, q_stride, n_q, mask_row, walk, sparse, q8, nwg, fa_vec_nsg(nwg, walk), scale,
-                      q, q8 ? kq : k, q8 ? vq : v, mask, idx, tmp, y, gated, err, err_len);
+                      q, ks, vs, mask, idx, tmp, y, gated, err, err_len);
     }
     // A query alone walks its own blocks (or its index list) with the simdgroups that length gets,
     // the simdgroup and workgroup of each chunk following from them: the queries go in runs of
@@ -2803,7 +2739,7 @@ static int flash_attn(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n
     const uint64_t tmp_q = magma_k_flash_attn_tmp_bytes(1, n_head), y_q = (uint64_t)n_head * head * f;
     uint32_t r0 = 0;
     if (n_dense && gqa) {
-        const int32_t walk = (int32_t)((pos + n_dense - 1) / ncpsg * ncpsg + ncpsg);
+        const int32_t walk = (int32_t)fa_own_cells(pos + n_dense - 1);
         if (fa_gqa(b, n_head, n_head_kv, q_stride, n_dense, mask_row, walk, 0, 0, 0, scale, q, k, v, mask, tmp, y, gated,
                    err, err_len))
             return -1;
@@ -2815,11 +2751,11 @@ static int flash_attn(magma_batch *b, uint32_t head, uint32_t n_head, uint32_t n
                       fa_at(y, r0 * y_q), gated, err, err_len);
     for (uint32_t r1; r0 < n_q; r0 = r1) {
         const int sp = sparse && r0 >= n_dense;
-        const int32_t own0 = sp ? padded : (int32_t)((pos + r0) / ncpsg * ncpsg + ncpsg);
+        const int32_t own0 = sp ? padded : (int32_t)fa_own_cells(pos + r0);
         const int32_t nsg = fa_vec_nsg(nwg, own0);
         int32_t walk = own0;
         for (r1 = r0 + 1; r1 < n_q && (sparse && r1 >= n_dense) == sp; r1++) {
-            const int32_t own = sp ? padded : (int32_t)((pos + r1) / ncpsg * ncpsg + ncpsg);
+            const int32_t own = sp ? padded : (int32_t)fa_own_cells(pos + r1);
             if (fa_vec_nsg(nwg, own) != nsg) break;
             walk = own;
         }
@@ -2875,19 +2811,20 @@ int magma_k_flash_attn_steps_q8(magma_batch *b, uint32_t head, uint32_t n_head, 
                       mask, idx, tmp, y, gated, err, err_len);
 }
 
-int magma_k_swiglu(magma_batch *b, uint32_t n, magma_arg g, magma_arg u, magma_arg y, char *err, size_t err_len) {
+// y[i] from a[i] and c[i] over n values, a thread each.
+static int elementwise2(magma_batch *b, const char *kernel, uint32_t n, magma_arg a, magma_arg c, magma_arg y, char *err,
+                        size_t err_len) {
     if (n == 0 || n > INT32_MAX) {
-        snprintf(err, err_len, "swiglu: %u values", n);
+        snprintf(err, err_len, "%s: %u values", kernel, n);
         return -1;
     }
-    if (!fits(g, (uint64_t)n * sizeof(float), "swiglu gate", err, err_len) ||
-        !fits(u, (uint64_t)n * sizeof(float), "swiglu up", err, err_len) ||
-        !fits(y, (uint64_t)n * sizeof(float), "swiglu output", err, err_len))
+    const uint64_t bytes = (uint64_t)n * sizeof(float);
+    if (!fits(a, bytes, kernel, err, err_len) || !fits(c, bytes, kernel, err, err_len) || !fits(y, bytes, kernel, err, err_len))
         return -1;
-    const magma_kargs_swiglu args = {.n = (int32_t)n};
-    const magma_arg bufs[] = {g, u, y};
+    const magma_kargs_count args = {.n = (int32_t)n};
+    const magma_arg bufs[] = {a, c, y};
     const magma_dispatch d = {
-        .kernel = "swiglu",
+        .kernel = kernel,
         .consts = &args,
         .consts_len = sizeof args,
         .args = bufs,
@@ -2897,6 +2834,14 @@ int magma_k_swiglu(magma_batch *b, uint32_t n, magma_arg g, magma_arg u, magma_a
         .per_thread = 1,
     };
     return magma_batch_add(b, &d, err, err_len);
+}
+
+int magma_k_swiglu(magma_batch *b, uint32_t n, magma_arg g, magma_arg u, magma_arg y, char *err, size_t err_len) {
+    return elementwise2(b, "swiglu", n, g, u, y, err, err_len);
+}
+
+int magma_k_add(magma_batch *b, uint32_t n, magma_arg x1, magma_arg x2, magma_arg y, char *err, size_t err_len) {
+    return elementwise2(b, "add", n, x1, x2, y, err, err_len);
 }
 
 // One simdgroup holds every logit of a token in registers, and each of its lanes one chosen expert.
@@ -2917,8 +2862,7 @@ static int route_launch(magma_batch *b, const char *kernel, uint32_t n_expert, u
                         uint32_t n_tok, uint32_t n_groups, const magma_arg *bufs, uint32_t n_bufs, char *err,
                         size_t err_len) {
     const magma_kargs_route args = {.n_expert = (int32_t)n_expert, .n_used = (int32_t)n_used,
-                                  .min_sum = MAGMA_MOE_MIN_WEIGHT_SUM, .n_tok = (int32_t)n_tok,
-                                  .n_norm = (int32_t)n_norm};
+                                  .n_tok = (int32_t)n_tok, .n_norm = (int32_t)n_norm};
     const magma_dispatch d = {
         .kernel = kernel,
         .consts = &args,
@@ -3116,49 +3060,63 @@ static const char *const exl3_mixed[2][1 + MAGMA_MOE_CLASSES] = {EXL3_STEP("moe_
 static const char *const exl3_kernel[2][2][1 + MAGMA_MOE_CLASSES] = {
     {EXL3_STEP("moe_exl3_gu"), EXL3_STEP("moe_exl3_down")}, {EXL3_STEP("moe_exl3_gu3"), EXL3_STEP("moe_exl3_down3")}};
 
-// The gate and up, or the down, of a decode step: one launch for one token's ids, one a class of runs
-// otherwise, together in a concurrent group.
+// The gate and up, or the down, of a decode step through kernel, on the runs of class cls; grid, NULL for
+// one token's ids, is the class's threadgroups.
+static int exl3_launch(magma_batch *b, const magma_k_exl3 *m, const char *kernel, int down, uint32_t cls, uint32_t n_tok,
+                       const magma_arg *bufs, uint32_t n_bufs, const magma_arg *runs, char *err, size_t err_len) {
+    magma_kargs_exl3_id args = exl3_args(m, down);
+    args.cls = (int32_t)cls;
+    const magma_arg grid = runs ? (magma_arg){runs->buf, runs->offset + offsetof(magma_moe_runs, grid) +
+                                                             (down * MAGMA_MOE_CLASSES + cls) * 3 * sizeof(uint32_t)}
+                                : (magma_arg){0};
+    const magma_dispatch d = {
+        .kernel = kernel,
+        .consts = &args,
+        .consts_len = sizeof args,
+        .args = bufs,
+        .n_args = n_bufs,
+        .grid = {(uint32_t)args.nrows / MAGMA_EXL3_ROWS, n_tok * m->n_used, 1},
+        .group = {32, 8, 1},
+        .shmem = (down ? 1 : 2) * moe_run_width[cls] * MAGMA_EXL3_ROWS * sizeof(float),
+        .indirect = runs ? &grid : NULL,
+    };
+    return magma_batch_add(b, &d, err, err_len);
+}
+
+// One launch for one token's ids, one a class of runs otherwise, together in a concurrent group.
 static int exl3_step(magma_batch *b, const magma_k_exl3 *m, int down, uint32_t n_tok, const magma_arg *bufs,
                      uint32_t n_bufs, magma_arg runs, char *err, size_t err_len) {
-    magma_kargs_exl3_id args = exl3_args(m, down);
-    const uint32_t classes = n_tok == 1 ? 1 : MAGMA_MOE_CLASS(n_tok) + 1;
+    const char *const *kernels = m->three[0].buf ? exl3_mixed[down] : exl3_kernel[m->bits - 2][down];
+    if (n_tok == 1) return exl3_launch(b, m, kernels[0], down, 0, 1, bufs, n_bufs, NULL, err, err_len);
+    const int own = group_open(b);
     int rc = 0;
-    if (classes > 1) magma_batch_concurrent(b, 1);
-    for (uint32_t left = classes; left > 0 && !rc; left--) {  // the widest first, as magma_k_matvec_id_runs
-        const uint32_t c = left - 1;
-        args.cls = (int32_t)c;
-        const magma_arg grid = {runs.buf, runs.offset + offsetof(magma_moe_runs, grid) +
-                                              (down * MAGMA_MOE_CLASSES + c) * 3 * sizeof(uint32_t)};
-        const magma_dispatch d = {
-            .kernel = (m->three[0].buf ? exl3_mixed[down] : exl3_kernel[m->bits - 2][down])[n_tok == 1 ? 0 : 1 + c],
-            .consts = &args,
-            .consts_len = sizeof args,
-            .args = bufs,
-            .n_args = n_bufs,
-            .grid = {(uint32_t)args.nrows / MAGMA_EXL3_ROWS, n_tok * m->n_used, 1},
-            .group = {32, 8, 1},
-            .shmem = (down ? 1 : 2) * moe_run_width[c] * MAGMA_EXL3_ROWS * sizeof(float),
-            .indirect = n_tok == 1 ? NULL : &grid,
-        };
-        rc = magma_batch_add(b, &d, err, err_len);
-    }
-    if (classes > 1) magma_batch_concurrent(b, 0);
+    for (uint32_t left = MAGMA_MOE_CLASS(n_tok) + 1; left > 0 && !rc; left--)  // the widest first, as by runs
+        rc = exl3_launch(b, m, kernels[left], down, left - 1, n_tok, bufs, n_bufs, &runs, err, err_len);
+    group_close(b, own);
     return rc;
+}
+
+// The checks the two launchers of a step share: n_tok tokens' turned input, the two products.
+static int exl3_step_fits(const char *what, const magma_k_exl3 *m, uint32_t n_tok, magma_arg xr, magma_arg g, magma_arg y,
+                          char *err, size_t err_len) {
+    if (exl3_fits(what, m, n_tok, err, err_len)) return -1;
+    if (n_tok > MAGMA_MATVEC_MAX_TOK || n_tok * m->n_used > MAGMA_MOE_IDS) {
+        snprintf(err, err_len, "%s: %u tokens of %u experts", what, n_tok, m->n_used);
+        return -1;
+    }
+    const uint64_t n = (uint64_t)n_tok * m->n_used;
+    return fits(xr, (uint64_t)n_tok * m->n_embd * sizeof(float), "exl3 turned input", err, err_len) &&
+                   fits(g, n * m->n_ff * sizeof(float), "exl3 gate and up", err, err_len) &&
+                   fits(y, n * m->n_embd * sizeof(float), "exl3 output", err, err_len)
+               ? 0
+               : -1;
 }
 
 int magma_k_exl3_step(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg xr, magma_arg ids, magma_arg runs,
                       magma_arg g, magma_arg y, char *err, size_t err_len) {
-    if (exl3_fits("exl3 step", m, n_tok, err, err_len)) return -1;
-    if (n_tok > MAGMA_MATVEC_MAX_TOK || n_tok * m->n_used > MAGMA_MOE_IDS) {
-        snprintf(err, err_len, "exl3 step: %u tokens of %u experts", n_tok, m->n_used);
-        return -1;
-    }
-    const uint64_t n = (uint64_t)n_tok * m->n_used;
-    if (!fits(xr, (uint64_t)n_tok * m->n_embd * sizeof(float), "exl3 turned input", err, err_len) ||
-        !fits(ids, n * sizeof(int32_t), "exl3 ids", err, err_len) ||
-        (n_tok > 1 && !fits(runs, magma_k_moe_runs_bytes(), "exl3 runs", err, err_len)) ||
-        !fits(g, n * m->n_ff * sizeof(float), "exl3 gate and up", err, err_len) ||
-        !fits(y, n * m->n_embd * sizeof(float), "exl3 output", err, err_len))
+    if (exl3_step_fits("exl3 step", m, n_tok, xr, g, y, err, err_len) ||
+        !fits(ids, (uint64_t)n_tok * m->n_used * sizeof(int32_t), "exl3 ids", err, err_len) ||
+        (n_tok > 1 && !fits(runs, magma_k_moe_runs_bytes(), "exl3 runs", err, err_len)))
         return -1;
     // One token's kernels read its ids; the others the list, whose head stands in the ids' place.
     const magma_arg list = n_tok == 1 ? ids : runs,
@@ -3175,39 +3133,22 @@ int magma_k_exl3_step(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, mag
 
 int magma_k_exl3_late(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg xr, magma_arg late, magma_arg g,
                       magma_arg y, char *err, size_t err_len) {
-    if (exl3_fits("exl3 late", m, n_tok, err, err_len)) return -1;
-    if (n_tok < 2 || n_tok > MAGMA_MATVEC_MAX_TOK || n_tok * m->n_used > MAGMA_MOE_IDS) {
-        snprintf(err, err_len, "exl3 late: %u tokens of %u experts", n_tok, m->n_used);
+    if (n_tok < 2) {
+        snprintf(err, err_len, "exl3 late: %u tokens, one's experts come in no runs", n_tok);
         return -1;
     }
-    const uint64_t n = (uint64_t)n_tok * m->n_used;
-    if (!fits(xr, (uint64_t)n_tok * m->n_embd * sizeof(float), "exl3 turned input", err, err_len) ||
-        !fits(late, magma_k_moe_runs_bytes(), "exl3 late runs", err, err_len) ||
-        !fits(g, n * m->n_ff * sizeof(float), "exl3 gate and up", err, err_len) ||
-        !fits(y, n * m->n_embd * sizeof(float), "exl3 output", err, err_len))
+    if (exl3_step_fits("exl3 late", m, n_tok, xr, g, y, err, err_len) ||
+        !fits(late, magma_k_moe_runs_bytes(), "exl3 late runs", err, err_len))
         return -1;
     const magma_arg entries = {late.buf, late.offset + sizeof(magma_moe_runs)};
     const magma_arg gu[] = {m->gate, m->up, m->sv_gate, m->sv_up, m->su_down, xr, m->slots, g, late, entries};
     const magma_arg down[] = {m->down, m->sv_down, g, m->slots, y, late, entries};
-    for (int d = 0; d < 2; d++) {
-        magma_kargs_exl3_id args = exl3_args(m, d);
-        args.cls = 0;
-        const magma_arg grid = {late.buf, late.offset + offsetof(magma_moe_runs, grid) +
-                                              (uint64_t)d * MAGMA_MOE_CLASSES * 3 * sizeof(uint32_t)};
-        const magma_dispatch k = {
-            .kernel = exl3_kernel[m->bits - 2][d][1],
-            .consts = &args,
-            .consts_len = sizeof args,
-            .args = d ? down : gu,
-            .n_args = d ? 7 : 10,
-            .grid = {(uint32_t)args.nrows / MAGMA_EXL3_ROWS, n_tok * m->n_used, 1},
-            .group = {32, 8, 1},
-            .shmem = (d ? 1 : 2) * moe_run_width[0] * MAGMA_EXL3_ROWS * sizeof(float),
-            .indirect = &grid,
-        };
-        if (magma_batch_add(b, &k, err, err_len)) return -1;
-    }
-    return 0;
+    // The pure kernels even when m holds experts at 3 bits beside its 2: those are never late. In order, the
+    // down reading g.
+    return exl3_launch(b, m, exl3_kernel[m->bits - 2][0][1], 0, 0, n_tok, gu, 10, &late, err, err_len) ||
+                   exl3_launch(b, m, exl3_kernel[m->bits - 2][1][1], 1, 0, n_tok, down, 7, &late, err, err_len)
+               ? -1
+               : 0;
 }
 
 int magma_k_exl3_prompt(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, magma_arg xr, magma_arg scratch,
@@ -3244,7 +3185,7 @@ int magma_k_exl3_prompt(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, m
         .n_args = 10 + 3 * mix,
         .grid = {tiles, m->n_ff / MAGMA_EXL3_ROWS, 1},
         .group = {32, 8, 1},
-        .shmem = 8 * 32 * 40 * sizeof(uint16_t),  // MM_GU_LD halves a stage row; the 64 by 128 sums fit
+        .shmem = 8 * 32 * MM_GU_LD * sizeof(uint16_t),  // the stages; the 64 by 128 sums fit
     };
     if (magma_batch_add(b, &d_gu, err, err_len)) return -1;
     args.ne00 = (int32_t)m->n_ff, args.ne0 = (int32_t)m->n_embd;
@@ -3264,30 +3205,6 @@ int magma_k_exl3_prompt(magma_batch *b, const magma_k_exl3 *m, uint32_t n_tok, m
     return magma_batch_add(b, &d_down, err, err_len);
 }
 
-int magma_k_add(magma_batch *b, uint32_t n, magma_arg x1, magma_arg x2, magma_arg y, char *err, size_t err_len) {
-    if (n == 0 || n > INT32_MAX) {
-        snprintf(err, err_len, "add: %u values", n);
-        return -1;
-    }
-    if (!fits(x1, (uint64_t)n * sizeof(float), "add first input", err, err_len) ||
-        !fits(x2, (uint64_t)n * sizeof(float), "add second input", err, err_len) ||
-        !fits(y, (uint64_t)n * sizeof(float), "add output", err, err_len))
-        return -1;
-    const magma_kargs_add args = {.n = (int32_t)n};
-    const magma_arg bufs[] = {x1, x2, y};
-    const magma_dispatch d = {
-        .kernel = "add",
-        .consts = &args,
-        .consts_len = sizeof args,
-        .args = bufs,
-        .n_args = 3,
-        .grid = {n, 1, 1},
-        .group = {256, 1, 1},
-        .per_thread = 1,
-    };
-    return magma_batch_add(b, &d, err, err_len);
-}
-
 int magma_k_copy_rows(magma_batch *b, uint32_t n, uint32_t rows, magma_arg x, uint32_t x_stride, magma_arg y,
                     uint32_t y_stride, char *err, size_t err_len) {
     const uint64_t last_x = (uint64_t)(rows - 1) * x_stride, last_y = (uint64_t)(rows - 1) * y_stride;
@@ -3300,8 +3217,7 @@ int magma_k_copy_rows(magma_batch *b, uint32_t n, uint32_t rows, magma_arg x, ui
         !fits(y, (last_y + n) * sizeof(float), "copy_rows output", err, err_len))
         return -1;
     // Overlapping rows would race: refused when x and y share a buffer and their spans meet.
-    if (x.buf == y.buf && x.offset < y.offset + (last_y + n) * sizeof(float) &&
-        y.offset < x.offset + (last_x + n) * sizeof(float)) {
+    if (overlaps(x, (last_x + n) * sizeof(float), y, (last_y + n) * sizeof(float))) {
         snprintf(err, err_len, "copy_rows: the input and output spans overlap");
         return -1;
     }
@@ -3442,15 +3358,6 @@ int magma_k_matmul_hc_mixed(magma_batch *b, uint32_t type, uint32_t ncols, uint3
     return magma_batch_add(b, &d, err, err_len);
 }
 
-// kernel_mul_mv_q8_0_hc_mixed_f32 (ops.metal): a simdgroup per channel, its rows the channel's in
-// each of MM64_HC streams, computed as launch_of's q8_0_sg kernels compute theirs.
-#define MV_HC_KERNEL "kernel_mul_mv_q8_0_hc_mixed_f32"
-#define MV_HC_ROWS_KERNELS "kernel_mul_mv_q8_0_sg_"
-// kernel_mul_mv_q6_K_hc_mixed_f32 (ops.metal): the same for Q6_K rows of
-// one block, each simdgroup's 4 rows computed as kernel_mul_mv_q6_K_k256_f32 computes its 2 N_R0_Q6_K.
-#define MV_HC_Q6_K_KERNEL "kernel_mul_mv_q6_K_hc_mixed_f32"
-#define MV_HC_Q6_K_ROWS_KERNEL "kernel_mul_mv_q6_K_k256_f32"
-
 int magma_k_matvec_hc_mixed(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t n, uint32_t hc, uint32_t n_tok,
                             magma_arg w, magma_arg x, magma_arg xn, magma_arg g, magma_arg y, char *err,
                             size_t err_len) {
@@ -3460,11 +3367,7 @@ int magma_k_matvec_hc_mixed(magma_batch *b, uint32_t type, uint32_t ncols, uint3
     if (hc_shape("matvec_hc_mixed", n, hc, 1, 1, n_tok, err, err_len) ||
         mv_shape(type, ncols, hc * n, 0, n_tok, &t, &l, &row_bytes, &read_bytes, err, err_len) != 0)
         return -1;
-    // The fused kernels read the rows as the q8_0_sg kernels and the Q6_K one-block kernel do, so
-    // only where those are the launch.
-    const int q8 = type == MAGMA_T_Q8_0 && strncmp(l.kernel, MV_HC_ROWS_KERNELS, strlen(MV_HC_ROWS_KERNELS)) == 0;
-    const int q6 = type == MAGMA_T_Q6_K && strcmp(l.kernel, MV_HC_Q6_K_ROWS_KERNEL) == 0;
-    if (n_tok != 1 || !(q8 || q6) || hc != MM64_HC || n % (uint32_t)l.nsg != 0)
+    if (n_tok != 1 || !l.hc_mixed || hc != MM64_HC || n % (uint32_t)l.nsg != 0)
         return magma_k_matvec_n(b, type, ncols, hc * n, n_tok, w, x, g, err, err_len) ||
                        magma_k_hc_mixed(b, n, hc, n_tok, xn, g, y, err, err_len)
                    ? -1
@@ -3485,7 +3388,7 @@ int magma_k_matvec_hc_mixed(magma_batch *b, uint32_t type, uint32_t ncols, uint3
     mv_constants(&l, fc);
     const magma_arg bufs[] = {w, x, xn, y};
     const magma_dispatch d = {
-        .kernel = q6 ? MV_HC_Q6_K_KERNEL : MV_HC_KERNEL,
+        .kernel = l.hc_mixed,
         .fc = fc,
         .n_fc = MV_N_FC,
         .consts = &args,
@@ -3498,16 +3401,6 @@ int magma_k_matvec_hc_mixed(magma_batch *b, uint32_t type, uint32_t ncols, uint3
     return magma_batch_add(b, &d, err, err_len);
 }
 
-// The tile's (rt8) and rt1's mixed-stream kernels, NULL for a type without them; *ch is the tile's
-// channels a group, 2 NF of rtile.metal's instances (Q6_K's four fragments spill registers).
-static const char *rt_hc_kernel(uint32_t type, int one, uint32_t *ch) {
-    switch (type) {
-    case MAGMA_T_Q6_K: *ch = 4; return one ? "kernel_mul_rt1_hc_mixed_q6_K_f32" : "kernel_mul_rt8_hc_mixed_q6_K_f32";
-    case MAGMA_T_Q8_0: *ch = 8; return one ? "kernel_mul_rt1_hc_mixed_q8_0_f32" : "kernel_mul_rt8_hc_mixed_q8_0_f32";
-    default: return NULL;
-    }
-}
-
 // n a multiple of this for every fused launch: the tile's widest group (8 channels) and rt1's sets
 #define RT_HC_CH 8
 
@@ -3516,11 +3409,10 @@ int magma_k_matmul_rt_hc_mixed(magma_batch *b, uint32_t type, uint32_t ncols, ui
                                char *err, size_t err_len) {
     if (hc_shape("matmul_rt_hc_mixed", n, hc, 1, 1, n_tok, err, err_len)) return -1;
     const uint32_t nrows = hc * n;
-    uint32_t ch = 0;
-    const char *kernel = rt_hc_kernel(type, n_tok == 1, &ch);
+    const dense_kernels *k = dense_of(type);
     // The fused kernels sum each gate as the plain launch of the whole matrix does (rt_plan_of), which
     // needs one sum a row.
-    if (!kernel || hc != MM64_HC || n % RT_HC_CH != 0 || n_tok > MAGMA_K_RT_MAX_TOK ||
+    if (!k->rt8_hc || hc != MM64_HC || n % RT_HC_CH != 0 || n_tok > MAGMA_K_RT_MAX_TOK ||
         magma_k_matmul_rt_parts(type, ncols, nrows) != 1)
         return magma_k_matmul_rt(b, type, ncols, nrows, nrows, n_tok, 1, w, x, g, err, err_len) ||
                        magma_k_hc_mixed(b, n, hc, n_tok, xn, g, y, err, err_len)
@@ -3543,23 +3435,21 @@ int magma_k_matmul_rt_hc_mixed(magma_batch *b, uint32_t type, uint32_t ncols, ui
         return -1;
     }
     const magma_arg bufs[] = {w, x, xn, y};
-    if (n_tok == 1) return rt1_add(b, kernel, type, ncols, nrows, args.nb01, p.nsg, 1, RT_EPI_HC, bufs, err, err_len);
+    if (n_tok == 1)
+        return rt1_add(b, k->rt1_hc, type, ncols, nrows, args.nb01, p.nsg, 1, RT_EPI_HC, bufs, err, err_len);
     // the tile's simdgroups split a row's blocks, so the group must hold the plain tile's
-    const uint32_t max_threads = magma_batch_max_threads(b, kernel, err, err_len);
-    if (max_threads < 32 * p.nsg) {
-        if (max_threads) snprintf(err, err_len, "matmul_rt_hc_mixed: %s holds %u threads per group, the plain tile %u",
-                                  kernel, max_threads, 32 * p.nsg);
-        return -1;
-    }
+    const void *pipe;
+    if (!rt_threads(b, "matmul_rt_hc_mixed", k->rt8_hc, 32 * p.nsg, &pipe, err, err_len)) return -1;
     const magma_dispatch d = {
-        .kernel = kernel,
+        .kernel = k->rt8_hc,
+        .pipe = pipe,
         .consts = &args,
         .consts_len = sizeof args,
         .args = bufs,
         .n_args = 4,
-        .grid = {n / ch, 1, 1},
+        .grid = {n / k->hc_ch, 1, 1},
         .group = {32, p.nsg, 1},
-        .shmem = p.nsg * hc * ch * MAGMA_K_RT_MAX_TOK * sizeof(float),
+        .shmem = p.nsg * hc * k->hc_ch * MAGMA_K_RT_MAX_TOK * sizeof(float),
     };
     return magma_batch_add(b, &d, err, err_len);
 }
@@ -3664,7 +3554,7 @@ int magma_k_argmax(magma_batch *b, uint32_t n, magma_arg x, magma_arg part, magm
         !fits(part, magma_k_argmax_part_bytes(n), "argmax partials", err, err_len) ||
         !fits(best, sizeof(int32_t), "argmax output", err, err_len))
         return -1;
-    const magma_kargs_argmax args = {.n = (int32_t)n, .chunk = MAGMA_ARGMAX_CHUNK, .n_part = (int32_t)n_part};
+    const magma_kargs_argmax args = {.n = (int32_t)n, .n_part = (int32_t)n_part};
     const magma_arg part_bufs[] = {x, part}, final_bufs[] = {part, best};
     const magma_dispatch d_part = {
         .kernel = "argmax_part",

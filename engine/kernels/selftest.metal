@@ -24,8 +24,8 @@ kernel void selftest_mma(constant uint &n      [[buffer(0)]],
                          ushort tiisg [[thread_index_in_simdgroup]]) {
     const uint s = i / 32;
     if (s >= n) return;
-    const ushort fm = ((tiisg >> 2) & 4) | ((tiisg >> 1) & 3);
-    const ushort fn = (((tiisg >> 2) & 2) << 1) | ((tiisg & 1) << 1);
+    const ushort fm = mma_row(tiisg);
+    const ushort fn = mma_col(tiisg);
     const uint o = 64 * s + 8 * fm + fn;
     simdgroup_matrix<half, 8, 8> A;
     simdgroup_matrix<float, 8, 8> B, C, D;

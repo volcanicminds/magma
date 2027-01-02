@@ -119,6 +119,19 @@
 #define N_R0_Q4_0 4
 #define N_SG_Q4_0 2
 
+// The matrix-matrix kernels (ggml_mm.metal): the vectors, or entries of one expert, of a tile; tokens a
+// threadgroup of kernel_mul_mm_id_map0; the stage of mm64_tile, MM_SA_LD halves for one value of the tile's
+// 64 rows and a gap of MM_SA_PAD every 16; that of the gathered gate, up and down, MM_GU_LD halves for one
+// value of 32 rows and 8 of padding; the lanes of the gate and up's threadgroup, two pairs of simdgroups;
+// the down's simdgroups, 32 rows each.
+#define MM_NR1          32
+#define MM_ID_MAP_CHUNK 128
+#define MM_SA_LD        72
+#define MM_SA_PAD       32
+#define MM_GU_LD        40
+#define MM_GU_THREADS   128
+#define MM_H_NSG        4
+
 // First function constant index of the matrix-vector kernels.
 #define FC_MUL_MV 600
 
@@ -393,11 +406,6 @@ typedef struct {
     int32_t rows;
 } magma_kargs_norm_gate;
 
-// y = silu(gate) * up over n values (swiglu).
-typedef struct {
-    int32_t n;
-} magma_kargs_swiglu;
-
 // The register tile's product of one vector (rtile.metal, kernel_mul_rt1): ne0 rows of ne00 values,
 // nb01 bytes apart; nsg and ks are the tile's simdgroups a group and its groups along K for the same
 // matrix, which fix the order of a row's partial sums; a group takes nrs sets of 4 rows.
@@ -419,7 +427,6 @@ typedef struct {
 typedef struct {
     int32_t n_expert;
     int32_t n_used;
-    float   min_sum;
     int32_t n_tok;  // moe_route_pair: the step's tokens, routed before the guess's; moe_route ignores it
     int32_t n_norm;
 } magma_kargs_route;
@@ -431,17 +438,12 @@ typedef struct {
     int32_t n_used;  // routed slots
 } magma_kargs_moe_combine;
 
-// y = a + b over n values.
-typedef struct {
-    int32_t n;
-} magma_kargs_add;
-
 typedef struct {
     int32_t n, rows;
     int32_t x_stride, y_stride;  // in floats
 } magma_kargs_copy_rows;
 
-// Argmax: pass 1 reduces chunks of `chunk` values, one threadgroup each, to n_part partials; pass 2
+// Argmax: pass 1 reduces chunks of MAGMA_ARGMAX_CHUNK values, one threadgroup each, to n_part partials; pass 2
 // reduces those. Values compare by MAGMA_ARGMAX_KEY of their bits (int32): NaN below every number,
 // -0 equal to +0, the rest as the floats compare. Integer compares stay exact under the fast math
 // the kernels are built with, which assumes no NaN or infinity.
@@ -454,13 +456,12 @@ typedef struct {
                                        : ((b) ^ 0x7fffffff))
 typedef struct {
     int32_t n;
-    int32_t chunk;
     int32_t n_part;
 } magma_kargs_argmax;
 
 // Causal convolution of n_tok tokens in order over n_ch channels with windows of d_conv
-// (deltanet_conv): the window read from state_in, the n_snap - 1 earlier windows after the
-// state. The kernel holds a window in registers, so d_conv is at most MAGMA_CONV_MAX_DC. A
+// (deltanet_conv): the window read from state_in and left in state. The kernel holds a window in
+// registers, so d_conv is at most MAGMA_CONV_MAX_DC. A
 // verification's fold: the first n_pend rows of the tape, [n][n_ch] inputs a
 // step left, enter the window before the n_tok tokens; taped, the step's own inputs go to the
 // tape and state keeps the window after the fold, else the window after the last token.
@@ -469,12 +470,11 @@ typedef struct {
     int32_t n_ch;
     int32_t d_conv;
     int32_t n_tok;
-    int32_t n_snap;
     int32_t n_pend;
     int32_t taped;
 } magma_kargs_conv;
 
-// conv_l2: deltanet_conv's convolution with n_snap 1 over n_ch channels in heads of `head`, then
+// conv_l2: deltanet_conv's convolution over n_ch channels in heads of `head`, then
 // l2_norm's on each token's first n_norm heads; a threadgroup takes a head and a run of
 // MAGMA_CONV_L2_RUN tokens (at least MAGMA_CONV_MAX_DC - 1, so only run 0 reads the window before
 // the batch).
@@ -553,7 +553,7 @@ typedef struct {
     int32_t g_stride;
 } magma_kargs_fa_reduce_gate;
 
-// y = (half) x over n values (to_f16).
+// A launch over n values, one thread each or a block each (swiglu, add, to_f16, the q8_0 cache's).
 typedef struct {
     int32_t n;
 } magma_kargs_count;
@@ -654,16 +654,15 @@ typedef struct {
 // so a query's sums do not depend on how far the launch walks (magma_k_flash_attn_steps, bit for bit).
 #define MAGMA_FA_GQA_NSG 4
 #define MAGMA_FA_GQA_C (8 * MAGMA_FA_GQA_NSG)  // positions per chunk
-// Threadgroup bytes: the query rows as halves, the chunk's scores, the rescale diagonal and an 8x8
-// output tile per simdgroup.
+// Threadgroup bytes: the query rows as halves, the chunk's scores and the rescale diagonal.
 #define MAGMA_FA_GQA_SHMEM \
     (MAGMA_FA_GQA_G * MAGMA_FA_GQA_D * 2 + \
-     (MAGMA_FA_GQA_G * MAGMA_FA_GQA_C + MAGMA_FA_GQA_G * MAGMA_FA_GQA_G + MAGMA_FA_GQA_NSG * 64) * 4)
-// The sparse kernels' (fa_gqa_sparse_t): the query rows as halves, two buffers of a chunk's scores,
-// the rescale's factors a row and an 8x8 output tile per simdgroup.
+     (MAGMA_FA_GQA_G * MAGMA_FA_GQA_C + MAGMA_FA_GQA_G * MAGMA_FA_GQA_G) * 4)
+// The sparse kernels' (fa_gqa_sparse_t): the query rows as halves, two buffers of a chunk's scores and
+// the rescale's factors a row.
 #define MAGMA_FA_GQA_SPARSE_SHMEM \
     (MAGMA_FA_GQA_G * MAGMA_FA_GQA_D * 2 + \
-     (2 * MAGMA_FA_GQA_G * MAGMA_FA_GQA_C + MAGMA_FA_GQA_G + MAGMA_FA_GQA_NSG * 64) * 4)
+     (2 * MAGMA_FA_GQA_G * MAGMA_FA_GQA_C + MAGMA_FA_GQA_G) * 4)
 
 // The DFlash 2 drafter (dflash.metal). Heads of MAGMA_DF_HEAD values; the
 // cached keys and values are halves, [slot][kv head][MAGMA_DF_HEAD] each, in a ring of slots.

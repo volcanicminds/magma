@@ -14,7 +14,7 @@
 #define MAGMA_ARG_ALIGN 16
 
 // y[0..nrows) = W x for a row-major matrix of `type` with rows of ncols values. The kernels read
-// whole groups of rows, so nrows must be a multiple of magma_k_rows_per_group(type, ncols).
+// whole groups of rows, so w must hold magma_k_matvec_reads bytes.
 int magma_k_matvec(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, magma_arg w, magma_arg x, magma_arg y,
                  char *err, size_t err_len);
 // magma_k_matvec for n_tok vectors in one launch: x holds n_tok vectors of ncols
@@ -23,8 +23,6 @@ int magma_k_matvec(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows
 #define MAGMA_MATVEC_MAX_TOK 8
 int magma_k_matvec_n(magma_batch *b, uint32_t type, uint32_t ncols, uint32_t nrows, uint32_t n_tok, magma_arg w, magma_arg x,
                    magma_arg y, char *err, size_t err_len);
-// Rows each threadgroup of the matrix-vector kernel covers, 0 for a type it does not handle.
-uint32_t magma_k_rows_per_group(uint32_t type, uint32_t ncols);
 // Bytes magma_k_matvec reads from w for this shape: up to the end of the last group of rows, past
 // the matrix when nrows is not a multiple of the group; 0 for a shape it refuses. A buffer that
 // holds the matrix alone (a copy, not the mapped file) must be this long.
@@ -223,16 +221,13 @@ int magma_k_rms_norm_gate(magma_batch *b, uint32_t n, uint32_t rows, float eps, 
 int magma_k_l2_norm(magma_batch *b, uint32_t n, uint32_t rows, uint32_t n_tok, uint32_t tok_stride, float eps, magma_arg x,
                   magma_arg y, char *err, size_t err_len);
 // Causal convolution of n_tok tokens in order over n_ch channels, x and y [n_tok][n_ch]: y[t][c] =
-// silu(sum of the window, the d_conv - 1 inputs in state then x[t][c], times w[c][0..d_conv));
-// state, [d_conv - 1][n_ch] oldest first, then drops its oldest input and keeps x[t].
-int magma_k_conv(magma_batch *b, uint32_t n_ch, uint32_t d_conv, uint32_t n_tok, magma_arg x, magma_arg w, magma_arg state,
-               magma_arg y, char *err, size_t err_len);
-// As magma_k_conv for a draft's verification: the window read from state_in, any of state's windows
-// or another buffer; state holds n_snap windows (1 to n_tok), the first the live one and window s
-// the live one as it was after token n_tok - 1 - s. Each token's output and window are bit for bit
-// those of n_tok one-token calls in order.
-int magma_k_conv_steps(magma_batch *b, uint32_t n_ch, uint32_t d_conv, uint32_t n_tok, uint32_t n_snap, magma_arg x,
-                     magma_arg w, magma_arg state_in, magma_arg state, magma_arg y, char *err, size_t err_len);
+// silu(sum of the window, the d_conv - 1 inputs before x[t][c], then x[t][c], times w[c][0..d_conv)).
+// The window, [d_conv - 1][n_ch] oldest first, is read from state_in, which may be state, and left in
+// state after the last token. Each token's output and the window are bit for bit those of n_tok
+// one-token calls in order. With magma_k_l2_norm, magma_k_gated_delta_net and its _l4 the reference the
+// kernels that do a layer's work (_tape, _l2, _prompt, magma_k_dn_tail) are checked against.
+int magma_k_conv(magma_batch *b, uint32_t n_ch, uint32_t d_conv, uint32_t n_tok, magma_arg x, magma_arg w,
+                 magma_arg state_in, magma_arg state, magma_arg y, char *err, size_t err_len);
 // As magma_k_conv on one window, state, for a forward that keeps one: the first
 // n_pend rows of tape ([n][n_ch], the inputs of a verification's tokens it kept) enter the window
 // before the n_tok tokens (0 with n_pend > 0: the fold alone). Taped, for a verification, the
@@ -241,7 +236,7 @@ int magma_k_conv_steps(magma_batch *b, uint32_t n_ch, uint32_t d_conv, uint32_t 
 // windows and outputs of one-token calls in order.
 int magma_k_conv_tape(magma_batch *b, uint32_t n_ch, uint32_t d_conv, uint32_t n_tok, uint32_t n_pend, int taped,
                       magma_arg x, magma_arg w, magma_arg state, magma_arg tape, magma_arg y, char *err, size_t err_len);
-// magma_k_conv_steps with n_snap 1, then magma_k_l2_norm on each token's first n_norm heads, in
+// magma_k_conv, then magma_k_l2_norm on each token's first n_norm heads, in
 // one launch parallel over the tokens and bit for bit the two: the n_ch
 // channels in heads of `head` values (a multiple of 32, at most 256). y must not overlap x;
 // state_in may be state.
@@ -253,19 +248,14 @@ int magma_k_conv_l2(magma_batch *b, uint32_t n_ch, uint32_t head, uint32_t n_nor
 // (L2-normed), decays its state [n_v_heads][head][head] (value row, then key index) by exp(a[h] *
 // softplus(alpha[h] + dt_bias[h])), adds k times (v - S k) * sigmoid(beta[h]) and writes y = S q /
 // sqrt(head). q, k and v of token t lie t * tok_stride values after the arguments; alpha and beta
-// are [n_tok][n_v_heads], y [n_tok][n_v_heads][head]. The state is updated in place.
+// are [n_tok][n_v_heads], y [n_tok][n_v_heads][head]. The state is read from state_in, which may be
+// state, and left in state after the last token. Each token's output and the state are bit for bit
+// those of n_tok one-token calls in order.
 int magma_k_gated_delta_net(magma_batch *b, uint32_t head, uint32_t n_k_heads, uint32_t n_v_heads, uint32_t n_tok,
                           uint32_t tok_stride, magma_arg q, magma_arg k, magma_arg v, magma_arg alpha, magma_arg beta,
-                          magma_arg dt_bias, magma_arg a, magma_arg state, magma_arg y, char *err, size_t err_len);
-// As magma_k_gated_delta_net for a draft's verification, llama.cpp's snapshots: the state read from
-// state_in, any of state's snapshots or another buffer; state holds n_snap states (1 to n_tok),
-// the first the live one and snapshot s the state after token n_tok - 1 - s. Each token's output
-// and state are bit for bit those of n_tok one-token calls in order.
-int magma_k_gated_delta_net_steps(magma_batch *b, uint32_t head, uint32_t n_k_heads, uint32_t n_v_heads, uint32_t n_tok,
-                                uint32_t tok_stride, uint32_t n_snap, magma_arg q, magma_arg k, magma_arg v, magma_arg alpha,
-                                magma_arg beta, magma_arg dt_bias, magma_arg a, magma_arg state_in, magma_arg state, magma_arg y,
-                                char *err, size_t err_len);
-// As magma_k_gated_delta_net_steps with one state kept, for a prompt's batch: the same rule with
+                          magma_arg dt_bias, magma_arg a, magma_arg state_in, magma_arg state, magma_arg y, char *err,
+                          size_t err_len);
+// As magma_k_gated_delta_net, for a prompt's batch: the same rule with
 // four lanes a row, another order of each row's sums, so its outputs and state differ from the
 // one-token calls' by rounding. The selftest's reference for magma_k_gated_delta_net_prompt.
 int magma_k_gated_delta_net_l4(magma_batch *b, uint32_t head, uint32_t n_k_heads, uint32_t n_v_heads, uint32_t n_tok,
@@ -281,7 +271,7 @@ int magma_k_gated_delta_net_prompt(magma_batch *b, uint32_t head, uint32_t n_k_h
                                  magma_arg beta, magma_arg dt_bias, magma_arg a, magma_arg state_in, magma_arg state,
                                  magma_arg y, char *err, size_t err_len);
 // The rest of a DeltaNet layer after its convolution in one launch, bit for bit the four launches
-// it replaces: magma_k_l2_norm over the query and key heads, magma_k_gated_delta_net_steps,
+// it replaces: magma_k_l2_norm over the query and key heads, magma_k_gated_delta_net,
 // magma_k_rms_norm by w (head values) and magma_k_sigmoid_mul by z, or with silu_gate
 // magma_k_swiglu(z, norm). conv holds each token's query, key and value heads, tok_stride values
 // apart; z rows z_stride apart; y [n_tok][n_v_heads][head]. One state, read from state_in (state or

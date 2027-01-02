@@ -2845,48 +2845,35 @@ static uint64_t take256(uint64_t *len, uint64_t floats) {
     return off;
 }
 
-// Token g alone, in place on the live state lc, ld, as magma_fwd_deltanet's decode step.
-static int dn_alone(magma_batch *b, const dn_bufs *d, uint32_t g, char *err, size_t err_len) {
-    const uint64_t cr = d->conv_l + (uint64_t)g * d->ch * 4, kd = (uint64_t)d->nk * d->hd * 4, gr = (uint64_t)g * d->nv * 4;
-    return magma_k_conv(b, d->ch, d->dc, 1, at(d->s, d->x + (uint64_t)g * d->ch * 4), at(d->s, d->w), at(d->s, d->lc),
-                      at(d->s, cr), err, err_len) ||
-                   magma_k_l2_norm(b, d->hd, 2 * d->nk, 1, 0, d->eps, at(d->s, cr), at(d->s, cr), err, err_len) ||
-                   magma_k_gated_delta_net(b, d->hd, d->nk, d->nv, 1, 0, at(d->s, cr), at(d->s, cr + kd),
-                                         at(d->s, cr + 2 * kd), at(d->s, d->alpha + gr), at(d->s, d->beta + gr),
-                                         at(d->s, d->dtb), at(d->s, d->a), at(d->s, d->ld),
-                                         at(d->s, d->core_l + (uint64_t)g * d->vd * 4), err, err_len)
-               ? -1
-               : 0;
-}
-
-// Tokens g to g + n_tok - 1 together from the state at conv_in, dn_in, keeping n_snap states in
-// sc, sd.
-static int dn_together(magma_batch *b, const dn_bufs *d, uint32_t g, uint32_t n_tok, uint32_t n_snap, uint64_t conv_in,
-                       uint64_t dn_in, char *err, size_t err_len) {
-    const uint64_t cr = d->conv_s + (uint64_t)g * d->ch * 4, kd = (uint64_t)d->nk * d->hd * 4, gr = (uint64_t)g * d->nv * 4;
-    return magma_k_conv_steps(b, d->ch, d->dc, n_tok, n_snap, at(d->s, d->x + (uint64_t)g * d->ch * 4), at(d->s, d->w),
-                            at(d->s, conv_in), at(d->s, d->sc), at(d->s, cr), err, err_len) ||
+// Tokens g to g + n_tok - 1 in one launch a kernel: the window and state read at conv_in, dn_in and left
+// at conv, dn, the convolution's rows from conv_out and the output from core.
+static int dn_launches(magma_batch *b, const dn_bufs *d, uint32_t g, uint32_t n_tok, uint64_t conv_in, uint64_t dn_in,
+                       uint64_t conv, uint64_t dn, uint64_t conv_out, uint64_t core, char *err, size_t err_len) {
+    const uint64_t cr = conv_out + (uint64_t)g * d->ch * 4, kd = (uint64_t)d->nk * d->hd * 4, gr = (uint64_t)g * d->nv * 4;
+    return magma_k_conv(b, d->ch, d->dc, n_tok, at(d->s, d->x + (uint64_t)g * d->ch * 4), at(d->s, d->w),
+                        at(d->s, conv_in), at(d->s, conv), at(d->s, cr), err, err_len) ||
                    magma_k_l2_norm(b, d->hd, 2 * d->nk, n_tok, d->ch, d->eps, at(d->s, cr), at(d->s, cr), err, err_len) ||
-                   magma_k_gated_delta_net_steps(b, d->hd, d->nk, d->nv, n_tok, d->ch, n_snap, at(d->s, cr),
-                                               at(d->s, cr + kd), at(d->s, cr + 2 * kd), at(d->s, d->alpha + gr),
-                                               at(d->s, d->beta + gr), at(d->s, d->dtb), at(d->s, d->a),
-                                               at(d->s, dn_in), at(d->s, d->sd),
-                                               at(d->s, d->core_s + (uint64_t)g * d->vd * 4), err, err_len)
+                   magma_k_gated_delta_net(b, d->hd, d->nk, d->nv, n_tok, d->ch, at(d->s, cr), at(d->s, cr + kd),
+                                         at(d->s, cr + 2 * kd), at(d->s, d->alpha + gr), at(d->s, d->beta + gr),
+                                         at(d->s, d->dtb), at(d->s, d->a), at(d->s, dn_in), at(d->s, dn),
+                                         at(d->s, core + (uint64_t)g * d->vd * 4), err, err_len)
                ? -1
                : 0;
 }
 
-// One batch of reps repeats: tokens g to g + n_tok - 1 alone in order (together == 0) or together
-// keeping n_snap states.
-static int dn_batch(kc *c, const dn_bufs *d, int together, int reps, uint32_t g, uint32_t n_tok, uint32_t n_snap,
-                    uint64_t conv_in, uint64_t dn_in, double *ms) {
+// One batch of reps repeats: tokens g to g + n_tok - 1 alone in order, in place on lc, ld (together ==
+// 0), or together from the window and state at conv_in, dn_in into sc, sd.
+static int dn_batch(kc *c, const dn_bufs *d, int together, int reps, uint32_t g, uint32_t n_tok, uint64_t conv_in,
+                    uint64_t dn_in, double *ms) {
     magma_batch *b = begin(c);
     if (!b) return -1;
     int rc = 0;
     for (int r = 0; r < reps && !rc; r++)
         for (uint32_t t = 0; t < (together ? 1 : n_tok) && !rc; t++)
-            rc = together ? dn_together(b, d, g, n_tok, n_snap, conv_in, dn_in, c->err, sizeof c->err)
-                          : dn_alone(b, d, g + t, c->err, sizeof c->err);
+            rc = together ? dn_launches(b, d, g, n_tok, conv_in, dn_in, d->sc, d->sd, d->conv_s, d->core_s, c->err,
+                                        sizeof c->err)
+                          : dn_launches(b, d, g + t, 1, d->lc, d->ld, d->lc, d->ld, d->conv_l, d->core_l, c->err,
+                                        sizeof c->err);
     return finish(c, b, rc, ms);
 }
 
@@ -2896,13 +2883,11 @@ static uint64_t count_nonfinite(const float *x, uint64_t n) {
     return k;
 }
 
-// A draft's verification through a DeltaNet layer: the convolution, the L2 norm
-// and the delta rule over n tokens in one launch each, keeping each token's state, against the
-// same tokens one at a time in place, bit for bit. A first step from a random state, then a
-// second over n new tokens from the first step's state after its token 0 (one token accepted),
-// read from the kept states the step overwrites; the outputs of both and the states each keeps.
-// Random weights and inputs of the model's shape, decaying gates. With control, the first step's
-// state kept 1 back is also compared with the state after its last token alone, which must differ.
+// A DeltaNet layer's reference kernels over several tokens: the convolution, the L2 norm and the delta
+// rule over n tokens in one launch each against the same tokens one at a time in place, bit for bit:
+// outputs, window and state. A first step from a random state in another buffer, then a second over n
+// new tokens in place. Random weights and inputs of the model's shape, decaying gates. With control,
+// the first step's state is also compared with the one before its last token, which must differ.
 static void check_dn_steps(kc *c, uint32_t n, int control, int timing) {
     const magma_hparams *hp = &c->m->hp;
     dn_bufs d = {.hd = hp->ssm_d_state,
@@ -2915,8 +2900,9 @@ static void check_dn_steps(kc *c, uint32_t n, int control, int timing) {
     const uint64_t win = (uint64_t)(d.dc - 1) * d.ch, st = (uint64_t)d.nv * d.hd * d.hd;  // floats
     char what[128];
     snprintf(what, sizeof what, "deltanet_steps %u heads of %u, %u channels, %u tokens twice", d.nv, d.hd, d.ch, n);
-    float *cap_c = malloc(2 * n * win * sizeof(float)), *cap_d = malloc(2 * n * st * sizeof(float));
-    float *snap_c = malloc(n * win * sizeof(float)), *snap_d = malloc(n * st * sizeof(float));
+    // the states alone: before the first step's last token, after it, after the second's last
+    enum { BEFORE, FIRST, SECOND, N_CAP };
+    float *cap_c = malloc(N_CAP * win * sizeof(float)), *cap_d = malloc(N_CAP * st * sizeof(float));
     uint64_t len = 0;
     d.x = take256(&len, 2 * n * d.ch);
     d.w = take256(&len, (uint64_t)d.ch * d.dc);
@@ -2928,14 +2914,14 @@ static void check_dn_steps(kc *c, uint32_t n, int control, int timing) {
     d.s0d = take256(&len, st);
     d.lc = take256(&len, win);
     d.ld = take256(&len, st);
-    d.sc = take256(&len, n * win);
-    d.sd = take256(&len, n * st);
+    d.sc = take256(&len, win);
+    d.sd = take256(&len, st);
     d.conv_l = take256(&len, 2 * n * d.ch);
     d.conv_s = take256(&len, 2 * n * d.ch);
     d.core_l = take256(&len, 2 * n * d.vd);
     d.core_s = take256(&len, 2 * n * d.vd);
     d.s = n >= 2 && d.dc >= 2 ? magma_buf_new(c->gpu, len) : NULL;
-    if (!d.s || !cap_c || !cap_d || !snap_c || !snap_d) {
+    if (!d.s || !cap_c || !cap_d) {
         snprintf(c->err, sizeof c->err, n < 2 || d.dc < 2 ? "2 tokens and windows of 2 at least" : "out of memory");
         fail(c, what);
         goto out;
@@ -2955,33 +2941,34 @@ static void check_dn_steps(kc *c, uint32_t n, int control, int timing) {
     memset(base + d.core_l, 0xff, 2 * n * d.vd * sizeof(float));
     memset(base + d.core_s, 0xff, 2 * n * d.vd * sizeof(float));
     double ms;
-    // Alone: each token its own batch, its state captured after it; the second step from token 0's.
     memcpy(DN_F(d.lc), DN_F(d.s0c), win * sizeof(float));
     memcpy(DN_F(d.ld), DN_F(d.s0d), st * sizeof(float));
-    for (uint32_t g = 0; g < 2 * n; g++) {
-        if (g == n) {
-            memcpy(DN_F(d.lc), cap_c, win * sizeof(float));
-            memcpy(DN_F(d.ld), cap_d, st * sizeof(float));
-        }
-        if (dn_batch(c, &d, 0, 1, g, 1, 1, 0, 0, &ms) != 0) {
+    const uint32_t until[N_CAP] = {n - 1, n, 2 * n};
+    for (uint32_t i = 0, g = 0; i < N_CAP; g = until[i++]) {
+        if (dn_batch(c, &d, 0, 1, g, until[i] - g, 0, 0, &ms) != 0) {
             fail(c, what);
             goto out;
         }
-        memcpy(cap_c + g * win, DN_F(d.lc), win * sizeof(float));
-        memcpy(cap_d + g * st, DN_F(d.ld), st * sizeof(float));
+        memcpy(cap_c + i * win, DN_F(d.lc), win * sizeof(float));
+        memcpy(cap_d + i * st, DN_F(d.ld), st * sizeof(float));
     }
-    // Together: the first step from the random state, the second from its state kept n - 1 back.
-    if (dn_batch(c, &d, 1, 1, 0, n, n, d.s0c, d.s0d, &ms) != 0) {
-        fail(c, what);
-        goto out;
+    uint64_t diff = 0;
+    for (int step = 0; step < 2; step++) {
+        if (dn_batch(c, &d, 1, 1, step * n, n, step ? d.sc : d.s0c, step ? d.sd : d.s0d, &ms) != 0) {
+            fail(c, what);
+            goto out;
+        }
+        diff += count_diff(DN_F(d.sc), cap_c + (FIRST + step) * win, win) +
+                count_diff(DN_F(d.sd), cap_d + (FIRST + step) * st, st);
+        if (step == 0 && control) {
+            char ctl[128];
+            snprintf(ctl, sizeof ctl, "control: the state of %u tokens against %u's", n, n - 1);
+            report_exact(c, ctl, count_diff(DN_F(d.sc), cap_c + BEFORE * win, win) +
+                                     count_diff(DN_F(d.sd), cap_d + BEFORE * st, st),
+                         win + st, 1);
+        }
     }
-    memcpy(snap_c, DN_F(d.sc), n * win * sizeof(float));
-    memcpy(snap_d, DN_F(d.sd), n * st * sizeof(float));
-    if (dn_batch(c, &d, 1, 1, n, n, n, d.sc + (n - 1) * win * 4, d.sd + (n - 1) * st * 4, &ms) != 0) {
-        fail(c, what);
-        goto out;
-    }
-    const uint64_t n_bad = count_nonfinite(DN_F(d.core_l), 2 * n * d.vd) + count_nonfinite(cap_d, 2 * n * st);
+    const uint64_t n_bad = count_nonfinite(DN_F(d.core_l), 2 * n * d.vd) + count_nonfinite(cap_d, N_CAP * st);
     if (n_bad) {
         snprintf(c->err, sizeof c->err, "%llu outputs or states alone not finite", (unsigned long long)n_bad);
         fail(c, what);
@@ -2991,66 +2978,56 @@ static void check_dn_steps(kc *c, uint32_t n, int control, int timing) {
                  count_diff(DN_F(d.core_s), DN_F(d.core_l), 2 * n * d.vd) +
                      count_diff(DN_F(d.conv_s), DN_F(d.conv_l), 2 * n * d.ch),
                  2 * n * (d.vd + d.ch), 0);
-    uint64_t diff1 = 0, diff2 = 0;
-    for (uint32_t k = 0; k < n; k++) {
-        diff1 += count_diff(snap_c + k * win, cap_c + (n - 1 - k) * win, win) +
-                 count_diff(snap_d + k * st, cap_d + (n - 1 - k) * st, st);
-        diff2 += count_diff(DN_F(d.sc) + k * win, cap_c + (2 * n - 1 - k) * win, win) +
-                 count_diff(DN_F(d.sd) + k * st, cap_d + (2 * n - 1 - k) * st, st);
-    }
-    snprintf(what, sizeof what, "  the %u states kept by the first step", n);
-    report_exact(c, what, diff1, n * (win + st), 0);
-    snprintf(what, sizeof what, "  the %u states kept by the step from token 0's", n);
-    report_exact(c, what, diff2, n * (win + st), 0);
-    if (control) {
-        snprintf(what, sizeof what, "control: the state kept 1 back against the last token's");
-        report_exact(c, what, count_diff(snap_c + win, cap_c + (n - 1) * win, win) +
-                                  count_diff(snap_d + st, cap_d + (n - 1) * st, st),
-                     win + st, 1);
-    }
-    if (timing) {  // the live state read in place: all of the last step's tokens accepted
-        double t[3][STEPS_RUNS];
+    report_exact(c, "  the state after each step", diff, 2 * (win + st), 0);
+    if (timing) {  // in place
+        double t[2][STEPS_RUNS];
         for (int run = 0; run < STEPS_RUNS; run++)
-            for (int mode = 0; mode < 3; mode++)
-                if (dn_batch(c, &d, mode > 0, STEPS_REPS, 0, n, mode == 1 ? n : 1, d.sc, d.sd, &t[mode][run]) != 0) {
+            for (int mode = 0; mode < 2; mode++)
+                if (dn_batch(c, &d, mode, STEPS_REPS, 0, n, d.sc, d.sd, &t[mode][run]) != 0) {
                     fail(c, what);
                     goto out;
                 }
-        for (int mode = 0; mode < 3; mode++) qsort(t[mode], STEPS_RUNS, sizeof(double), cmp_double);
-        printf("     time: %u tokens alone %.3f ms, together %.3f ms keeping %u states, %.3f ms keeping one\n", n,
-               t[0][STEPS_RUNS / 2] / STEPS_REPS, t[1][STEPS_RUNS / 2] / STEPS_REPS, n,
-               t[2][STEPS_RUNS / 2] / STEPS_REPS);
+        for (int mode = 0; mode < 2; mode++) qsort(t[mode], STEPS_RUNS, sizeof(double), cmp_double);
+        printf("     time: %u tokens alone %.3f ms, together %.3f ms\n", n, t[0][STEPS_RUNS / 2] / STEPS_REPS,
+               t[1][STEPS_RUNS / 2] / STEPS_REPS);
     }
 #undef DN_F
 out:
     free(cap_c);
     free(cap_d);
-    free(snap_c);
-    free(snap_d);
     if (d.s) magma_buf_free(d.s);
 }
 
-// Offsets into check_dn_tail's buffer: the inputs; the four launches' (A) windows and states after
+// Offsets into check_dn_tail's buffer: the inputs; the separate launches' (A) windows and states after
 // each token, convolution rows, output and RMSNorm; the fused launches' (B) one window and state,
 // their tapes, convolution rows and output.
 enum { DT_X, DT_CW, DT_AL, DT_BE, DT_DTB, DT_A, DT_NW, DT_Z, DT_S0C, DT_S0D, DT_SC_A, DT_SD_A, DT_CONV_A, DT_Y_A,
        DT_NORM_A, DT_W_B, DT_S_B, DT_TC, DT_TD, DT_CONV_B, DT_Y_B, DT_LEN };
 
-// The four launches after a DeltaNet layer's convolution (A) for n_tok tokens from the window and
-// state at o[DT_S0C], o[DT_S0D], keeping each token's window and state; the convolution included.
-static int dn_four_add(magma_batch *b, kc *c, int silu_gate, uint32_t n_tok, magma_buf *s, const uint64_t *o,
-                       uint32_t hd, uint32_t nk, uint32_t nv, uint32_t ch, uint32_t dc, float eps) {
+// The launches a DeltaNet layer's fused ones replace (A) for n_tok tokens from the window and state at
+// o[DT_S0C], o[DT_S0D]: the convolution and the delta rule a token at a time, each token's window and
+// state kept, the state after token t at row n_tok - 1 - t; the norms and the gate in one launch each.
+static int dn_apart_add(magma_batch *b, kc *c, int silu_gate, uint32_t n_tok, magma_buf *s, const uint64_t *o,
+                        uint32_t hd, uint32_t nk, uint32_t nv, uint32_t ch, uint32_t dc, float eps) {
     const uint32_t vd = nv * hd;
-    const uint64_t kd = (uint64_t)nk * hd * 4, co = o[DT_CONV_A];
-    const magma_arg conv = at(s, co), y = at(s, o[DT_Y_A]), norm = at(s, o[DT_NORM_A]);
-    return magma_k_conv_steps(b, ch, dc, n_tok, n_tok, at(s, o[DT_X]), at(s, o[DT_CW]), at(s, o[DT_S0C]),
-                              at(s, o[DT_SC_A]), conv, c->err, sizeof c->err) ||
-                   magma_k_l2_norm(b, hd, 2 * nk, n_tok, ch, eps, conv, conv, c->err, sizeof c->err) ||
-                   magma_k_gated_delta_net_steps(b, hd, nk, nv, n_tok, ch, n_tok, conv, at(s, co + kd),
-                                               at(s, co + 2 * kd), at(s, o[DT_AL]), at(s, o[DT_BE]),
-                                               at(s, o[DT_DTB]), at(s, o[DT_A]), at(s, o[DT_S0D]), at(s, o[DT_SD_A]),
-                                               y, c->err, sizeof c->err) ||
-                   magma_k_rms_norm(b, hd, nv * n_tok, eps, y, at(s, o[DT_NW]), norm, c->err, sizeof c->err) ||
+    const uint64_t kd = (uint64_t)nk * hd * 4, win = (uint64_t)(dc - 1) * ch * 4, st = (uint64_t)nv * hd * hd * 4;
+    const magma_arg conv = at(s, o[DT_CONV_A]), y = at(s, o[DT_Y_A]), norm = at(s, o[DT_NORM_A]);
+    int rc = 0;
+    for (uint32_t t = 0; t < n_tok && !rc; t++) {
+        const uint64_t to = n_tok - 1 - t;
+        rc = magma_k_conv(b, ch, dc, 1, at(s, o[DT_X] + (uint64_t)t * ch * 4), at(s, o[DT_CW]),
+                          at(s, t ? o[DT_SC_A] + (to + 1) * win : o[DT_S0C]), at(s, o[DT_SC_A] + to * win),
+                          at(s, o[DT_CONV_A] + (uint64_t)t * ch * 4), c->err, sizeof c->err);
+    }
+    rc = rc || magma_k_l2_norm(b, hd, 2 * nk, n_tok, ch, eps, conv, conv, c->err, sizeof c->err);
+    for (uint32_t t = 0; t < n_tok && !rc; t++) {
+        const uint64_t to = n_tok - 1 - t, co = o[DT_CONV_A] + (uint64_t)t * ch * 4, gr = (uint64_t)t * nv * 4;
+        rc = magma_k_gated_delta_net(b, hd, nk, nv, 1, 0, at(s, co), at(s, co + kd), at(s, co + 2 * kd),
+                                     at(s, o[DT_AL] + gr), at(s, o[DT_BE] + gr), at(s, o[DT_DTB]), at(s, o[DT_A]),
+                                     at(s, t ? o[DT_SD_A] + (to + 1) * st : o[DT_S0D]), at(s, o[DT_SD_A] + to * st),
+                                     at(s, o[DT_Y_A] + (uint64_t)t * vd * 4), c->err, sizeof c->err);
+    }
+    return rc || magma_k_rms_norm(b, hd, nv * n_tok, eps, y, at(s, o[DT_NW]), norm, c->err, sizeof c->err) ||
                    (silu_gate ? magma_k_swiglu(b, n_tok * vd, at(s, o[DT_Z]), norm, y, c->err, sizeof c->err)
                               : magma_k_sigmoid_mul(b, vd, n_tok, vd, norm, at(s, o[DT_Z]), y, c->err, sizeof c->err))
                ? -1
@@ -3076,7 +3053,7 @@ static int dn_fused_add(magma_batch *b, kc *c, int silu_gate, uint32_t t0, uint3
                : 0;
 }
 
-// One batch of one layer's launches: the four (fused 0) or the fused ones from token t0 (dn_fused_add).
+// One batch of one layer's launches: the separate (fused 0) or the fused ones from token t0 (dn_fused_add).
 static int dn_tail_run(kc *c, int fused, int gate, uint32_t t0, uint32_t n_tok, uint32_t n_pend, int taped, magma_buf *s,
                        const uint64_t *o, uint32_t hd, uint32_t nk, uint32_t nv, uint32_t ch, uint32_t dc, float eps) {
     double ms;
@@ -3084,18 +3061,18 @@ static int dn_tail_run(kc *c, int fused, int gate, uint32_t t0, uint32_t n_tok, 
     if (!b) return -1;
     return finish(c, b,
                   fused ? dn_fused_add(b, c, gate, t0, n_tok, n_pend, taped, s, o, hd, nk, nv, ch, dc, eps)
-                        : dn_four_add(b, c, gate, n_tok, s, o, hd, nk, nv, ch, dc, eps),
+                        : dn_apart_add(b, c, gate, n_tok, s, o, hd, nk, nv, ch, dc, eps),
                   &ms);
 }
 
-// The fused tail of a DeltaNet layer against the four launches it replaces, bit
+// The fused tail of a DeltaNet layer against the separate launches it replaces, bit
 // for bit, for n_tok tokens, both gates. As a token's launch: the outputs, and the window and
 // state after the last token. As a verification on one state: the outputs and
 // the state before the tokens; for each k of them kept, the tapes' first k rows folded alone,
-// against the four launches' window and state after token k - 1, then with the step's other
+// against the separate launches' window and state after token k - 1, then with the step's other
 // tokens after them, as a token's launch and as a verification (its own rows folded next).
 // Random inputs of the model's shape, decaying gates, as check_dn_steps. With control, the fused
-// sigmoid gate's output is also compared with the four launches' silu gate, and from 2 tokens
+// sigmoid gate's output is also compared with the separate launches' silu gate, and from 2 tokens
 // the fold of one row with the state after token 1, both of which must differ. With timing, the
 // median batch of STEPS_REPS layers each way, convolution included, per layer; the fused one a
 // verification folding the step before it whole.
@@ -3174,7 +3151,7 @@ static void check_dn_tail(kc *c, uint32_t n_tok, int control, int timing) {
         const uint64_t n_bad =
             count_nonfinite(DT_F(DT_Y_A), floats[DT_Y_A]) + count_nonfinite(DT_F(DT_SD_A), n_tok * st);
         if (n_bad) {
-            snprintf(c->err, sizeof c->err, "%llu outputs or states of the four launches not finite",
+            snprintf(c->err, sizeof c->err, "%llu outputs or states of the separate launches not finite",
                      (unsigned long long)n_bad);
             fail(c, what);
             goto out;
@@ -3247,14 +3224,14 @@ static void check_dn_tail(kc *c, uint32_t n_tok, int control, int timing) {
                 int rc = !b;
                 for (int r = 0; r < STEPS_REPS && !rc; r++)
                     rc = fused ? dn_fused_add(b, c, gate, 0, n_tok, n_tok, 1, s, o, hd, nk, nv, ch, dc, eps)
-                               : dn_four_add(b, c, gate, n_tok, s, o, hd, nk, nv, ch, dc, eps);
+                               : dn_apart_add(b, c, gate, n_tok, s, o, hd, nk, nv, ch, dc, eps);
                 if (!b || finish(c, b, rc, &t[fused][run]) != 0) {
                     fail(c, what);
                     goto out;
                 }
             }
         for (int fused = 0; fused < 2; fused++) qsort(t[fused], STEPS_RUNS, sizeof(double), cmp_double);
-        printf("     time: %u tokens, five launches %.3f ms, two %.3f ms folding %u\n", n_tok,
+        printf("     time: %u tokens, %u launches %.3f ms, two %.3f ms folding %u\n", n_tok, 3 + 2 * n_tok,
                t[0][STEPS_RUNS / 2] / STEPS_REPS, t[1][STEPS_RUNS / 2] / STEPS_REPS, n_tok);
     }
 #undef DT_DIFF
@@ -3684,9 +3661,9 @@ static void run(kc *c) {
             if (xl_new[k] & 1u << proj && !is_exl3(&m->layers[xl[k]])) check_matmul_id(c, xl[k], proj, 33, 0);
     for (int proj = 0; m->has_mtp && !is_exl3(&m->mtp) && proj < MAGMA_N_PROJ; proj++) check_matmul_id(c, hp->n_layer, proj, 33, 0);
 
-    // A draft's verification through a DeltaNet layer, each token against itself alone; timed.
+    // A DeltaNet layer's reference kernels over several tokens, each against itself alone; timed.
     for (uint32_t n = 2; n <= MAGMA_MVTIME_MAX_TOK; n++) check_dn_steps(c, n, n == 2, 1);
-    // A DeltaNet layer's tail in one launch against its four, decode and verification; timed.
+    // A DeltaNet layer's tail in one launch against the separate ones, decode and verification; timed.
     for (uint32_t n = 1; n <= MAGMA_MVTIME_MAX_TOK; n++) check_dn_tail(c, n, n <= 2, 1);
     if (hp->hc) {  // a layer's down product, with the injections' rows, and the head's, without
         const uint32_t rows[] = {hp->hc_rank + hp->hc, hp->hc_rank}, toks[] = {1, 3, MAGMA_K_RT_MAX_TOK};

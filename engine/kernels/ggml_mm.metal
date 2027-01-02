@@ -785,8 +785,6 @@ kernel void kernel_mul_mm8(
 // on distinct banks; the 8 rows of an 8x8 load start 144 bytes apart, on distinct banks too.
 // kernel_mul_mm's blocked layout puts a store's 32 halves on 4 banks. MM64_SHMEM (kernels.c)
 // holds the stage's 2,336 halves and the vectors' 4,096 bytes.
-#define MM_SA_LD  72
-#define MM_SA_PAD 32
 
 // magma: kernel_mul_mm with a tile of 64 token vectors instead of 32, for a batched prompt's dense
 // products. The tile's rows are dequantized once for twice the vectors, and each simdgroup takes 32
@@ -967,7 +965,6 @@ kernel void kernel_mul_mm64(
 // tokens, and within it thread (q, ide) owns expert ide over the q-th of nq contiguous ranges of the
 // chunk, the experts in whole simdgroups (ner threads) and nq*ner threads. With more than one chunk,
 // kernel_mul_mm_id_map0_count first writes the entries a chunk and expert to cnts.
-constant constexpr int MM_ID_MAP_CHUNK = 128; // must match MM_ID_MAP_CHUNK of src/kernels.c
 
 // stages the ids of token tok: 0xFFFF marks a skipped or out-of-range slot, it never matches an
 // expert since ne02 fits in a threadgroup
@@ -1014,6 +1011,24 @@ static inline uint32_t mm_id_map_count(device const char * src2, uint64_t nb21, 
     return n;
 }
 
+// A thread's share of the map: of its chunk's nq ranges of nr tokens (the last shorter) the q-th,
+// [r0, r1), and of the experts, in ner threads, expert ide. Both passes split the tokens here, as the
+// counts of one place the entries of the other.
+struct map0_range { int ner, nq, q, ide, nr, r0, r1; };
+static inline map0_range map0_range_of(int ne02, int n_tok, uint chunk, ushort tpitg, ushort ntg) {
+    map0_range g;
+    g.ner = (ne02 + 31)/32*32;
+    g.nq  = ntg/g.ner;
+    g.q   = tpitg/g.ner;
+    g.ide = tpitg%g.ner;
+    const int t0 = chunk*MM_ID_MAP_CHUNK;
+    const int t1 = min(t0 + MM_ID_MAP_CHUNK, n_tok);
+    g.nr = (t1 - t0 + g.nq - 1)/g.nq;
+    g.r0 = t0 + g.q*g.nr;
+    g.r1 = min(g.r0 + g.nr, t1);
+    return g;
+}
+
 template<short ne20> // n_expert_used
 kernel void kernel_mul_mm_id_map0_count(
         constant ggml_metal_kargs_mul_mm_id_map0 & args,
@@ -1024,28 +1039,21 @@ kernel void kernel_mul_mm_id_map0_count(
         ushort tpitg[[thread_position_in_threadgroup]],
         ushort   ntg[[threads_per_threadgroup]]) {
     const int ne02 = FC_mul_mm_id_map0_ne02;
-    const int ner  = (ne02 + 31)/32*32;
-    const int nq   = ntg/ner;
-    const int q    = tpitg/ner;
-    const int ide  = tpitg%ner;
-    const int t0   = tgpig*MM_ID_MAP_CHUNK;
-    const int t1   = min(t0 + MM_ID_MAP_CHUNK, args.ne21);
-    const int nr   = (t1 - t0 + nq - 1)/nq; // tokens a range
-    const int r0   = t0 + q*nr;
+    const map0_range g = map0_range_of(ne02, args.ne21, tgpig, tpitg, ntg);
 
     threadgroup uint32_t * cnt  = (threadgroup uint32_t *) (shmem);
     threadgroup uint16_t * sids = (threadgroup uint16_t *) (cnt + ntg);
 
-    cnt[tpitg] = mm_id_map_count<ne20>(src2, args.nb21, r0, min(r0 + nr, t1), nr, ne02, ner, ide, sids + q*ner*ne20);
+    cnt[tpitg] = mm_id_map_count<ne20>(src2, args.nb21, g.r0, g.r1, g.nr, ne02, g.ner, g.ide, sids + g.q*g.ner*ne20);
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (q == 0 && ide < ne02) {
+    if (g.q == 0 && g.ide < ne02) {
         uint32_t n = 0;
-        for (int k = 0; k < nq; ++k) {
-            n += cnt[k*ner + ide];
+        for (int k = 0; k < g.nq; ++k) {
+            n += cnt[k*g.ner + g.ide];
         }
-        cnts[tgpig*ne02 + ide] = n;
+        cnts[tgpig*ne02 + g.ide] = n;
     }
 }
 
@@ -1062,15 +1070,8 @@ kernel void kernel_mul_mm_id_map0(
         ushort tpitg[[thread_position_in_threadgroup]],
         ushort   ntg[[threads_per_threadgroup]]) {
     const int ne02 = FC_mul_mm_id_map0_ne02;
-    const int ner  = (ne02 + 31)/32*32;
-    const int nq   = ntg/ner;
-    const int q    = tpitg/ner;
-    const int ide  = tpitg%ner;
-    const int t0   = tgpig*MM_ID_MAP_CHUNK;
-    const int t1   = min(t0 + MM_ID_MAP_CHUNK, args.ne21);
-    const int nr   = (t1 - t0 + nq - 1)/nq; // tokens a range
-    const int r0   = t0 + q*nr;
-    const int r1   = min(r0 + nr, t1);
+    const map0_range g = map0_range_of(ne02, args.ne21, tgpig, tpitg, ntg);
+    const int ner = g.ner, nq = g.nq, q = g.q, ide = g.ide, nr = g.nr, r0 = g.r0, r1 = g.r1;
 
     // per range and expert: entry count (pass 1); per expert: base offset of the chunk's entries (pass 2)
     threadgroup uint32_t * cnt = (threadgroup uint32_t *) (shmem);
@@ -1089,7 +1090,7 @@ kernel void kernel_mul_mm_id_map0(
     // level then a level over the simdgroup totals: the entries of an expert start at bas[ide]
     // (every slice is padded by one entry), and its entry tile descriptors of kernel_mul_mm_id,
     // (expert, first entry, valid rows) per tile, follow those of the earlier experts
-    constexpr uint32_t NTILE = 32; // must match NR1 of kernel_mul_mm_id
+    constexpr uint32_t NTILE = MM_NR1;
 
     threadgroup uint32_t * sge = (threadgroup uint32_t *) (sids + ntg*ne20); // entries a simdgroup
     threadgroup uint32_t * sgt = sge + 32;                                   // tiles a simdgroup
@@ -1518,9 +1519,8 @@ kernel void kernel_mul_mm_id(
 // Measured on a synthetic layer: the two pairs' 64 rows halve the activations'
 // reads against one pair's 32 rows, and the half copy halves their bytes; the grid in threadgroup
 // memory beats constant memory's divergent reads.
-#define MM_GU_LD 40 // halves a stage row: one input of the 32 matrix rows, then 8 of padding
-
-#define MM_GU_THREADS 128 // the threadgroup's lanes, two pairs of simdgroups
+// The 8 signs of 7 stored bits: the bits and their parity as the 8th (ksigns_iq2xs).
+static inline uint mm_gu_sign8(uint s7) { return s7 | ((popcount(s7) & 1u) << 7); }
 
 // A format's step of 32 inputs in parts: fill, the threadgroup's copy of the format's grid, once
 // a threadgroup; load, the bytes of one row's step, issued a step ahead of decode, which turns
@@ -1547,8 +1547,7 @@ struct mm_gu_iq2_xs {
             const float dl = d * (0.5f + ((p.sc >> 4*il) & 0xf)) * 0.25f;
             FOR_UNROLL (short h = 0; h < 2; h++) {
                 const uint q = p.q[2*il+h];
-                const uint s7 = q >> 9;
-                const uint signs = s7 | ((popcount(s7) & 1u) << 7);
+                const uint signs = mm_gu_sign8(q >> 9);
                 const uint2 gw = grid[q & 511];
                 const float4 g0 = float4(as_type<uchar4>(gw.x)), g1 = float4(as_type<uchar4>(gw.y));
                 FOR_UNROLL (short i = 0; i < 8; ++i) {
@@ -1626,9 +1625,6 @@ struct mm_gu_iq4_xs {
         }
     }
 };
-
-// The 8 signs of 7 stored bits: the bits and their parity as the 8th (ksigns_iq2xs).
-static inline uint mm_gu_sign8(uint s7) { return s7 | ((popcount(s7) & 1u) << 7); }
 
 // IQ2_S (dequantize_iq2_s): a step's 4 grid bytes, 4 sign bytes, high bits and two scale nibbles;
 // 82-byte blocks, 2-byte aligned. Half il's two grid entries and 16 signs are one ushort each.
@@ -1864,9 +1860,22 @@ struct mm_gu_q4_K {
 template<typename FG, typename FU> struct mm_gu_same { enum : bool { value = false }; };
 template<typename F> struct mm_gu_same<F, F> { enum : bool { value = true }; };
 
-// The lane map of the 8x8 operands (selftest_mma): a lane holds elements (fm, fn) and (fm, fn + 1).
-static inline ushort mm_h_fm(ushort tiisg) { return ((tiisg >> 2) & 4) | ((tiisg >> 1) & 3); }
-static inline ushort mm_h_fn(ushort tiisg) { return (((tiisg >> 2) & 2) << 1) | ((tiisg & 1) << 1); }
+// A tile of kernel_mul_mm_id_map0's list: expert im in its slot, nr1 entries from idb. False past the list's
+// tail, which the grid may pass, or for an expert with no slot: the kernel returns whole before any barrier,
+// its rows unwritten, as kernel_mul_mm_id's. A slot below -1 is moe_exl3.metal's to read, no one else's.
+struct mm_tile { int im, idb, slot; short nr1; };
+static inline bool mm_tile_at(constant ggml_metal_kargs_mul_mm_id & args, device const uint32_t * tpe,
+                              device const int32_t * slots, int tile, thread mm_tile & t) {
+    if (tile >= (int) tpe[0]) return false;
+    t.im = tpe[1 + 3*tile], t.idb = tpe[1 + 3*tile + 1], t.slot = slots[t.im];
+    t.nr1 = (short) min(tpe[1 + 3*tile + 2], (uint) MM_NR1);
+    return t.slot != -1 && t.slot < args.ne02;
+}
+
+// Entry id's row of the half input src1, (i11, i12) as kernel_mul_mm_id's.
+static inline device const half * mm_h_row(constant ggml_metal_kargs_mul_mm_id & args, device const char * src1, int id) {
+    return (device const half *)(src1 + args.nb11*((id % args.ne20) % args.ne11) + args.nb12*(id / args.ne20));
+}
 
 // A simdgroup's sums over one tile of FM fragments of 8 entries (FM = ceil(entries / 8), uniform in
 // the threadgroup) by its 32 matrix rows: m[r][i] holds entries 8 r to 8 r + 7 by rows 8 i to 8 i + 7.
@@ -1891,14 +1900,13 @@ static inline void mm_h_sums(
         threadgroup const typename F::grid_t * grid,
         thread mm_h_acc<FM> & acc,
         ushort tiisg) {
-    const ushort fm = mm_h_fm(tiisg), fn = mm_h_fn(tiisg);
+    const ushort fm = mma_row(tiisg), fn = mma_col(tiisg);
 
     // the lane's activation rows, entries 8 r + fm, past the tile's last read as its last (as
     // kernel_mul_mm_id's loads); their sums are not stored
     device const half * xr[FM];
     FOR_UNROLL (short r = 0; r < FM; r++) {
-        const int id = ent[min((short)(8*r + fm), (short)(nr1 - 1))];
-        xr[r] = (device const half *)(src1 + args.nb11*((id % args.ne20) % args.ne11) + args.nb12*(id / args.ne20)) + fn;
+        xr[r] = mm_h_row(args, src1, ent[min((short)(8*r + fm), (short)(nr1 - 1))]) + fn;
     }
 
     FOR_UNROLL (short r = 0; r < FM; r++) {
@@ -1965,7 +1973,7 @@ static inline void mm_gu_tile(
     } else {
         mm_h_sums<FM, FU, nl>(args, (device const typename FU::block_q *) xw, src1, ent, nr1, stage, grid_u, acc, tiisg);
     }
-    const ushort fm = mm_h_fm(tiisg), fn = mm_h_fn(tiisg);
+    const ushort fm = mma_row(tiisg), fn = mma_col(tiisg);
 
     threadgroup_barrier(mem_flags::mem_threadgroup); // every stage read: the parks may cover them
     if (!up) {
@@ -1981,7 +1989,7 @@ static inline void mm_gu_tile(
             const short e = 8*r + fm;
             if (e < nr1) {
                 const int id = ent[e];
-                device half * D = dst + r0 + fn + (id % args.ne20)*args.ne0 + (id / args.ne20)*args.ne1*args.ne0;
+                device half * D = dst + r0 + fn + (uint64_t) id*args.ne0;
                 threadgroup const float * G = park + e*32 + fn;
                 FOR_UNROLL (short i = 0; i < 4; i++) {
                     const float g0 = G[8*i], g1 = G[8*i + 1];
@@ -2007,12 +2015,12 @@ static inline void mm_h_tile(
         ushort tiisg) {
     mm_h_acc<FM> acc;
     mm_h_sums<FM, F, nl>(args, xw, src1, ent, nr1, stage, grid, acc, tiisg);
-    const ushort fm = mm_h_fm(tiisg), fn = mm_h_fn(tiisg);
+    const ushort fm = mma_row(tiisg), fn = mma_col(tiisg);
     FOR_UNROLL (short r = 0; r < FM; r++) {
         const short e = 8*r + fm;
         if (e < nr1) {
             const int id = ent[e];
-            device float * D = dst + r0 + fn + (id % args.ne20)*args.ne0 + (id / args.ne20)*args.ne1*args.ne0;
+            device float * D = dst + r0 + fn + (uint64_t) id*args.ne0;
             FOR_UNROLL (short i = 0; i < 4; i++) {
                 *(device float2 *)(D + 8*i) = float2(acc.m[r][i].thread_elements()[0], acc.m[r][i].thread_elements()[1]);
             }
@@ -2037,30 +2045,21 @@ kernel void kernel_mul_mm_id_swiglu(
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     constant ggml_metal_kargs_mul_mm_id & args = gu.mm;
-    device const uint32_t * tpe_u32 = (device const uint32_t *) htpe;
-    const int tile = tgpig.x;
-    // as kernel_mul_mm_id: the grid's tail past the tile list, and an expert out of the slot
-    // table's range, return whole before any barrier
-    if (tile >= (int) tpe_u32[0]) {
+    mm_tile t;
+    if (!mm_tile_at(args, (device const uint32_t *) htpe, slots, tgpig.x, t) || t.slot < 0) {
         return;
     }
-    const int im  = tpe_u32[1 + 3*tile];
-    const int idb = tpe_u32[1 + 3*tile + 1];
-    const int slot = slots[im];
-    if (slot < 0 || slot >= args.ne02) {
-        return;
-    }
-    const short nr1 = (short) min(tpe_u32[1 + 3*tile + 2], 32u);
+    const short nr1 = t.nr1;
     // simdgroups 2 p and 2 p + 1, pair p, take the gate's and the up's rows 32 p to 32 p + 31 of the
     // threadgroup's 64
     const short pair = sgitg/2, up = sgitg & 1;
     const int   r0  = tgpig.y*64 + pair*32;
 
-    device const char * xw = up ? src0u + (uint64_t)slot*gu.nb02u + gu.nb01u*(uint64_t)(r0 + tiisg)
-                                : src0g + (uint64_t)slot*args.nb02 + args.nb01*(uint64_t)(r0 + tiisg);
+    device const char * xw = up ? src0u + (uint64_t)t.slot*gu.nb02u + gu.nb01u*(uint64_t)(r0 + tiisg)
+                                : src0g + (uint64_t)t.slot*args.nb02 + args.nb01*(uint64_t)(r0 + tiisg);
     threadgroup half  * stage = (threadgroup half *) shmem + sgitg*32*MM_GU_LD;
     threadgroup float * park  = (threadgroup float *) shmem + pair*32*32;
-    device const int32_t * ent = (device const int32_t *) hids + idb;
+    device const int32_t * ent = (device const int32_t *) hids + t.idb;
     device half * y = (device half *) dst;
 
     constexpr bool same = mm_gu_same<FG, FU>::value;
@@ -2100,26 +2099,17 @@ kernel void kernel_mul_mm_id_h(
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    device const uint32_t * tpe_u32 = (device const uint32_t *) htpe;
-    const int tile = tgpig.x;
-    // as kernel_mul_mm_id: the grid's tail past the tile list, and an expert out of the slot
-    // table's range, return whole before any barrier
-    if (tile >= (int) tpe_u32[0]) {
+    mm_tile t;
+    if (!mm_tile_at(args, (device const uint32_t *) htpe, slots, tgpig.x, t) || t.slot < 0) {
         return;
     }
-    const int im  = tpe_u32[1 + 3*tile];
-    const int idb = tpe_u32[1 + 3*tile + 1];
-    const int slot = slots[im];
-    if (slot < 0 || slot >= args.ne02) {
-        return;
-    }
-    const short nr1 = (short) min(tpe_u32[1 + 3*tile + 2], 32u);
+    const short nr1 = t.nr1;
     const int   r0  = tgpig.y*32*NSG + sgitg*32;
 
     typedef typename F::block_q block_q;
-    device const block_q * xw = (device const block_q *)(src0 + (uint64_t)slot*args.nb02 + args.nb01*(uint64_t)(r0 + tiisg));
+    device const block_q * xw = (device const block_q *)(src0 + (uint64_t)t.slot*args.nb02 + args.nb01*(uint64_t)(r0 + tiisg));
     threadgroup half * stage = (threadgroup half *) shmem + sgitg*32*MM_GU_LD;
-    device const int32_t * ent = (device const int32_t *) hids + idb;
+    device const int32_t * ent = (device const int32_t *) hids + t.idb;
     device float * y = (device float *) dst;
 
     threadgroup typename F::grid_t grid[F::n_grid];
@@ -2335,8 +2325,6 @@ MM_GU_PAIRS(iq1_s)
 MM_GU_PAIRS(iq1_m)
 MM_GU_PAIRS(q2_K)
 MM_GU_PAIRS(q4_K)
-
-#define MM_H_NSG 4 // the down kernel's simdgroups, 32 matrix rows each (MM_H_ROWS in src/kernels.c)
 
 typedef decltype(kernel_mul_mm_id_h<mm_gu_iq2_xs, QK_NL, MM_H_NSG>) mul_mm_id_h_t;
 

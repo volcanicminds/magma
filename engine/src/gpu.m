@@ -442,25 +442,58 @@ void magma_gpu_settle(magma_gpu *gpu) {
     gpu->rset_dirty = 0;
 }
 
+// Opens a segment: a command buffer with its encoder, concurrent, with a barrier before every dispatch
+// but those inside a concurrent group after its first (magma_batch_add). A timed batch opens a serial
+// encoder per dispatch instead, so none here. Returns -1 when Metal gives none, with whatever it gave
+// kept for the end to close.
+static int segment_open(magma_batch *b) {
+    id<MTLCommandBuffer> cb = [(__bridge id<MTLCommandQueue>)b->gpu->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc =
+        b->timed ? nil : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    b->enc_n = 0;  // a new command buffer runs after the one before: no barrier needed at its start
+    b->cb = (__bridge_retained void *)cb;
+    b->enc = (__bridge_retained void *)enc;
+    return cb && (b->timed || enc) ? 0 : -1;
+}
+
+// Ends the open segment's encoder and, unless the batch failed, commits it. The encoder is ended on a
+// failure too: Metal aborts when one is released unended. Nothing open: nothing done.
+static void segment_close(magma_batch *b) {
+    id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)b->cb;
+    id<MTLComputeCommandEncoder> enc = (__bridge_transfer id<MTLComputeCommandEncoder>)b->enc;
+    b->cb = NULL;
+    b->enc = NULL;
+    [enc endEncoding];
+    if (!cb || b->failed) return;
+    b->commit[b->n_done] = magma_gpu_now();
+    [cb commit];
+    b->done[b->n_done++] = (__bridge_retained void *)cb;
+}
+
+static int cb_ended(id<MTLCommandBuffer> cb) {
+    const MTLCommandBufferStatus st = cb.status;
+    return st == MTLCommandBufferStatusCompleted || st == MTLCommandBufferStatusError;
+}
+
+static void cb_wait(magma_batch *b, id<MTLCommandBuffer> cb) {
+    if (!cb_ended(cb)) b->gpu->waits++;
+    [cb waitUntilCompleted];
+}
+
 magma_batch *magma_batch_begin(magma_gpu *gpu) {
     @autoreleasepool {
         magma_batch *b = calloc(1, sizeof *b);
         if (!b) return NULL;
         magma_gpu_settle(gpu);
-        id<MTLCommandBuffer> cb = [(__bridge id<MTLCommandQueue>)gpu->queue commandBuffer];
-        // Concurrent, with a barrier before every dispatch but those inside a concurrent group after its
-        // first (magma_batch_add). A timed batch opens a serial encoder per dispatch instead.
+        b->gpu = gpu;
         b->timed = gpu->stamps && !gpu->stamps_busy;
-        id<MTLComputeCommandEncoder> enc =
-            b->timed ? nil : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        if (!cb || (!b->timed && !enc)) {
+        if (segment_open(b) != 0) {
+            b->failed = 1;
+            segment_close(b);
             free(b);
             return NULL;
         }
         if (b->timed) gpu->stamps_busy = 1;
-        b->gpu = gpu;
-        b->cb = (__bridge_retained void *)cb;
-        b->enc = (__bridge_retained void *)enc;
         return b;
     }
 }
@@ -567,10 +600,11 @@ uint32_t magma_gpu_kernel_times(magma_gpu *gpu, magma_kernel_time *out, uint64_t
     }
 }
 
-uint32_t magma_batch_max_threads(magma_batch *b, const char *kernel, char *err, size_t err_len) {
+const void *magma_batch_pipeline(magma_batch *b, const char *kernel, uint32_t *max_threads, char *err, size_t err_len) {
     @autoreleasepool {
         id<MTLComputePipelineState> pso = pipeline(b->gpu, kernel, NULL, 0, err, err_len);
-        return pso ? (uint32_t)pso.maxTotalThreadsPerThreadgroup : 0;
+        if (pso) *max_threads = (uint32_t)pso.maxTotalThreadsPerThreadgroup;
+        return (__bridge const void *)pso;  // the pipeline table holds it as long as the GPU
     }
 }
 
@@ -598,7 +632,8 @@ int magma_batch_add(magma_batch *b, const magma_dispatch *d, char *err, size_t e
                                                                     "or above the device's %llu", k, d->shmem,
                                                                     (unsigned long long)b->gpu->max_shmem]);
         char perr[512];
-        id<MTLComputePipelineState> pso = pipeline(b->gpu, d->kernel, d->fc, d->n_fc, perr, sizeof perr);
+        id<MTLComputePipelineState> pso = d->pipe ? (__bridge id<MTLComputePipelineState>)d->pipe
+                                                  : pipeline(b->gpu, d->kernel, d->fc, d->n_fc, perr, sizeof perr);
         if (!pso) return fail(b, err, err_len, [NSString stringWithUTF8String:perr]);
         const uint64_t threads = (uint64_t)d->group[0] * d->group[1] * d->group[2];
         if (threads == 0 || threads > pso.maxTotalThreadsPerThreadgroup || !d->grid[0] || !d->grid[1] || !d->grid[2])
@@ -677,20 +712,8 @@ int magma_batch_flush(magma_batch *b, char *err, size_t err_len) {
         if (b->n_done + 1 >= MAGMA_BATCH_MAX_SEGMENTS)
             return fail(b, err, err_len,
                         [NSString stringWithFormat:@"more than %d segments in a batch", MAGMA_BATCH_MAX_SEGMENTS]);
-        id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)b->cb;
-        id<MTLComputeCommandEncoder> enc = (__bridge_transfer id<MTLComputeCommandEncoder>)b->enc;
-        [enc endEncoding];
-        b->commit[b->n_done] = magma_gpu_now();
-        [cb commit];
-        b->done[b->n_done++] = (__bridge_retained void *)cb;
-        id<MTLCommandBuffer> next = [(__bridge id<MTLCommandQueue>)b->gpu->queue commandBuffer];
-        id<MTLComputeCommandEncoder> next_enc =
-            b->timed ? nil : [next computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        b->enc_n = 0;  // a new command buffer runs after the one before: no barrier needed at its start
-        b->cb = next ? (__bridge_retained void *)next : NULL;
-        b->enc = next_enc ? (__bridge_retained void *)next_enc : NULL;
-        if (!next || (!b->timed && !next_enc))
-            return fail(b, err, err_len, @"flush: no command buffer for the next segment");
+        segment_close(b);
+        if (segment_open(b) != 0) return fail(b, err, err_len, @"flush: no command buffer for the next segment");
         if (b->n_done == 1) b->flushed = magma_gpu_now();
         return 0;
     }
@@ -699,15 +722,7 @@ int magma_batch_flush(magma_batch *b, char *err, size_t err_len) {
 int magma_batch_commit(magma_batch *b, char *err, size_t err_len) {
     @autoreleasepool {
         if (b->failed) return fail(b, err, err_len, @"commit: batch already failed");
-        if (!b->cb) return 0;
-        id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)b->cb;
-        id<MTLComputeCommandEncoder> enc = (__bridge_transfer id<MTLComputeCommandEncoder>)b->enc;
-        b->cb = NULL;
-        b->enc = NULL;
-        [enc endEncoding];
-        b->commit[b->n_done] = magma_gpu_now();
-        [cb commit];
-        b->done[b->n_done++] = (__bridge_retained void *)cb;
+        segment_close(b);
         return 0;
     }
 }
@@ -717,17 +732,13 @@ void magma_batch_wait(magma_batch *b, uint32_t behind) {
         if (b->n_done <= behind) return;
         // The queue runs its command buffers in commit order: once this one has ended, so have the
         // ones before it.
-        id<MTLCommandBuffer> s = (__bridge id<MTLCommandBuffer>)b->done[b->n_done - behind - 1];
-        if (s.status != MTLCommandBufferStatusCompleted && s.status != MTLCommandBufferStatusError) b->gpu->waits++;
-        [s waitUntilCompleted];
+        cb_wait(b, (__bridge id<MTLCommandBuffer>)b->done[b->n_done - behind - 1]);
     }
 }
 
 int magma_batch_settled(magma_batch *b) {
     @autoreleasepool {
-        if (b->n_done == 0) return 1;
-        const MTLCommandBufferStatus st = ((__bridge id<MTLCommandBuffer>)b->done[b->n_done - 1]).status;
-        return st == MTLCommandBufferStatusCompleted || st == MTLCommandBufferStatusError;
+        return b->n_done == 0 || cb_ended((__bridge id<MTLCommandBuffer>)b->done[b->n_done - 1]);
     }
 }
 
@@ -811,23 +822,13 @@ double magma_gpu_now(void) {
 int magma_batch_end_timed(magma_batch *b, double *start, double *end, uint32_t *n, magma_batch_clock *clock, char *err,
                         size_t err_len) {
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)b->cb;
-        id<MTLComputeCommandEncoder> enc = (__bridge_transfer id<MTLComputeCommandEncoder>)b->enc;
-        [enc endEncoding];  // also on failure: Metal aborts when an encoder is released unended
+        segment_close(b);
         int rc = 0;
-        if (cb && !b->failed) {  // no open segment after magma_batch_commit
-            b->commit[b->n_done] = magma_gpu_now();
-            [cb commit];
-            b->done[b->n_done++] = (__bridge_retained void *)cb;
-        }
         // Segments committed by magma_batch_flush run even after a later failure: each is waited for,
         // so the caller may reuse the buffers they read and write. The last first: it ends last,
         // so the CPU blocks once and finds the others complete.
-        for (uint32_t k = 0; k < b->n_done; k++) {
-            id<MTLCommandBuffer> s = (__bridge id<MTLCommandBuffer>)b->done[(k + b->n_done - 1) % b->n_done];
-            if (s.status != MTLCommandBufferStatusCompleted && s.status != MTLCommandBufferStatusError) b->gpu->waits++;
-            [s waitUntilCompleted];
-        }
+        for (uint32_t k = 0; k < b->n_done; k++)
+            cb_wait(b, (__bridge id<MTLCommandBuffer>)b->done[(k + b->n_done - 1) % b->n_done]);
         const double woke = magma_gpu_now();
         if (b->timed) {
             // A failed batch may have left encoders unrun, whose samples still hold an earlier

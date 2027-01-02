@@ -88,6 +88,7 @@ typedef struct {
 // most) and the arguments at 1 to n_args; threadgroup memory, when shmem > 0, at index 0.
 typedef struct {
     const char *kernel;
+    const void *pipe;  // kernel's own pipeline from magma_batch_pipeline, which skips its lookup; NULL: looked up
     const magma_fc *fc;
     uint32_t n_fc;
     const void *consts;
@@ -113,9 +114,10 @@ magma_batch *magma_batch_begin(magma_gpu *gpu);
 // Encodes d. Returns 0, or -1 with the reason in err; after a failure the batch only collects
 // errors and magma_batch_end runs nothing.
 int magma_batch_add(magma_batch *b, const magma_dispatch *d, char *err, size_t err_len);
-// The most threads a threadgroup of kernel (built with no function constants) may hold, which its
-// registers set; 0 with the reason in err when it does not build.
-uint32_t magma_batch_max_threads(magma_batch *b, const char *kernel, char *err, size_t err_len);
+// The pipeline of kernel (built with no function constants), for magma_dispatch's pipe, and the most
+// threads its threadgroup may hold, which its registers set; NULL with the reason in err when it does
+// not build. Good as long as the GPU.
+const void *magma_batch_pipeline(magma_batch *b, const char *kernel, uint32_t *max_threads, char *err, size_t err_len);
 // Commits, waits and frees the batch. Returns 0, or -1 with the first failure in err.
 int magma_batch_end(magma_batch *b, char *err, size_t err_len);
 // Opens (on) or closes a concurrent group: the dispatches added while it is open, after its first,
