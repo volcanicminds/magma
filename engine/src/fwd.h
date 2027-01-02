@@ -257,9 +257,7 @@ typedef struct {
 // 0, or -1 to stop.
 typedef int (*magma_fwd_state_io)(void *ctx, const magma_fwd_state_part *p);
 // The model's key, magma_fnv64 of the first MAGMA_AHEAD_FIT_KEY_BYTES bytes of layer 1's router, which
-// ties read-ahead matrices and prompt states to it, and the forward's format a state must match:
-// kv_f16 0 with the f16 cache, else the positions the 8-bit cache keeps in halves; mtp 1 with the MTP
-// draft set.
+// ties read-ahead matrices and prompt states to it.
 uint64_t magma_model_key(const magma_model *m);
 uint64_t magma_fwd_model_key(const magma_fwd *f);
 // The prompt states' key: magma_fnv64 of the model's key and of magma_fnv64 of the first
@@ -467,7 +465,7 @@ int magma_fwd_step_keep(magma_fwd *f, uint32_t k, char *err, size_t err_len);
 // others. Every call but magma_fwd_seqs_step works on the selected sequence (magma_fwd_select, 0
 // first), as on a forward of its own: its prompt, tokens, reset, checkpoints (valid on that sequence
 // only) and states. magma_fwd_seqs_step encodes one token of each of n sequences seqs[0..n), n from 2
-// to magma_fwd_seqs and none twice, tokens[t] at its sequence's position, in one forward: the dense
+// to magma_fwd_set_seqs's count and none twice, tokens[t] at its sequence's position, in one forward: the dense
 // products (the mixers' projections included) and the routed experts once for the n tokens, as a
 // step's, the rest of each token's mixers (convolution, delta rule, indexer, attention) alone on its
 // own sequence's states and caches, as its own one-token forward's. Each token's logits and greedy pick,
@@ -480,9 +478,7 @@ int magma_fwd_step_keep(magma_fwd *f, uint32_t k, char *err, size_t err_len);
 // each position and history as it was.
 #define MAGMA_FWD_MAX_SEQS 4
 int magma_fwd_set_seqs(magma_fwd *f, uint32_t n, char *err, size_t err_len);
-uint32_t magma_fwd_seqs(const magma_fwd *f);
 int magma_fwd_select(magma_fwd *f, uint32_t s, char *err, size_t err_len);
-uint32_t magma_fwd_selected(const magma_fwd *f);
 int magma_fwd_seqs_step(magma_fwd *f, magma_batch *b, const uint32_t *seqs, const uint32_t *tokens, uint32_t n,
                         char *err, size_t err_len);
 
@@ -599,7 +595,6 @@ int magma_fwd_set_dense(magma_fwd *f, int dense, char *err, size_t err_len);
 // once for the tokens that share them. Both sum in another order, so a row equals the plain decode's only
 // to the rounding, and with such experts another step size's too. No batch of the forward may be in flight.
 void magma_fwd_set_fast(magma_fwd *f, int fast);
-int magma_fwd_fast(const magma_fwd *f);
 
 // Command buffers per token (MAGMA_FWD_SPLIT_DEFAULT at creation; 0: one): with layers > 0,
 // magma_fwd_token closes a batch segment (magma_batch_flush) after 1 layer, then after segments of 2,

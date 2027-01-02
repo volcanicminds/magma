@@ -38,6 +38,9 @@ _Static_assert(MAGMA_FWD_MAX_STEP <= MAGMA_FWD_ATTN_ROWS && MAGMA_FWD_ATTN_ROWS 
 // the 20 or more queries of the flash attention's matrix kernel the whole batch takes.
 _Static_assert(MAGMA_FWD_ATTN_ROWS >= 40, "an attention chunk keeps the batch's flash attention kernel");
 
+// n positions rounded up to whole blocks (KV_BLOCK or KV_BLOCK_BATCH).
+static uint64_t blocks_up(uint64_t n, uint32_t block) { return (n + block - 1) / block * block; }
+
 static double now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -508,10 +511,11 @@ static uint64_t ple_bytes(const magma_fwd *f) {
     return f->q4 && hp->ple_layer >= 0 ? (uint64_t)(hp->ple_conv - 1) * hp->ple_ngram * f->res_len * sizeof(float) : 0;
 }
 
-uint64_t magma_model_key(const magma_model *m) {
-    const magma_tensor *r = m->layers[1].router;
-    return magma_fnv64(magma_tensor_data(m, r), r->size < MAGMA_AHEAD_FIT_KEY_BYTES ? r->size : MAGMA_AHEAD_FIT_KEY_BYTES);
+static uint64_t head_hash(const magma_model *m, const magma_tensor *t) {
+    return magma_fnv64(magma_tensor_data(m, t), t->size < MAGMA_AHEAD_FIT_KEY_BYTES ? t->size : MAGMA_AHEAD_FIT_KEY_BYTES);
 }
+
+uint64_t magma_model_key(const magma_model *m) { return head_hash(m, m->layers[1].router); }
 
 // Lays out states: each DeltaNet layer's window and state, the n-gram history, then for steps of
 // up to slots tokens (slots > 1) each layer's tapes of slots rows; returns its bytes.
@@ -564,7 +568,25 @@ static int decode_bytes(const magma_tensor *t, const uint8_t *src, float *dst, c
     return -1;
 }
 
-static float *arg_host(magma_arg a) { return (float *)((uint8_t *)magma_buf_ptr(a.buf) + a.offset); }
+static void *host_at(magma_buf *b, uint64_t off) { return (uint8_t *)magma_buf_ptr(b) + off; }
+static void *arg_host(magma_arg a) { return host_at(a.buf, a.offset); }
+
+static int tokens_check(const magma_fwd *f, const uint32_t *tokens, uint32_t n, char *err, size_t err_len) {
+    for (uint32_t t = 0; t < n; t++)
+        if (tokens[t] >= f->m->hp.n_vocab) {
+            magma_errf(err, err_len, "token %u of a vocabulary of %u", tokens[t], f->m->hp.n_vocab);
+            return -1;
+        }
+    return 0;
+}
+
+// Restores hide the positions encoded since the save; out of order, some would stay visible.
+static int pos_check(const magma_fwd *f, uint32_t pos, char *err, size_t err_len) {
+    if (pos == f->n_pos) return 0;
+    magma_errf(err, err_len, "position %u, the next is %u: positions go in order from 0, a reset or a restore", pos,
+               f->n_pos);
+    return -1;
+}
 
 // Token `token`'s embedding row, decoded from the table's mapping into each of the `streams` streams
 // of n_embd floats at dst. The token table stays on the host (the loader's split).
@@ -725,13 +747,34 @@ static int service_class(const stream *st, int timed) {
                : -1;
 }
 
+// mach_absolute_time's ticks in a second.
+static double ticks_per_s(void) {
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    return 1e9 * tb.denom / tb.numer;
+}
+
+// Sleeps for ticks of mach_absolute_time; returns how many more the wake took.
+static uint64_t sleep_ticks(uint64_t ticks) {
+    const uint64_t due = mach_absolute_time() + ticks;
+    mach_wait_until(due);
+    const uint64_t woke = mach_absolute_time();
+    return woke > due ? woke - due : 0;
+}
+
+// The time a wait expects after one that took seen: at once when shorter or when none is known (0),
+// by a quarter of the difference when longer.
+static void learn_time(double *expect, double seen) {
+    *expect = *expect <= 0 || seen < *expect ? seen : *expect + 0.25 * (seen - *expect);
+}
+
 // The service's wait for the GPU to reach pause v. Spinning on the
 // fence for the whole wait, the default (spin negative), costs a core for as long as a token runs.
 // With spin 0 or more the service sleeps until spin seconds before the time it expects the pause,
 // and spins from there. *expect is that
 // time for this layer and this number of tokens, counted from from (the release of the layer
-// before, the arming for layer 0): the last one seen while spinning, the only way to see it, taken
-// at once when shorter and by a quarter of the difference when longer. A wake that finds the pause
+// before, the arming for layer 0): learnt (learn_time) from those seen while spinning, the only way
+// to see one. A wake that finds the pause
 // reached came late by a time nobody saw, so the layer's next wait spins all the way and measures
 // again. A late wake costs the GPU's time and never a result: the GPU spins until the release.
 // With spin negative neither the clock nor *expect is touched, and from is not read.
@@ -747,12 +790,10 @@ static int pause_wait(stream *st, uint32_t v, double from, double *expect, doubl
     if (*expect > 0) {
         const double left = from + *expect - spin - now();
         if (left >= PAUSE_SLEEP_MIN && magma_fence_reached(st->fence) < v) {
-            const uint64_t due = mach_absolute_time() + (uint64_t)(left * st->ticks_per_s);
-            mach_wait_until(due);
-            const uint64_t woke = mach_absolute_time();
+            const uint64_t over = sleep_ticks((uint64_t)(left * st->ticks_per_s));
             slept = 1;
             atomic_fetch_add_explicit(&st->slept, 1, memory_order_relaxed);
-            atomic_fetch_add_explicit(&st->over_ticks, woke > due ? woke - due : 0, memory_order_relaxed);
+            atomic_fetch_add_explicit(&st->over_ticks, over, memory_order_relaxed);
         }
     }
     if (magma_fence_reached(st->fence) >= v) {
@@ -765,8 +806,7 @@ static int pause_wait(stream *st, uint32_t v, double from, double *expect, doubl
     }
     while (magma_fence_reached(st->fence) < v)
         if (atomic_load_explicit(&st->stop, memory_order_relaxed)) return -1;
-    const double seen = now() - from;
-    *expect = *expect <= 0 || seen < *expect ? seen : *expect + 0.25 * (seen - *expect);
+    learn_time(expect, now() - from);
     return 0;
 }
 
@@ -879,8 +919,7 @@ static void *stream_service(void *arg) {
                 magma_moe_runs *const head = (magma_moe_runs *)((uint8_t *)masked + st->split_list);
                 magma_moe_run *const entry = (magma_moe_run *)(head + 1);
                 const magma_arg table = magma_experts_table(f->x, il);
-                memcpy(masked, (const uint8_t *)magma_buf_ptr(table.buf) + table.offset,
-                       (size_t)f->m->hp.n_expert * sizeof *masked);
+                memcpy(masked, arg_host(table), (size_t)f->m->hp.n_expert * sizeof *masked);
                 uint32_t n_late = 0;
                 if (n_miss > 0) {
                     for (int i = 0; i < n_miss; i++) masked[miss[i].expert] = -1;
@@ -926,6 +965,17 @@ static void *stream_service(void *arg) {
     }
 }
 
+static void stream_release(stream *st) {
+    free(st->expect);
+    free(st->seen);
+    magma_buf_free(st->split_buf);
+    magma_fence_free(st->fence);
+    st->expect = NULL;
+    st->seen = NULL;
+    st->split_buf = NULL;
+    st->fence = NULL;
+}
+
 int magma_fwd_stream(magma_fwd *f, char *err, size_t err_len) {
     stream *st = &f->st;
     if (st->on) return 0;
@@ -941,9 +991,7 @@ int magma_fwd_stream(magma_fwd *f, char *err, size_t err_len) {
     atomic_init(&st->late, 0);
     atomic_init(&st->over_ticks, 0);
     st->spin = MAGMA_FWD_PAUSE_SPIN_DEFAULT;
-    mach_timebase_info_data_t tb;
-    mach_timebase_info(&tb);
-    st->ticks_per_s = 1e9 * tb.denom / tb.numer;
+    st->ticks_per_s = ticks_per_s();
     atomic_init(&st->done, 0);
     st->checked = 0;
     st->expect = calloc((size_t)(MAGMA_FWD_MAX_STEP + 1) * f->m->hp.n_layer, sizeof *st->expect);
@@ -954,37 +1002,25 @@ int magma_fwd_stream(magma_fwd *f, char *err, size_t err_len) {
     st->token_split = 0;
     st->split_waits = st->split_pairs = 0;
     if (!st->expect || !st->seen || !st->split_buf) {
-        free(st->expect);
-        free(st->seen);
-        if (st->split_buf) magma_buf_free(st->split_buf);
-        magma_fence_free(st->fence);
+        stream_release(st);
         magma_errf(err, err_len, "streaming: out of memory");
         return -1;
     }
     if (pthread_mutex_init(&st->lock, NULL) != 0) {
-        free(st->expect);
-        free(st->seen);
-        magma_buf_free(st->split_buf);
-        magma_fence_free(st->fence);
+        stream_release(st);
         magma_errf(err, err_len, "streaming: no mutex");
         return -1;
     }
     if (pthread_cond_init(&st->cond, NULL) != 0) {
         pthread_mutex_destroy(&st->lock);
-        free(st->expect);
-        free(st->seen);
-        magma_buf_free(st->split_buf);
-        magma_fence_free(st->fence);
+        stream_release(st);
         magma_errf(err, err_len, "streaming: no condition variable");
         return -1;
     }
     if (pthread_create(&st->thread, NULL, stream_service, f) != 0) {
         pthread_cond_destroy(&st->cond);
         pthread_mutex_destroy(&st->lock);
-        free(st->expect);
-        free(st->seen);
-        magma_buf_free(st->split_buf);
-        magma_fence_free(st->fence);
+        stream_release(st);
         magma_errf(err, err_len, "streaming: no service thread");
         return -1;
     }
@@ -1055,7 +1091,7 @@ static uint64_t fwd_lens_sum(const fwd_lens *l) {
 // The KV cache that grows (kv_cells). rows are positions, whole blocks of KV_BLOCK_BATCH.
 
 static uint32_t kv_rows_of(const magma_fwd *f, uint32_t positions) {
-    const uint64_t rows = ((uint64_t)positions + KV_BLOCK_BATCH - 1) / KV_BLOCK_BATCH * KV_BLOCK_BATCH;
+    const uint64_t rows = blocks_up(positions, KV_BLOCK_BATCH);
     return (uint32_t)(rows < f->n_kv_max ? rows : f->n_kv_max);
 }
 
@@ -1090,7 +1126,7 @@ static uint64_t kv_bytes(const magma_fwd *f, uint64_t rows) {
 static void kv_cells_free(kv_cells *s) {
     for (uint32_t il = 0; il < MAGMA_MAX_LAYERS; il++)
         for (int a = 0; a < KV_ARRAYS; a++)
-            if (s->buf[il][a]) magma_buf_free(s->buf[il][a]);
+            magma_buf_free(s->buf[il][a]);
     if (s->base) munmap(s->base, s->len);
     memset(s, 0, sizeof *s);
 }
@@ -1109,7 +1145,7 @@ static int kv_wrap(const magma_fwd *f, const kv_cells *s, uint32_t rows, magma_b
             if (!(buf[il][a] = magma_buf_wrap(f->gpu, s->base + off, len))) {
                 for (uint32_t j = 0; j <= il; j++)
                     for (int k = 0; k < KV_ARRAYS; k++)
-                        if (buf[j][k]) magma_buf_free(buf[j][k]);
+                        magma_buf_free(buf[j][k]);
                 magma_errf(err, err_len, "Metal refused %llu bytes of KV cache", (unsigned long long)len);
                 return -1;
             }
@@ -1185,7 +1221,7 @@ int magma_fwd_kv_resize(magma_fwd *f, uint32_t positions, char *err, size_t err_
     if (kv_wrap(f, &f->kv, rows, buf, err, err_len) != 0) return -1;
     for (uint32_t il = 0; il < MAGMA_MAX_LAYERS; il++)
         for (int a = 0; a < KV_ARRAYS; a++)
-            if (f->kv.buf[il][a]) magma_buf_free(f->kv.buf[il][a]);
+            magma_buf_free(f->kv.buf[il][a]);
     memcpy(f->kv.buf, buf, sizeof buf);
     f->kv_rows = rows;
     kv_bind(f);
@@ -1388,14 +1424,14 @@ static int fwd_layout(magma_fwd *f, const magma_model *m, uint32_t n_ctx, int kv
     f->kv_dim = hp->n_head_kv * hp->head_dim;
     // The last block the attention reads may run past n_ctx: the cache and masks hold whole blocks,
     // a micro-batch's being the larger.
-    const uint64_t n_kv_max = ((uint64_t)n_ctx + KV_BLOCK_BATCH - 1) / KV_BLOCK_BATCH * KV_BLOCK_BATCH;
+    const uint64_t n_kv_max = blocks_up(n_ctx, KV_BLOCK_BATCH);
     // qwen4exp's dense reads stop at dense_kv (dense mode aside, magma_fwd_set_dense): a token, a
     // step's token or a batch attends densely only while it ends before the first sparse position,
     // (n_top + 1) * pool - 1, so over whole blocks up to that position's. With the 8-bit cache the
     // halves stop there.
     uint64_t dense_kv = n_kv_max;
     if (q4) {
-        const uint64_t kv = ((uint64_t)first_sparse(hp) + KV_BLOCK_BATCH - 1) / KV_BLOCK_BATCH * KV_BLOCK_BATCH;
+        const uint64_t kv = blocks_up(first_sparse(hp), KV_BLOCK_BATCH);
         if (kv < n_kv_max) dense_kv = kv;
     }
     f->kv_q8 = kv_q8 != MAGMA_KV_F16;
@@ -1935,7 +1971,7 @@ int magma_fwd_set_ahead_fit(magma_fwd *f, const char *path, char *err, size_t er
     }
     fclose(fp);
     if (rc != 0) {
-        if (buf) magma_buf_free(buf);
+        magma_buf_free(buf);
         return -1;
     }
     f->ahead_fit = buf;
@@ -1958,10 +1994,10 @@ void magma_fwd_pause_stats(const magma_fwd *f, uint64_t *slept, uint64_t *late, 
 }
 
 static void seq_free(fwd_seq *q) {
-    if (q->mask) magma_buf_free(q->mask);
-    if (q->caches) magma_buf_free(q->caches);
+    magma_buf_free(q->mask);
+    magma_buf_free(q->caches);
     kv_cells_free(&q->kv);
-    if (q->states) magma_buf_free(q->states);
+    magma_buf_free(q->states);
     memset(q, 0, sizeof *q);
 }
 
@@ -2040,8 +2076,6 @@ int magma_fwd_set_seqs(magma_fwd *f, uint32_t n, char *err, size_t err_len) {
     return 0;
 }
 
-uint32_t magma_fwd_seqs(const magma_fwd *f) { return f->n_seqs; }
-
 int magma_fwd_select(magma_fwd *f, uint32_t s, char *err, size_t err_len) {
     if (s >= f->n_seqs) {
         magma_errf(err, err_len, "sequence %u of %u", s, f->n_seqs);
@@ -2050,8 +2084,6 @@ int magma_fwd_select(magma_fwd *f, uint32_t s, char *err, size_t err_len) {
     seq_swap(f, s);
     return 0;
 }
-
-uint32_t magma_fwd_selected(const magma_fwd *f) { return f->cur; }
 
 uint64_t magma_fwd_bytes(const magma_fwd *f) {
     const magma_buf *const bufs[] = {f->states, f->caches, f->mask,  f->scratch, f->route,  f->io,       f->pscratch,
@@ -2106,7 +2138,7 @@ void magma_fwd_reset(magma_fwd *f) {
     _Float16 *mask = magma_buf_ptr(f->mask);
     for (uint64_t i = 0; i < f->n_kv_max; i++) mask[i] = MASK_HIDDEN;
     if (f->mtp_io) {
-        _Float16 *mtp_mask = (_Float16 *)((uint8_t *)magma_buf_ptr(f->mtp_io) + f->mtp_mask);
+        _Float16 *mtp_mask = host_at(f->mtp_io, f->mtp_mask);
         for (uint64_t i = 0; i < f->n_kv_max; i++) mtp_mask[i] = MASK_HIDDEN;
         f->mtp_vis = 0;
     }
@@ -2156,7 +2188,7 @@ int magma_fwd_set_step(magma_fwd *f, uint32_t n, char *err, size_t err_len) {
         magma_errf(err, err_len, "cannot allocate %llu bytes of states for steps of %u tokens", (unsigned long long)len, n);
         return -1;
     }
-    if (f->states) magma_buf_free(f->states);
+    magma_buf_free(f->states);
     f->states = s;
     f->states_len = len;
     f->n_slot = n;
@@ -2221,13 +2253,18 @@ static uint64_t raw_slot(const magma_fwd *f) {
     return f->q4 ? (uint64_t)(f->m->hp.idx_pool - 1) * f->m->hp.idx_head_dim * sizeof(_Float16) : 0;
 }
 
+// Whether layer il keeps KV cells: an attention layer, or the MTP draft's (il == n_layer) when set.
+static int has_cells(const magma_fwd *f, uint32_t il) {
+    return il == f->m->hp.n_layer ? f->mtp_w != NULL : f->m->layers[il].kind == MAGMA_LAYER_ATTENTION;
+}
+
 // Copies each attention layer's raw_tail before n_pos, and the MTP layer's before mtp_done, between
 // the rings and raw, a raw_slot for each layer il up to n_layer: into raw, or with to_fwd into the
 // rings, whose rows the positions encoded since the save may have written over.
 static void pack_raw(const magma_fwd *f, uint8_t *raw, uint32_t n_pos, uint32_t mtp_done, int to_fwd) {
     const uint32_t nl = f->m->hp.n_layer;
     for (uint32_t il = 0; il <= nl; il++) {
-        if (il == nl ? !f->mtp_w : f->m->layers[il].kind != MAGMA_LAYER_ATTENTION) continue;
+        if (!has_cells(f, il)) continue;
         uint64_t bytes;
         uint8_t *ring = raw_tail(f, il, il == nl ? mtp_done : n_pos, &bytes), *slot = raw + il * raw_slot(f);
         if (bytes) memcpy(to_fwd ? ring : slot, to_fwd ? slot : ring, bytes);
@@ -2261,11 +2298,11 @@ static const float *mtp_state(const magma_fwd *f) {
     case MTP_H_NONE:
         return NULL;
     case MTP_H_ROWS:
-        return (const float *)((const uint8_t *)magma_buf_ptr(f->mtp_io) + f->mtp_rows);
+        return host_at(f->mtp_io, f->mtp_rows);
     case MTP_H_TOKEN:
         return magma_fwd_hidden(f);
     case MTP_H_STEP:
-        return (const float *)((const uint8_t *)magma_buf_ptr(f->pcur) + step_h(f, f->n_pos - 1 - f->step_pos));
+        return host_at(f->pcur, step_h(f, f->n_pos - 1 - f->step_pos));
     }
     abort();  // an mtp_source this switch does not know
 }
@@ -2319,10 +2356,6 @@ int magma_fwd_restore(magma_fwd *f, magma_fwd_checkpoint *c, char *err, size_t e
 
 uint64_t magma_fwd_model_key(const magma_fwd *f) { return magma_model_key(f->m); }
 uint64_t magma_fwd_states_key(const magma_fwd *f) { return magma_model_states_key(f->m); }
-
-static uint64_t head_hash(const magma_model *m, const magma_tensor *t) {
-    return magma_fnv64(magma_tensor_data(m, t), t->size < MAGMA_AHEAD_FIT_KEY_BYTES ? t->size : MAGMA_AHEAD_FIT_KEY_BYTES);
-}
 
 uint64_t magma_model_states_key(const magma_model *m) {
     const uint64_t parts[3] = {magma_model_key(m), head_hash(m, m->layers[0].exps[MAGMA_PROJ_GATE]),
@@ -2408,10 +2441,10 @@ static int state_parts(magma_fwd *f, const magma_fwd_checkpoint *c, const magma_
     piece(&p, c ? (void *)c->prev : f->prev, sizeof f->prev, sizeof f->prev);
     if (f->mtp_w) {
         const uint64_t hw = (uint64_t)magma_hidden_len(hp) * sizeof(float);
-        piece(&p, c ? (void *)c->mtp_row : (uint8_t *)magma_buf_ptr(f->mtp_io) + f->mtp_rows, s->mtp_has_h ? hw : 0, hw);
+        piece(&p, c ? (void *)c->mtp_row : host_at(f->mtp_io, f->mtp_rows), s->mtp_has_h ? hw : 0, hw);
     }
     for (uint32_t il = 0; f->q4 && il <= nl; il++) {
-        if (il == nl ? !f->mtp_w : f->m->layers[il].kind != MAGMA_LAYER_ATTENTION) continue;
+        if (!has_cells(f, il)) continue;
         uint64_t bytes;
         uint8_t *tail = raw_tail(f, il, il == nl ? s->mtp_done : s->n_pos, &bytes);
         piece(&p, c ? c->raw + il * raw_slot(f) : tail, bytes, raw_slot(f));
@@ -2423,7 +2456,7 @@ static int state_parts(magma_fwd *f, const magma_fwd_checkpoint *c, const magma_
         const uint32_t from = (i - 1) * MAGMA_FWD_STATE_ROWS, to = from + MAGMA_FWD_STATE_ROWS;
         for (uint32_t il = 0; il <= nl; il++) {
             const int mtp = il == nl;
-            if (mtp ? !f->mtp_w : f->m->layers[il].kind != MAGMA_LAYER_ATTENTION) continue;
+            if (!has_cells(f, il)) continue;
             const at_layer *A = &f->at[il];  // the trunk's caches, or the draft's in mtp_io
             const uint32_t n = mtp ? s->mtp_done : s->n_pos, to16 = A->q8 && to > f->kv_f16 ? f->kv_f16 : to;
             piece_rows(&p, &A->kcache, row, from, to16, n);
@@ -2518,7 +2551,7 @@ void magma_fwd_set_router_inputs(magma_fwd *f, int on) { f->router_inputs = on; 
 
 const _Float16 *magma_fwd_router_input(const magma_fwd *f, uint32_t il) {
     if (il >= f->m->hp.n_layer) return NULL;
-    return (const _Float16 *)((const uint8_t *)magma_buf_ptr(f->route) + f->router_in + il * f->router_in_stride);
+    return host_at(f->route, f->router_in + il * f->router_in_stride);
 }
 
 int magma_fwd_keep_prompt_inputs(magma_fwd *f, uint32_t every, uint32_t rows, char *err, size_t err_len) {
@@ -2530,7 +2563,7 @@ int magma_fwd_keep_prompt_inputs(magma_fwd *f, uint32_t every, uint32_t rows, ch
     const uint64_t bytes = (uint64_t)hp->n_layer * rows * hp->n_embd * sizeof(_Float16);
     const uint64_t ids = (uint64_t)hp->n_layer * rows * every * hp->n_expert_used * sizeof(int32_t);
     if (!(f->kept = magma_buf_new(f->gpu, bytes)) || !(f->kept_ids = magma_buf_new(f->gpu, ids))) {
-        if (f->kept) magma_buf_free(f->kept);
+        magma_buf_free(f->kept);
         f->kept = NULL;
         magma_errf(err, err_len, "out of memory for %llu MB of router inputs", (unsigned long long)((bytes + ids) >> 20));
         return -1;
@@ -2553,8 +2586,8 @@ const int32_t *magma_fwd_prompt_routes(const magma_fwd *f, uint32_t il) {
 
 void magma_fwd_free(magma_fwd *f) {
     if (!f) return;
-    if (f->kept) magma_buf_free(f->kept);
-    if (f->kept_ids) magma_buf_free(f->kept_ids);
+    magma_buf_free(f->kept);
+    magma_buf_free(f->kept_ids);
     if (f->st.on) {
         pthread_mutex_lock(&f->st.lock);
         atomic_store(&f->st.stop, 1);
@@ -2563,29 +2596,26 @@ void magma_fwd_free(magma_fwd *f) {
         pthread_join(f->st.thread, NULL);
         pthread_cond_destroy(&f->st.cond);
         pthread_mutex_destroy(&f->st.lock);
-        free(f->st.expect);
-        free(f->st.seen);
-        magma_buf_free(f->st.split_buf);
-        magma_fence_free(f->st.fence);
+        stream_release(&f->st);
     }
     magma_fence_free(f->q.fence);
-    if (f->ahead_fit) magma_buf_free(f->ahead_fit);
-    if (f->router16) magma_buf_free(f->router16);
+    magma_buf_free(f->ahead_fit);
+    magma_buf_free(f->router16);
     free(f->router16_t);
-    if (f->mtp_io) magma_buf_free(f->mtp_io);
-    if (f->mtp_w) magma_buf_free(f->mtp_w);
+    magma_buf_free(f->mtp_io);
+    magma_buf_free(f->mtp_w);
     free(f->mtp_off);
-    if (f->qsa) magma_buf_free(f->qsa);
-    if (f->ple_w) magma_buf_free(f->ple_w);
-    if (f->pmask) magma_buf_free(f->pmask);
-    if (f->pscratch) magma_buf_free(f->pscratch);
-    if (f->io) magma_buf_free(f->io);
-    if (f->route) magma_buf_free(f->route);
-    if (f->scratch) magma_buf_free(f->scratch);
-    if (f->mask) magma_buf_free(f->mask);
-    if (f->caches) magma_buf_free(f->caches);
+    magma_buf_free(f->qsa);
+    magma_buf_free(f->ple_w);
+    magma_buf_free(f->pmask);
+    magma_buf_free(f->pscratch);
+    magma_buf_free(f->io);
+    magma_buf_free(f->route);
+    magma_buf_free(f->scratch);
+    magma_buf_free(f->mask);
+    magma_buf_free(f->caches);
     kv_cells_free(&f->kv);
-    if (f->states) magma_buf_free(f->states);
+    magma_buf_free(f->states);
     for (uint32_t i = 0; i < f->n_seqs; i++)
         if (i != f->cur) seq_free(&f->seqs[i]);
     free(f->ple_pre);
@@ -2613,11 +2643,12 @@ void magma_fwd_free(magma_fwd *f) {
 // never depends on the step's. At 8 vectors the tile took the dense products of a Qwen4 step in
 // 24.7 ms against 66.8 ms matrix-vector.
 _Static_assert(MAGMA_FWD_MAX_STEP <= MAGMA_K_RT_MAX_TOK, "a step's products fit the register tile");
+static int rt_tile(const magma_fwd *f, uint32_t type) { return f->fast && magma_k_matmul_rt_has(type); }
 
 // The partial sums a caller that adds them takes from dense_n's product of t, [parts][n_tok][rows]:
 // the register tile's split along K in the fast mode (magma_k_matmul_rt_parts), else 1.
 static uint32_t dense_parts(const magma_fwd *f, const magma_tensor *t) {
-    return f->fast && magma_k_matmul_rt_has(t->type)
+    return rt_tile(f, t->type)
                ? magma_k_matmul_rt_parts(t->type, (uint32_t)t->ne[0], (uint32_t)t->ne[1])
                : 1;
 }
@@ -2629,7 +2660,7 @@ static uint32_t dense_parts(const magma_fwd *f, const magma_tensor *t) {
 static int dense_n(const magma_fwd *f, magma_batch *b, const magma_tensor *t, uint32_t rows, uint32_t n_tok,
                    uint32_t parts, magma_arg w, magma_arg x, magma_arg y, char *err, size_t err_len) {
     const uint32_t k = (uint32_t)t->ne[0];
-    if (f->fast && magma_k_matmul_rt_has(t->type))
+    if (rt_tile(f, t->type))
         return magma_k_matmul_rt(b, t->type, k, rows, (uint32_t)t->ne[1], n_tok, parts, w, x, y, err, err_len);
     // Guard: the matrix-vector kernels leave one sum.
     if (parts != 1) {
@@ -2872,7 +2903,7 @@ static int hc_mix(magma_fwd *f, magma_batch *b, const fwd_rows *r, const magma_a
                     : r->mm ? magma_k_matmul_hc_mixed(b, up->type, (uint32_t)up->ne[0], hp->n_embd, hp->hc, nt, up_w,
                                                       r->bot, r->xn, r->hgate, out, err, err_len)
                     // dense_n's register tile in fast mode, its matrix-vector kernels otherwise
-                    : f->fast && magma_k_matmul_rt_has(up->type)
+                    : rt_tile(f, up->type)
                         ? magma_k_matmul_rt_hc_mixed(b, up->type, (uint32_t)up->ne[0], hp->n_embd, hp->hc, nt, up_w,
                                                      r->bot, r->xn, r->hgate, out, err, err_len)
                         : magma_k_matvec_hc_mixed(b, up->type, (uint32_t)up->ne[0], hp->n_embd, hp->hc, nt, up_w,
@@ -2930,9 +2961,17 @@ static void ngram_push(const magma_hparams *hp, int32_t *prev, uint32_t token) {
     prev[n_prev - 1] = (int32_t)token;  // below n_vocab, under 2^31 (magma_fwd_new)
 }
 
+// The forward's state after one token encoded at pos.
+static void token_done(magma_fwd *f, uint32_t pos) {
+    f->n_pos = pos + 1;
+    f->pend = 0;  // the token's launches fold them
+    f->step_n = 0;
+    f->mtp_src = MTP_H_TOKEN;
+}
+
 static void ple_start(magma_fwd *f, uint32_t token) {
     magma_ple_rows(&f->m->hp, token, f->prev, f->ple_rows);
-    ple_launch(f, f->ple_rows, f->m->hp.ple_n_heads, (float *)((uint8_t *)magma_buf_ptr(f->io) + f->io_ple), token);
+    ple_launch(f, f->ple_rows, f->m->hp.ple_n_heads, host_at(f->io, f->io_ple), token);
 }
 
 static int ple_wait(magma_fwd *f, char *err, size_t err_len) {
@@ -3358,7 +3397,7 @@ static int attention(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, co
     const at_layer *A = &f->at[il];
     const uint32_t hd = hp->head_dim, nh = hp->n_head;
     const magma_arg qfull = r->qfull, k = r->k, v = r->v, attn = r->attn;
-    const uint32_t n_kv = (pos + nt - 1 + KV_BLOCK) / KV_BLOCK * KV_BLOCK;  // the blocks up to the last token
+    const uint32_t n_kv = (uint32_t)blocks_up((uint64_t)pos + nt, KV_BLOCK);  // the blocks up to the last token
     magma_arg amask = {f->pmask, 0};
     int sparse = 0;
     uint32_t n_dense = 0;
@@ -3386,7 +3425,7 @@ static int attention(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, co
                        kv_row = (uint64_t)f->kv_dim * sizeof(float), a_row = (uint64_t)hd * nh * sizeof(float);
         int rc = 0;
         for (uint32_t t = 0; t < nt && !rc; t++) {
-            const uint32_t p = M->pos[t], nk = (p + KV_BLOCK) / KV_BLOCK * KV_BLOCK;
+            const uint32_t p = M->pos[t], nk = (uint32_t)blocks_up((uint64_t)p + 1, KV_BLOCK);
             seq_swap(f, M->seqs[t]);
             idx_run xt = index_run(f, il, p, 1, arg_at(in, t * in_row));
             att_mask(f, &xt, &amask, &sparse, &n_dense);
@@ -3537,7 +3576,7 @@ static int shared_expert(const magma_fwd *f, magma_batch *b, const magma_layer *
     const uint32_t k = (uint32_t)g->ne[0], rows = (uint32_t)g->ne[1];
     const int alike = g->type == u->type && g->ne[0] == u->ne[0] && g->ne[1] == u->ne[1];
     int gate_up;
-    if (alike && f->fast && magma_k_matmul_rt_has(g->type))
+    if (alike && rt_tile(f, g->type))
         gate_up = magma_k_matmul_rt_swiglu(b, g->type, k, rows, n_tok, F->shexp[MAGMA_PROJ_GATE],
                                            F->shexp[MAGMA_PROJ_UP], x, sg, err, err_len);
     // dense_n's matrix-vector kernels otherwise, so their fused form at one row
@@ -3720,10 +3759,6 @@ static int layer(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uint32
         // block each between a mixer and a combine, x the hc streams. The next-layer predictor is
         // qwen35moe's alone, its router reading the residual stream (magma_ref_predict): predict is
         // ignored. A step's h2 and h share their region, as its ffn and mix do.
-        if (token >= hp->n_vocab) {
-            magma_errf(err, err_len, "token %u of a vocabulary of %u", token, hp->n_vocab);
-            return -1;
-        }
         const magma_layer *L = &f->m->layers[il];
         const hc_layer *C = &f->hc[il];
         // A combine goes into the norm of the mixer after it, one kernel in place of two, bit for bit
@@ -3771,24 +3806,29 @@ static int layer(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uint32
 
 int magma_fwd_layer(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uint32_t token, magma_arg x, int predict,
                   char *err, size_t err_len) {
+    if (tokens_check(f, &token, 1, err, err_len)) return -1;
     const fwd_rows r = rows_one(f);
     return layer(f, b, il, pos, token, &r, x, predict, 0, err, err_len);
 }
 
 static int screened(const magma_fwd *f) { return f->screen && f->top; }
 
-// The head's logits of nt normed inputs and each one's greedy pick, ALIGN bytes apart at best; part
-// the argmax's scratch, stride bytes a token.
-static int head_logits(const magma_fwd *f, magma_batch *b, uint32_t nt, magma_arg normed, magma_arg logits, magma_arg part,
-                       uint64_t stride, magma_arg best, char *err, size_t err_len) {
-    const uint32_t n_vocab = f->m->hp.n_vocab;
+// The output norm of r's rows' streams x (qwen4exp: the head mixer's) into onorm, their logits and each
+// one's greedy pick, ALIGN bytes apart.
+static int head_encode(magma_fwd *f, magma_batch *b, const fwd_rows *r, char *err, size_t err_len) {
+    const magma_model *m = f->m;
+    const uint32_t nt = r->n, n_vocab = m->hp.n_vocab;
+    if (f->q4 ? hc_mix(f, b, r, NULL, f->output_hc_norm, m->output_hc_down, f->output_hc_down, m->output_hc_up,
+                       f->output_hc_up, r->x, r->onorm, err, err_len)
+              : magma_k_rms_norm(b, m->hp.n_embd, nt, (float)m->hp.rms_eps, r->x, f->output_norm, r->onorm, err, err_len))
+        return -1;
     if (screened(f))
-        return magma_headscreen_encode(f->screen, b, nt, f->top, magma_headscreen_eps(f->top), normed, logits, best, ALIGN,
-                                       err, err_len);
-    if (matvec_n(f, b, f->m->output, f->output, nt, normed, logits, err, err_len)) return -1;
+        return magma_headscreen_encode(f->screen, b, nt, f->top, magma_headscreen_eps(f->top), r->onorm, r->ologits,
+                                       r->obest, ALIGN, err, err_len);
+    if (matvec_n(f, b, m->output, f->output, nt, r->onorm, r->ologits, err, err_len)) return -1;
     for (uint32_t t = 0; t < nt; t++)
-        if (magma_k_argmax(b, n_vocab, arg_at(logits, (uint64_t)t * n_vocab * sizeof(float)), arg_at(part, t * stride),
-                         arg_at(best, t * ALIGN), err, err_len))
+        if (magma_k_argmax(b, n_vocab, arg_at(r->ologits, (uint64_t)t * n_vocab * sizeof(float)),
+                           arg_at(r->opart, t * r->opart_stride), arg_at(r->obest, t * ALIGN), err, err_len))
             return -1;
     return 0;
 }
@@ -3812,10 +3852,9 @@ void magma_fwd_head_whole(magma_fwd *f, int row) {
 // head; then each token's greedy pick.
 static int encode(magma_fwd *f, magma_batch *b, const uint32_t *tokens, uint32_t pos, const fwd_rows *r, int predict,
                   char *err, size_t err_len) {
-    const magma_model *m = f->m;
-    const magma_hparams *hp = &m->hp;
+    const magma_hparams *hp = &f->m->hp;
     const uint32_t nt = r->n, streams = f->res_len / hp->n_embd;
-    const magma_arg x = r->x, normed = r->onorm, logits = r->ologits;
+    const magma_arg x = r->x;
     f->n_seg = 0;
     // A queued forward (magma_fwd_queue) starts at a pause: the feed writes the token's row, then
     // releases it.
@@ -3848,11 +3887,7 @@ static int encode(magma_fwd *f, magma_batch *b, const uint32_t *tokens, uint32_t
         len = len * 2 < f->split ? len * 2 : f->split;
         next += len;
     }
-    const int head = f->q4 ? hc_mix(f, b, r, NULL, f->output_hc_norm, m->output_hc_down, f->output_hc_down, m->output_hc_up,
-                                    f->output_hc_up, x, normed, err, err_len)
-                           : magma_k_rms_norm(b, hp->n_embd, nt, (float)hp->rms_eps, x, f->output_norm, normed, err,
-                                            err_len);
-    if (head || head_logits(f, b, nt, normed, logits, r->opart, r->opart_stride, r->obest, err, err_len)) return -1;
+    if (head_encode(f, b, r, err, err_len)) return -1;
     // With the queue on, the head's last dispatch tells the host its logits and pick are written
     // (magma_fwd_queue_wait).
     if (f->q.mark && magma_batch_publish(b, f->q.fence, f->q.mark, err, err_len)) return -1;
@@ -3905,18 +3940,9 @@ static void stream_end(magma_fwd *f, int rc) {
 }
 
 int magma_fwd_token(magma_fwd *f, magma_batch *b, uint32_t token, uint32_t pos, int predict, char *err, size_t err_len) {
-    const magma_hparams *hp = &f->m->hp;
     if (queue_idle(f, err, err_len)) return -1;
-    if (token >= hp->n_vocab) {
-        magma_errf(err, err_len, "token %u of a vocabulary of %u", token, hp->n_vocab);
-        return -1;
-    }
-    // Restores hide the positions encoded since the save; out of order, some would stay visible.
-    if (pos != f->n_pos) {
-        magma_errf(err, err_len, "position %u, the next is %u: positions go in order from 0, a reset or a restore", pos,
-                 f->n_pos);
-        return -1;
-    }
+    if (tokens_check(f, &token, 1, err, err_len)) return -1;
+    if (pos_check(f, pos, err, err_len)) return -1;
     if (magma_fwd_stream_status(f, err, err_len) != 0) return -1;
     queue *q = &f->q;
     if (q->on) {
@@ -3939,10 +3965,7 @@ int magma_fwd_token(magma_fwd *f, magma_batch *b, uint32_t token, uint32_t pos, 
     stream_end(f, rc);
     if (rc) return -1;
     q->head = mark;
-    f->n_pos = pos + 1;
-    f->pend = 0;  // the token's launches folded them
-    f->step_n = 0;
-    f->mtp_src = MTP_H_TOKEN;
+    token_done(f, pos);
     return 0;
 }
 
@@ -3956,9 +3979,7 @@ int magma_fwd_set_queue(magma_fwd *f, int on, char *err, size_t err_len) {
             return -1;
         }
         q->next = 0;
-        mach_timebase_info_data_t tb;
-        mach_timebase_info(&tb);
-        q->ticks_per_s = 1e9 * tb.denom / tb.numer;
+        q->ticks_per_s = ticks_per_s();
         q->head_margin = QUEUE_HEAD_MARGIN;
     }
     q->on = on;
@@ -3994,11 +4015,7 @@ int magma_fwd_queue(magma_fwd *f, magma_batch *b, uint32_t pos, char *err, size_
         magma_errf(err, err_len, "no forward may be queued now (magma_fwd_can_queue)");
         return -1;
     }
-    if (pos != f->n_pos) {
-        magma_errf(err, err_len, "position %u, the next is %u: positions go in order from 0, a reset or a restore", pos,
-                 f->n_pos);
-        return -1;
-    }
+    if (pos_check(f, pos, err, err_len)) return -1;
     q->start = q->next + 1;
     q->ple = q->next + 3;
     q->mark = q->next + 5;
@@ -4021,10 +4038,7 @@ int magma_fwd_queue(magma_fwd *f, magma_batch *b, uint32_t pos, char *err, size_
     q->pending = 1;
     q->pos = pos;
     q->queued_head = mark;
-    f->n_pos = pos + 1;
-    f->pend = 0;  // the token's launches fold them
-    f->step_n = 0;
-    f->mtp_src = MTP_H_TOKEN;
+    token_done(f, pos);
     return 0;
 }
 
@@ -4038,11 +4052,7 @@ int magma_fwd_queue_feed(magma_fwd *f, uint32_t token, char *err, size_t err_len
         magma_errf(err, err_len, "no queued forward awaits a token");
         return -1;
     }
-    int rc = 0;
-    if (token >= hp->n_vocab) {
-        magma_errf(err, err_len, "token %u of a vocabulary of %u", token, hp->n_vocab);
-        rc = -1;
-    }
+    int rc = tokens_check(f, &token, 1, err, err_len);
     // The forward before has published its head, so the service has released its last pause and
     // counts it served at once: its check runs before this one's routes overwrite the slots.
     stream *st = &f->st;
@@ -4090,9 +4100,8 @@ int magma_fwd_queue_wait(magma_fwd *f, magma_batch *b, char *err, size_t err_len
     }
     // Blocking through every segment but the head's hides the wake-up behind the last layers; the
     // spin then sees the head's publish about 20 us after it, where the command buffer's end takes
-    // 0.15 ms more to wake a waiting thread. A sleep first
-    // covers the head's time but the margin, the time learnt as pause_wait learns a pause's: the
-    // shortest seen at once, a longer by a quarter of the difference.
+    // 0.15 ms more to wake a waiting thread. A sleep first covers the head's time (learn_time) but
+    // the margin.
     magma_batch_wait(b, 1);
     q->waits++;
     const double from = now();
@@ -4100,10 +4109,7 @@ int magma_fwd_queue_wait(magma_fwd *f, magma_batch *b, char *err, size_t err_len
     double over = 0;
     const double left = q->head_expect - q->head_margin;
     if (left >= PAUSE_SLEEP_MIN && magma_fence_reached(q->fence) < q->head) {
-        const uint64_t due = mach_absolute_time() + (uint64_t)(left * q->ticks_per_s);
-        mach_wait_until(due);
-        const uint64_t woke = mach_absolute_time();
-        over = woke > due ? (double)(woke - due) / q->ticks_per_s : 0;
+        over = (double)sleep_ticks((uint64_t)(left * q->ticks_per_s)) / q->ticks_per_s;
         q->over += over;
         slept = 1;
         q->slept++;
@@ -4128,38 +4134,28 @@ int magma_fwd_queue_wait(magma_fwd *f, magma_batch *b, char *err, size_t err_len
         }
     const double t = now();
     q->spun += t - spin_from;
-    const double seen = t - from;
-    q->head_expect = q->head_expect <= 0 || seen < q->head_expect ? seen : q->head_expect + 0.25 * (seen - q->head_expect);
+    learn_time(&q->head_expect, t - from);
     return 0;
 }
 
 int magma_fwd_steps(magma_fwd *f, magma_batch *b, const uint32_t *tokens, uint32_t n, uint32_t pos, char *err,
                   size_t err_len) {
-    const magma_hparams *hp = &f->m->hp;
     if (queue_idle(f, err, err_len)) return -1;
     if (n < 2 || n > f->n_slot) {
         magma_errf(err, err_len, "a step of %u tokens, not 2 to %u (magma_fwd_set_step)", n, f->n_slot);
         return -1;
     }
-    if (pos != f->n_pos) {
-        magma_errf(err, err_len, "position %u, the next is %u: positions go in order from 0, a reset or a restore", pos,
-                 f->n_pos);
-        return -1;
-    }
+    if (pos_check(f, pos, err, err_len)) return -1;
     if (pos >= f->n_ctx || n > f->n_ctx - pos) {
         magma_errf(err, err_len, "positions %u to %u, outside the context of %u tokens", pos, pos + n - 1, f->n_ctx);
         return -1;
     }
     if (kv_room(f, (uint64_t)pos + n, err, err_len) != 0) return -1;
-    for (uint32_t t = 0; t < n; t++)
-        if (tokens[t] >= hp->n_vocab) {
-            magma_errf(err, err_len, "token %u of a vocabulary of %u", tokens[t], hp->n_vocab);
-            return -1;
-        }
+    if (tokens_check(f, tokens, n, err, err_len)) return -1;
     if (magma_fwd_stream_status(f, err, err_len) != 0) return -1;
     // The shared mask shows the step's positions to the tokens after it; row t of pmask, n_kv
     // halves as the flash attention reads them, shows dense token t its own and the earlier ones.
-    const uint32_t n_kv = (pos + n - 1 + KV_BLOCK) / KV_BLOCK * KV_BLOCK, n_dense = step_dense(f, pos, n);
+    const uint32_t n_kv = (uint32_t)blocks_up((uint64_t)pos + n, KV_BLOCK), n_dense = step_dense(f, pos, n);
     _Float16 *mask = magma_buf_ptr(f->mask), *rows = magma_buf_ptr(f->pmask);
     for (uint32_t t = 0; t < n; t++) mask[pos + t] = 0;
     for (uint32_t t = 0; t < n_dense; t++) {
@@ -4167,14 +4163,13 @@ int magma_fwd_steps(magma_fwd *f, magma_batch *b, const uint32_t *tokens, uint32
         memcpy(row, mask, n_kv * sizeof *row);
         for (uint32_t c = pos + t + 1; c < pos + n; c++) row[c] = MASK_HIDDEN;
     }
-    int32_t *ids = (int32_t *)((uint8_t *)magma_buf_ptr(f->pcur) + f->p.ids);
+    int32_t *ids = host_at(f->pcur, f->p.ids);
     for (uint32_t t = 0; t < n; t++) ids[t] = (int32_t)tokens[t];
     if (f->q4) {  // what magma_fwd_step_keep rebuilds from; no batch in flight writes states
         memcpy(f->step_prev, f->prev, sizeof f->prev);
         memcpy(f->step_tok, tokens, n * sizeof *tokens);
         if (f->ple_pre)
-            memcpy(f->ple_pre, (const uint8_t *)magma_buf_ptr(f->states) + f->ple_state,
-                   (uint64_t)n * f->res_len * sizeof(float));
+            memcpy(f->ple_pre, host_at(f->states, f->ple_state), (uint64_t)n * f->res_len * sizeof(float));
     }
     const fwd_rows r = rows_step(f, n);
     stream_arm(f, n, 0);
@@ -4200,7 +4195,6 @@ _Static_assert(MAGMA_FWD_MAX_SEQS <= 32, "magma_fwd_seqs_step's set of sequences
 
 int magma_fwd_seqs_step(magma_fwd *f, magma_batch *b, const uint32_t *seqs, const uint32_t *tokens, uint32_t n,
                         char *err, size_t err_len) {
-    const magma_hparams *hp = &f->m->hp;
     if (queue_idle(f, err, err_len)) return -1;
     if (n < 2 || n > f->n_seqs) {
         magma_errf(err, err_len, "a step of %u sequences, not 2 to %u (magma_fwd_set_seqs)", n, f->n_seqs);
@@ -4220,10 +4214,7 @@ int magma_fwd_seqs_step(magma_fwd *f, magma_batch *b, const uint32_t *seqs, cons
             return -1;
         }
         seen |= 1u << s;
-        if (tokens[t] >= hp->n_vocab) {
-            magma_errf(err, err_len, "token %u of a vocabulary of %u", tokens[t], hp->n_vocab);
-            return -1;
-        }
+        if (tokens_check(f, &tokens[t], 1, err, err_len)) return -1;
         M.pos[t] = s == f->cur ? f->n_pos : f->seqs[s].n_pos;
         if (M.pos[t] >= f->n_ctx) {
             magma_errf(err, err_len, "sequence %u at position %u, outside the context of %u tokens", s, M.pos[t], f->n_ctx);
@@ -4261,11 +4252,11 @@ int magma_fwd_seqs_step(magma_fwd *f, magma_batch *b, const uint32_t *seqs, cons
 }
 
 const float *magma_fwd_step_logits(const magma_fwd *f, uint32_t t) {
-    return (const float *)((const uint8_t *)magma_buf_ptr(f->pcur) + f->p.slog) + (uint64_t)t * f->m->hp.n_vocab;
+    return (const float *)host_at(f->pcur, f->p.slog) + (uint64_t)t * f->m->hp.n_vocab;
 }
 
 uint32_t magma_fwd_step_best(const magma_fwd *f, uint32_t t) {
-    return *(const uint32_t *)((const uint8_t *)magma_buf_ptr(f->pcur) + f->p.sbest + (uint64_t)t * ALIGN);
+    return *(const uint32_t *)host_at(f->pcur, f->p.sbest + (uint64_t)t * ALIGN);
 }
 
 int magma_fwd_step_keep(magma_fwd *f, uint32_t k, char *err, size_t err_len) {
@@ -4283,16 +4274,11 @@ int magma_fwd_step_keep(magma_fwd *f, uint32_t k, char *err, size_t err_len) {
         // (magma_fwd_set_step keeps n <= W); the kept tokens leave pre[k..W-1] then x[0..k-1], so the
         // rows before x[k] move by n - k and pre[k..n-1] comes before them. The step's batch has ended:
         // states is the host's to write.
-        const magma_hparams *hp = &f->m->hp;
-        const uint32_t n_prev = hp->ple_ngram - 1;
         memcpy(f->prev, f->step_prev, sizeof f->prev);
-        for (uint32_t t = 0; t < k; t++) {
-            for (uint32_t i = 0; i + 1 < n_prev; i++) f->prev[i] = f->prev[i + 1];
-            f->prev[n_prev - 1] = (int32_t)f->step_tok[t];
-        }
+        for (uint32_t t = 0; t < k; t++) ngram_push(&f->m->hp, f->prev, f->step_tok[t]);
         if (f->ple_pre) {
             const uint64_t row = (uint64_t)f->res_len * sizeof(float), back = (f->step_n - k) * row;
-            uint8_t *win = (uint8_t *)magma_buf_ptr(f->states) + f->ple_state;
+            uint8_t *win = host_at(f->states, f->ple_state);
             memmove(win + back, win, ple_bytes(f) - back);
             memcpy(win, f->ple_pre + k * row, back);
         }
@@ -4473,7 +4459,7 @@ static int prompt_attention(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t 
     const int gated = sparse && nq > 1 && nh == nkv * MAGMA_FA_GQA_G;
     for (uint32_t c = 0, row = 0; c < n_chunk; c++) {
         const uint32_t rows = (nq - row) / (n_chunk - c), at = pos_q + row,
-                       blocks = (at + rows - 1 + KV_BLOCK_BATCH) / KV_BLOCK_BATCH * KV_BLOCK_BATCH,
+                       blocks = (uint32_t)blocks_up((uint64_t)at + rows, KV_BLOCK_BATCH),
                        kv = blocks < n_kv ? blocks : n_kv;
         // The batch is sparse from its last position, but a chunk whose blocks hold fewer cells
         // than a selection would select every visible one: its rows are dense (a prompt from a
@@ -4739,7 +4725,7 @@ static prompt_unit unit_make(const magma_fwd *f, uint32_t k, uint32_t pos, uint3
     prompt_unit u = {.pos = pos,
                      .n_tok = n_tok,
                      // Row t sees positions 0 to pos + t; the blocks up to the last token's are read.
-                     .n_kv = (last + KV_BLOCK_BATCH) / KV_BLOCK_BATCH * KV_BLOCK_BATCH,
+                     .n_kv = (uint32_t)blocks_up((uint64_t)last + 1, KV_BLOCK_BATCH),
                      .r = rows_batch(f, n_tok),
                      .eids = p_arg(f, f->p.eids),
                      .ew = p_arg(f, f->p.ew),
@@ -4797,7 +4783,7 @@ static int group_fits(const magma_fwd *f, uint32_t n_units) {
 }
 
 static const int32_t *unit_ids(const prompt_unit *u) {
-    return (const int32_t *)((const uint8_t *)magma_buf_ptr(u->eids.buf) + u->eids.offset);
+    return arg_host(u->eids);
 }
 
 // A MoE layer's experts for its group's micro-batches (prompt_admit): the slot table of the cached
@@ -4862,7 +4848,7 @@ static int prompt_admit(magma_fwd *f, magma_batch **b, uint32_t il, const prompt
 }
 
 // Layer il's experts for the n_units micro-batches at u, admitted when the cache lacks some
-// (prompt_admit); past one micro-batch the misses are read once for all (prompt_group_rounds).
+// (prompt_admit); past one micro-batch the misses are read once for all (prompt_rounds).
 static int prompt_experts_of(magma_fwd *f, magma_batch **b, uint32_t il, const prompt_unit *u, uint32_t n_units,
                              layer_experts *E, char *err, size_t err_len) {
     *E = (layer_experts){.table = magma_experts_table(f->x, il),
@@ -4872,31 +4858,6 @@ static int prompt_experts_of(magma_fwd *f, magma_batch **b, uint32_t il, const p
     if (n_units == 1) return 0;
     f->pt.group_layers++;
     if (E->n_miss > magma_experts_set_slots(f->x, il)) f->pt.group_rounds++;
-    return 0;
-}
-
-// The n_rest experts of rest, a staging round at a time (stage_room): a set's worth, the two sets
-// in turn, from a layer whose guess serves some of its experts out of one set; both sets' worth in
-// a layer with no such guess, whose first round finds neither set read. Each round writes only its
-// own experts' rows of eg, eu and ed (magma_k_matmul_id leaves the others unwritten), so after the
-// last one every row of ed holds its expert's product. A round's reads run while the GPU computes
-// what was encoded before it, committed at the round's start: the cached experts' products for
-// the first round, the round before for the others, but after a round over both sets, which the
-// next one waits for (prompt_stage). The products are those of u's tokens, into its ed.
-static int prompt_stage_rounds(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_unit *u, magma_arg in,
-                               const int32_t *rest, uint32_t n_rest, char *err, size_t err_len) {
-    const uint32_t n_stage = magma_experts_set_slots(f->x, il);
-    for (uint32_t done = 0; done < n_rest;) {
-        const uint32_t room = stage_room(f, il), k = n_rest - done < room ? n_rest - done : room;
-        uint32_t set;
-        if (done > 0) f->stage_short = 1;
-        if (prompt_flush(f, b, err, err_len) || prompt_stage(f, b, il, rest + done, k, 0, &set, err, err_len)) return -1;
-        f->stage_busy = k > n_stage ? STAGE_BOTH : 1u << set;
-        done += k;
-        if (prompt_routed(f, b, il, u->n_tok, in, p_arg(f, f->p.eu), magma_experts_stage_table(f->x, set),
-                          magma_experts_pool_slots(f->x, il), u->ed, err, err_len))
-            return -1;
-    }
     return 0;
 }
 
@@ -4945,29 +4906,34 @@ static int prompt_whole(const magma_fwd *f, uint32_t il, const prompt_unit *u, u
     return 1;
 }
 
-// Layer il's n_rest experts of rest for the n_units micro-batches at u, each micro-batch's input
-// its rows' h (Splash 4e1b206's order): a set's worth a round, the two sets in turn,
-// every micro-batch's products of a round's set, into its own ed, before the next round, so each
-// expert is read once for the group and each round's reads run while the GPU computes the round
-// before's products, or for the first the group's cached passes (prompt_stage's wait). A row of
-// ed is written by the one pass that holds its expert, as one micro-batch's rounds write it, so
-// the products keep their bits. w: the group's rows as one batch, grouped by expert (moe_group_cached),
-// NULL for a micro-batch at a time.
-static int prompt_group_rounds(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_unit *u, uint32_t n_units,
-                               const group_rows *w, const int32_t *rest, uint32_t n_rest, char *err, size_t err_len) {
+// Layer il's experts still to read, the first n_rest of f->rest, for the n_units micro-batches at u,
+// each micro-batch's input its rows' h, a staging round at a time (Splash 4e1b206's order): every
+// micro-batch's products of a round's experts, into its own ed, before the next round, so each expert
+// is read once for the group. A group's rounds read a set's worth, the two sets in turn; a lone
+// micro-batch's stage_room's, both sets' in a layer with no guess served out of one. Each round
+// writes only its own experts' rows of eg, eu and ed (magma_k_matmul_id leaves the others unwritten),
+// so after the last one every row of ed holds its expert's product, with the bits of a micro-batch
+// alone. A round's reads run while the GPU computes what was encoded before it, committed at the
+// round's start: the cached experts' products for the first round, the round before for the others,
+// but after a round over both sets, which the next one waits for (prompt_stage). w: the group's rows
+// as one batch, grouped by expert (moe_group_cached), NULL for a micro-batch at a time.
+static int prompt_rounds(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_unit *u, uint32_t n_units,
+                         const group_rows *w, uint32_t n_rest, char *err, size_t err_len) {
     const magma_arg eu = p_arg(f, f->p.eu);
     const uint32_t n_stage = magma_experts_set_slots(f->x, il);
     // Guard: with no lent slots no round would advance.
-    if (n_stage == 0) {
+    if (n_rest && n_stage == 0) {
         magma_errf(err, err_len, "layer %u: %u experts to stage with no staging slots", il, n_rest);
         return -1;
     }
     for (uint32_t done = 0; done < n_rest;) {
-        const uint32_t k = n_rest - done < n_stage ? n_rest - done : n_stage;
+        const uint32_t room = n_units == 1 ? stage_room(f, il) : n_stage;
+        const uint32_t k = n_rest - done < room ? n_rest - done : room;
         uint32_t set;
         if (done > 0) f->stage_short = 1;
-        if (prompt_flush(f, b, err, err_len) || prompt_stage(f, b, il, rest + done, k, 0, &set, err, err_len)) return -1;
-        f->stage_busy = 1u << set;
+        if (prompt_flush(f, b, err, err_len) || prompt_stage(f, b, il, f->rest + done, k, 0, &set, err, err_len))
+            return -1;
+        f->stage_busy = k > n_stage ? STAGE_BOTH : 1u << set;
         done += k;
         const magma_arg table = magma_experts_stage_table(f->x, set);
         const uint32_t n_slot = magma_experts_pool_slots(f->x, il);
@@ -4975,9 +4941,10 @@ static int prompt_group_rounds(magma_fwd *f, magma_batch *b, uint32_t il, const 
             if (prompt_routed(f, b, il, w->n_tok, u[0].r.h, w->xr, table, n_slot, w->y, err, err_len)) return -1;
             continue;
         }
+        // A lone micro-batch's input in eu and its map are its cached pass's still (moe_cached).
         for (uint32_t j = 0; j < n_units; j++)
-            if (moe_in_f16(f, b, il, u[j].n_tok, u[j].r.h, eu, err, err_len) ||
-                prompt_map(f, b, u[j].n_tok, u[j].eids, err, err_len) ||
+            if ((n_units > 1 && (moe_in_f16(f, b, il, u[j].n_tok, u[j].r.h, eu, err, err_len) ||
+                                 prompt_map(f, b, u[j].n_tok, u[j].eids, err, err_len))) ||
                 prompt_routed(f, b, il, u[j].n_tok, u[j].r.h, eu, table, n_slot, u[j].ed, err, err_len))
                 return -1;
     }
@@ -5087,16 +5054,34 @@ static int moe_combine(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_u
                : 0;
 }
 
-// As magma_fwd_moe for micro-batch u alone, whose layer il experts E holds (prompt_experts_of), in
-// and out [n_tok][n_embd]: its cached pass, the experts still to read in rounds of its own, then
-// the combine.
-static int prompt_moe(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_unit *u, magma_arg in, magma_arg out,
-                      const layer_experts *E, char *err, size_t err_len) {
+// As magma_fwd_moe for micro-batch u alone, whose layer il experts E holds (prompt_experts_of), from
+// its h into its mix, [n_tok][n_embd]: its cached pass, the experts still to read in rounds of its
+// own, then the combine.
+static int prompt_moe(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_unit *u, const layer_experts *E,
+                      char *err, size_t err_len) {
+    const magma_arg in = u->r.h;
     return moe_cached(f, b, il, u, in, E, err, err_len) ||
-                   (E->n_miss && prompt_stage_rounds(f, b, il, u, in, f->rest, E->n_miss, err, err_len)) ||
-                   moe_combine(f, b, il, u, in, out, err, err_len)
+                   prompt_rounds(f, b, il, u, 1, NULL, E->n_miss, err, err_len) ||
+                   moe_combine(f, b, il, u, in, u->r.mix, err, err_len)
                ? -1
                : 0;
+}
+
+// As mixer for micro-batch u, from its h to its mix, the rows before from stopping at the layer's
+// states.
+static int prompt_mixer(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_unit *u, uint32_t from,
+                        magma_fwd_seg *kind, char *err, size_t err_len) {
+    const magma_arg in = u->r.h, out = u->r.mix;
+    switch (f->m->layers[il].kind) {
+    case MAGMA_LAYER_DELTANET:
+        *kind = MAGMA_SEG_DELTANET;
+        return prompt_deltanet(f, b, il, u->n_tok, in, out, err, err_len);
+    case MAGMA_LAYER_ATTENTION:
+        *kind = MAGMA_SEG_ATTENTION;
+        return prompt_attention(f, b, il, u->pos, u->n_tok, from, u->n_kv, in, out, err, err_len);
+    }
+    magma_errf(err, err_len, "layer %u: unknown kind %d", il, (int)f->m->layers[il].kind);
+    return -1;
 }
 
 // As magma_fwd_layer's qwen4exp layer for each of the n_units micro-batches at u, their hc streams in
@@ -5117,17 +5102,6 @@ static int prompt_layer_q4(magma_fwd *f, magma_batch **b_io, uint32_t il, const 
     const hc_layer *C = &f->hc[il];
     const int leaves = il + 1 < hp->n_layer && q4_takes_combine(f, il + 1);
     magma_fwd_seg kind;
-    switch (L->kind) {
-    case MAGMA_LAYER_DELTANET:
-        kind = MAGMA_SEG_DELTANET;
-        break;
-    case MAGMA_LAYER_ATTENTION:
-        kind = MAGMA_SEG_ATTENTION;
-        break;
-    default:
-        magma_errf(err, err_len, "layer %u: unknown kind %d", il, (int)L->kind);
-        return -1;
-    }
     prompt_unit tail[MAGMA_FWD_GROUP];  // the units past the mixer
     uint32_t n_tail = 0;
     for (uint32_t k = 0; k < n_units; k++) {
@@ -5140,9 +5114,7 @@ static int prompt_layer_q4(magma_fwd *f, magma_batch **b_io, uint32_t il, const 
                    L->hc_attn_up, C->attn_up, r->x, r->h, err, err_len) ||
             (f->df &&
              magma_dflash_capture(f->df, b, il, r->h, v->pos, v->n_tok, 1, k, k ? &r->pemb : NULL, err, err_len)) ||
-            (kind == MAGMA_SEG_DELTANET
-                 ? prompt_deltanet(f, b, il, v->n_tok, r->h, r->mix, err, err_len)
-                 : prompt_attention(f, b, il, v->pos, v->n_tok, from, v->n_kv, r->h, r->mix, err, err_len)) ||
+            prompt_mixer(f, b, il, v, from, &kind, err, err_len) ||
             segment(f, b, kind, 1, err, err_len))
             return -1;
         if (from == v->n_tok) continue;
@@ -5159,7 +5131,7 @@ static int prompt_layer_q4(magma_fwd *f, magma_batch **b_io, uint32_t il, const 
     layer_experts E;
     if (prompt_experts_of(f, b_io, il, u, n_units, &E, err, err_len)) return -1;
     if (n_units == 1)
-        return prompt_moe(f, *b_io, il, u, u->r.h, u->r.mix, &E, err, err_len) ||
+        return prompt_moe(f, *b_io, il, u, &E, err, err_len) ||
                        (!leaves && hc_combine(f, *b_io, &u->r, u->r.mix, u->r.x, err, err_len)) ||
                        segment(f, *b_io, MAGMA_SEG_MOE, 1, err, err_len)
                    ? -1
@@ -5173,9 +5145,7 @@ static int prompt_layer_q4(magma_fwd *f, magma_batch **b_io, uint32_t il, const 
         for (uint32_t k = 0; k < n_units; k++)
             if (moe_cached(f, *b_io, il, &u[k], u[k].r.h, &E, err, err_len)) return -1;
     }
-    if (E.n_miss &&
-        prompt_group_rounds(f, *b_io, il, u, n_units, whole ? &w : NULL, f->rest, E.n_miss, err, err_len))
-        return -1;
+    if (prompt_rounds(f, *b_io, il, u, n_units, whole ? &w : NULL, E.n_miss, err, err_len)) return -1;
     for (uint32_t k = 0; k < n_units; k++) {
         const fwd_rows *r = &u[k].r;
         if (moe_combine(f, *b_io, il, &u[k], r->h, r->mix, err, err_len) ||
@@ -5202,24 +5172,10 @@ static int prompt_layer(magma_fwd *f, magma_batch **b_io, uint32_t il, const pro
     const ffn_layer *F = &f->ff[il];
     const uint32_t n = hp->n_embd, n_tok = u->n_tok, from = il + 1 == hp->n_layer ? u->from : 0;
     const float eps = (float)hp->rms_eps;
-    const magma_arg x = p_arg(f, f->p.x), h = p_arg(f, f->p.h), mix = p_arg(f, f->p.mix), res = p_arg(f, f->p.res);
-    if (magma_k_rms_norm(b, n, n_tok, eps, x, F->attn_norm, h, err, err_len)) return -1;
-    int rc;
+    const magma_arg res = p_arg(f, f->p.res);
+    if (magma_k_rms_norm(b, n, n_tok, eps, u->r.x, F->attn_norm, u->r.h, err, err_len)) return -1;
     magma_fwd_seg kind;
-    switch (f->m->layers[il].kind) {
-    case MAGMA_LAYER_DELTANET:
-        rc = prompt_deltanet(f, b, il, n_tok, h, mix, err, err_len);
-        kind = MAGMA_SEG_DELTANET;
-        break;
-    case MAGMA_LAYER_ATTENTION:
-        rc = prompt_attention(f, b, il, u->pos, n_tok, from, u->n_kv, h, mix, err, err_len);
-        kind = MAGMA_SEG_ATTENTION;
-        break;
-    default:
-        magma_errf(err, err_len, "layer %u: unknown kind %d", il, (int)f->m->layers[il].kind);
-        return -1;
-    }
-    if (rc) return -1;
+    if (prompt_mixer(f, b, il, u, from, &kind, err, err_len)) return -1;
     if (from == n_tok) return segment(f, b, kind, 1, err, err_len);
     // The rows the rest of the layer computes; the MoE block reads its normed input from h and
     // writes into mix, both free by then.
@@ -5230,7 +5186,7 @@ static int prompt_layer(magma_fwd *f, magma_batch **b_io, uint32_t il, const pro
                    magma_k_rms_norm(b, n, t.n_tok, eps, res_t, F->post_norm, t.r.h, err, err_len) ||
                    prompt_route(f, b, il, &t, t.r.h, err, err_len) ||
                    prompt_experts_of(f, b_io, il, &t, 1, &E, err, err_len) ||
-                   prompt_moe(f, *b_io, il, &t, t.r.h, t.r.mix, &E, err, err_len) ||
+                   prompt_moe(f, *b_io, il, &t, &E, err, err_len) ||
                    magma_k_add(*b_io, t.n_tok * n, res_t, t.r.mix, t.r.x, err, err_len) ||
                    segment(f, *b_io, MAGMA_SEG_MOE, 1, err, err_len)
                ? -1
@@ -5389,7 +5345,7 @@ static int encode_prompt(magma_fwd *f, magma_batch **b_io, const uint32_t *token
     const magma_hparams *hp = &f->m->hp;
     const prompt_unit *end = &u[n_units - 1];
     const uint32_t pos = u->pos, n_tok = end->pos + end->n_tok - pos;
-    int32_t *ids = (int32_t *)((uint8_t *)magma_buf_ptr(f->pcur) + f->p.ids);
+    int32_t *ids = host_at(f->pcur, f->p.ids);
     const double t0 = now();
     f->n_seg = 0;
     // The first unit's ids, the MTP draft's cells'.
@@ -5411,19 +5367,10 @@ static int encode_prompt(magma_fwd *f, magma_batch **b_io, const uint32_t *token
     f->pt.encode += now() - t1;  // the head's encoding left out, one token's
     if (!head) return 0;
     magma_batch *b = *b_io;
-    const magma_arg x_last = arg_at(end->r.x, (uint64_t)(end->n_tok - 1) * f->res_len * sizeof(float)),
-                  normed = {f->io, f->io_normed}, logits = {f->io, f->io_logits}, part = {f->io, f->io_part},
-                  best = {f->io, f->io_best};
-    // qwen4exp: the head mixer is the token's, on the last token's streams.
-    const fwd_rows one = rows_one(f);
-    const int norm = f->q4 ? hc_mix(f, b, &one, NULL, f->output_hc_norm, f->m->output_hc_down, f->output_hc_down,
-                                    f->m->output_hc_up, f->output_hc_up, x_last, normed, err, err_len)
-                           : magma_k_rms_norm(b, hp->n_embd, 1, (float)hp->rms_eps, x_last, f->output_norm, normed,
-                                            err, err_len);
-    return norm || head_logits(f, b, 1, normed, logits, part, 0, best, err, err_len) ||
-                   segment(f, b, MAGMA_SEG_HEAD, 0, err, err_len)
-               ? -1
-               : 0;
+    // The last token's, as a lone token's (encode).
+    fwd_rows one = rows_one(f);
+    one.x = arg_at(end->r.x, (uint64_t)(end->n_tok - 1) * f->res_len * sizeof(float));
+    return head_encode(f, b, &one, err, err_len) || segment(f, b, MAGMA_SEG_HEAD, 0, err, err_len) ? -1 : 0;
 }
 
 static int prompt_run(magma_fwd *f, const uint32_t *tokens, uint32_t n, uint32_t pos, char *err, size_t err_len) {
@@ -5434,11 +5381,7 @@ static int prompt_run(magma_fwd *f, const uint32_t *tokens, uint32_t n, uint32_t
         return -1;
     }
     if (kv_room(f, (uint64_t)pos + n, err, err_len) != 0) return -1;
-    for (uint32_t t = 0; t < n; t++)
-        if (tokens[t] >= hp->n_vocab) {
-            magma_errf(err, err_len, "token %u of a vocabulary of %u", tokens[t], hp->n_vocab);
-            return -1;
-        }
+    if (tokens_check(f, tokens, n, err, err_len)) return -1;
     // prompt_deltanet's launches read the window and state with no rows pending.
     if (settle(f, err, err_len)) return -1;
     // The MTP draft's cache follows the prompt from the state before pos, in row 0 of mtp_rows,
@@ -5563,7 +5506,7 @@ static int prompt_run(magma_fwd *f, const uint32_t *tokens, uint32_t n, uint32_t
             const uint32_t n_tok = units[0].n_tok;
             uint8_t *io = magma_buf_ptr(f->mtp_io);
             const size_t row = (size_t)hp->n_embd * sizeof(float);
-            const uint8_t *last = f->q4 ? (const uint8_t *)magma_buf_ptr(f->pcur) + step_h(f, n_tok - 1)
+            const uint8_t *last = f->q4 ? host_at(f->pcur, step_h(f, n_tok - 1))
                                         : io + f->mtp_rows + (size_t)n_tok * row;
             memcpy(io + f->mtp_rows, last, (size_t)magma_hidden_len(hp) * sizeof(float));
             f->mtp_done = pos + done;
@@ -5625,42 +5568,31 @@ int magma_fwd_mixer_state(magma_fwd *f, uint32_t il, magma_fwd_mixer *s, char *e
     const magma_hparams *hp = &f->m->hp;
     memset(s, 0, sizeof *s);
     if (settle(f, err, err_len)) return -1;
-    if (il == hp->n_layer && f->mtp_w) {  // the MTP draft's cells below n_pos, whoever wrote them
-        const at_layer *A = &f->at[il];
-        s->k = (const _Float16 *)((const uint8_t *)magma_buf_ptr(A->kcache.buf) + A->kcache.offset);
-        s->v = (const _Float16 *)((const uint8_t *)magma_buf_ptr(A->vcache.buf) + A->vcache.offset);
-        s->kv_n = (uint64_t)f->n_pos * f->kv_dim;
-        return 0;
-    }
-    if (il >= hp->n_layer) {
+    if (il > hp->n_layer || (il == hp->n_layer && !f->mtp_w)) {
         magma_errf(err, err_len, "layer %u of %u", il, hp->n_layer);
         return -1;
     }
-    switch (f->m->layers[il].kind) {
-    case MAGMA_LAYER_DELTANET: {
-        const uint8_t *base = magma_buf_ptr(f->states);
-        s->conv = (const float *)(base + f->dn[il].conv_state.offset);
-        s->conv_n = (uint64_t)(hp->ssm_d_conv - 1) * f->conv_dim;
-        s->state = (const float *)(base + f->dn[il].state.offset);
-        s->state_n = (uint64_t)hp->ssm_dt_rank * hp->ssm_d_state * hp->ssm_d_state;
-        return 0;
-    }
-    case MAGMA_LAYER_ATTENTION: {
+    if (has_cells(f, il)) {  // the cells below n_pos, whoever wrote them
         const at_layer *A = &f->at[il];
-        if (f->kv_q8) {
-            s->kq = (const uint8_t *)magma_buf_ptr(A->kq.buf) + A->kq.offset;
-            s->vq = (const uint8_t *)magma_buf_ptr(A->vq.buf) + A->vq.offset;
+        if (A->q8) {
+            s->kq = arg_host(A->kq);
+            s->vq = arg_host(A->vq);
         } else {
-            s->k = (const _Float16 *)((const uint8_t *)magma_buf_ptr(A->kcache.buf) + A->kcache.offset);
-            s->v = (const _Float16 *)((const uint8_t *)magma_buf_ptr(A->vcache.buf) + A->vcache.offset);
+            s->k = arg_host(A->kcache);
+            s->v = arg_host(A->vcache);
         }
         s->kv_n = (uint64_t)f->n_pos * f->kv_dim;
         return 0;
     }
-    default:
+    if (f->m->layers[il].kind != MAGMA_LAYER_DELTANET) {
         magma_errf(err, err_len, "layer %u: unknown kind %d", il, (int)f->m->layers[il].kind);
         return -1;
     }
+    s->conv = arg_host(f->dn[il].conv_state);
+    s->conv_n = (uint64_t)(hp->ssm_d_conv - 1) * f->conv_dim;
+    s->state = arg_host(f->dn[il].state);
+    s->state_n = (uint64_t)hp->ssm_dt_rank * hp->ssm_d_state * hp->ssm_d_state;
+    return 0;
 }
 
 int magma_fwd_qsa_state(const magma_fwd *f, uint32_t il, magma_fwd_qsa *s) {
@@ -5670,8 +5602,8 @@ int magma_fwd_qsa_state(const magma_fwd *f, uint32_t il, magma_fwd_qsa *s) {
     const int mtp = il == hp->n_layer && f->mtp_w;
     if (!f->q4 || (!mtp && (il >= hp->n_layer || f->m->layers[il].kind != MAGMA_LAYER_ATTENTION))) return -1;
     const at_layer *A = &f->at[il];
-    s->raw = (const _Float16 *)((const uint8_t *)magma_buf_ptr(A->iraw.buf) + A->iraw.offset);
-    s->pooled = (const _Float16 *)((const uint8_t *)magma_buf_ptr(A->ipool.buf) + A->ipool.offset);
+    s->raw = arg_host(A->iraw);
+    s->pooled = arg_host(A->ipool);
     s->raw_rows = f->raw_rows;
     s->n_raw = f->n_pos < f->raw_rows ? f->n_pos : f->raw_rows;
     s->n_pool = f->n_pos / hp->idx_pool;
@@ -5691,11 +5623,11 @@ void magma_fwd_poison_caches(magma_fwd *f, uint32_t n) {
     // Finite: the attention reads whole blocks, the rows past a token's position masked, and a NaN
     // times its zero weight would spoil every output.
     const uint16_t poison = 0x4400;  // 4.0 in f16, four times the normed keys' scale
-    const uint32_t n16 = f->kv_q8 && n > f->kv_f16 ? f->kv_f16 : n;  // the positions the halves hold
     const uint32_t n_raw = n < f->raw_rows ? n : f->raw_rows;
     for (uint32_t il = 0; il < hp->n_layer; il++) {
         if (f->m->layers[il].kind != MAGMA_LAYER_ATTENTION) continue;
         const at_layer *A = &f->at[il];
+        const uint32_t n16 = A->q8 && n > f->kv_f16 ? f->kv_f16 : n;  // the positions the halves hold
         const struct {
             const magma_arg *at;
             uint64_t values;
@@ -5705,15 +5637,15 @@ void magma_fwd_poison_caches(magma_fwd *f, uint32_t n) {
                      {&A->ipool, f->q4 ? (uint64_t)(n / hp->idx_pool) * hp->idx_head_dim : 0}};
         for (int k = 0; k < 4; k++) {
             if (!span[k].values) continue;
-            uint16_t *v = (uint16_t *)((uint8_t *)magma_buf_ptr(span[k].at->buf) + span[k].at->offset);
+            uint16_t *v = arg_host(*span[k].at);
             for (uint64_t i = 0; i < span[k].values; i++) v[i] = poison;
         }
-        if (!f->kv_q8) continue;
+        if (!A->q8) continue;
         // The same 4.0 in every cell of the q8_0 blocks: a step of 4 / 127 (0x2808 in f16) times 127.
         const uint64_t blocks = (uint64_t)n * f->kv_dim / MAGMA_Q8_BLOCK;
         for (int k = 0; k < 2; k++) {
             const magma_arg *at = k ? &A->vq : &A->kq;
-            uint8_t *q = (uint8_t *)magma_buf_ptr(at->buf) + at->offset;
+            uint8_t *q = arg_host(*at);
             for (uint64_t i = 0; i < blocks; i++, q += MAGMA_Q8_BLOCK_BYTES) {
                 const uint16_t step = 0x2808;
                 memcpy(q, &step, sizeof step);
@@ -5727,7 +5659,7 @@ int magma_fwd_ngram_state(const magma_fwd *f, magma_fwd_ngram *s) {
     const magma_hparams *hp = &f->m->hp;
     memset(s, 0, sizeof *s);
     if (!f->q4 || hp->ple_layer < 0) return -1;
-    s->conv = (const float *)((const uint8_t *)magma_buf_ptr(f->states) + f->ple_state);
+    s->conv = host_at(f->states, f->ple_state);
     s->conv_n = (uint64_t)(hp->ple_conv - 1) * hp->ple_ngram * f->res_len;
     s->prev = f->prev;
     s->n_prev = hp->ple_ngram - 1;
@@ -5755,21 +5687,20 @@ int magma_fwd_set_dense(magma_fwd *f, int dense, char *err, size_t err_len) {
 
 void magma_fwd_set_fast(magma_fwd *f, int fast) { f->fast = fast != 0; }
 
-int magma_fwd_fast(const magma_fwd *f) { return f->fast; }
 
 int magma_fwd_kv_q8(const magma_fwd *f) { return f->kv_v4 ? MAGMA_KV_V4 : f->kv_q8 ? MAGMA_KV_Q8 : MAGMA_KV_F16; }
 
 const float *magma_fwd_logits(const magma_fwd *f) {
-    return (const float *)((const uint8_t *)magma_buf_ptr(f->io) + f->io_logits);
+    return host_at(f->io, f->io_logits);
 }
 
 const float *magma_fwd_head_input(const magma_fwd *f) {
-    return (const float *)((const uint8_t *)magma_buf_ptr(f->io) + f->io_normed);
+    return host_at(f->io, f->io_normed);
 }
 
 uint32_t magma_fwd_best(const magma_fwd *f) {
     int32_t best;
-    memcpy(&best, (const uint8_t *)magma_buf_ptr(f->io) + f->io_best, sizeof best);
+    memcpy(&best, host_at(f->io, f->io_best), sizeof best);
     return (uint32_t)best;
 }
 
@@ -5955,8 +5886,8 @@ int magma_fwd_set_mtp(magma_fwd *f, char *err, size_t err_len) {
              bind_mtp(f, L->exps[p], 0, &f->mtp_pool[p], err, err_len);
     if (!rc) return 0;
 fail:
-    if (f->mtp_io) magma_buf_free(f->mtp_io);
-    if (f->mtp_w) magma_buf_free(f->mtp_w);
+    magma_buf_free(f->mtp_io);
+    magma_buf_free(f->mtp_w);
     free(f->mtp_off);
     f->mtp_io = f->mtp_w = NULL;
     f->mtp_off = NULL;
@@ -5965,15 +5896,11 @@ fail:
 
 // Checks a draft or cache cell of token at pos (magma_fwd_mtp, magma_fwd_mtp_next).
 static int mtp_check(const magma_fwd *f, uint32_t token, uint32_t pos, char *err, size_t err_len) {
-    const magma_hparams *hp = &f->m->hp;
     if (!f->mtp_w) {
         magma_errf(err, err_len, "no MTP draft (magma_fwd_set_mtp)");
         return -1;
     }
-    if (token >= hp->n_vocab) {
-        magma_errf(err, err_len, "token %u of a vocabulary of %u", token, hp->n_vocab);
-        return -1;
-    }
+    if (tokens_check(f, &token, 1, err, err_len)) return -1;
     if (pos >= f->n_ctx) {
         magma_errf(err, err_len, "MTP position %u past the context of %u", pos, f->n_ctx);
         return -1;
@@ -5989,7 +5916,7 @@ static int mtp_check(const magma_fwd *f, uint32_t token, uint32_t pos, char *err
 // Shows the MTP cache's cells 0 to last and hides those after it shown before. The host writes the
 // mask now: no batch in flight may read it.
 static void mtp_show(magma_fwd *f, uint32_t last) {
-    _Float16 *mask = (_Float16 *)((uint8_t *)magma_buf_ptr(f->mtp_io) + f->mtp_mask);
+    _Float16 *mask = host_at(f->mtp_io, f->mtp_mask);
     for (uint32_t t = f->mtp_vis; t <= last; t++) mask[t] = 0;
     for (uint32_t t = last + 1; t < f->mtp_vis; t++) mask[t] = MASK_HIDDEN;
     f->mtp_vis = last + 1;
@@ -6028,7 +5955,8 @@ static int mtp_in(magma_fwd *f, magma_batch *b, const fwd_rows *r, magma_arg emb
 
 // As ref.c's magma_ref_mtp (llama.cpp's graph_mtp): mtp_in, the attention and MoE blocks of a trunk
 // layer, and the trunk's head after shared_head_norm; qwen4exp's as ref.c's mtp_qwen4, its hc streams
-// in the residual, its blocks between mixers and combines, its head mixer before the head. The
+// in the residual, its blocks between mixers and combines (each in the norm of the mixer after it,
+// hc_mix's pending), its head mixer before the head. The
 // trunk's scratch rows serve the blocks, the stream and outputs are the draft's own. hin is h's
 // location on the GPU. The embedding row is decoded now into mtp_emb's row of pos, which no batch in
 // flight may read.
@@ -6052,11 +5980,10 @@ static int mtp_encode(magma_fwd *f, magma_batch *b, magma_arg hin, uint32_t toke
     if (mtp_in(f, b, &r, emb, hin, cat, err, err_len) || attention(f, b, il, pos, &r, r.h, r.mix, err, err_len))
         return -1;
     if (f->q4)
-        rc = hc_combine(f, b, &r, r.mix, x, err, err_len) ||
-             hc_mix(f, b, &r, NULL, C->ffn_norm, W->hc_ffn_down, C->ffn_down, W->hc_ffn_up, C->ffn_up, x, r.h2, err,
+        rc = hc_mix(f, b, &r, &r.mix, C->ffn_norm, W->hc_ffn_down, C->ffn_down, W->hc_ffn_up, C->ffn_up, x, r.h2, err,
                     err_len) ||
-             moe(f, b, il, &r, r.h2, r.ffn, err, err_len) || hc_combine(f, b, &r, r.ffn, x, err, err_len) ||
-             hc_mix(f, b, &r, NULL, f->mtp_hc_head_norm, m->mtp_hc_head_down, f->mtp_hc_head_down, m->mtp_hc_head_up,
+             moe(f, b, il, &r, r.h2, r.ffn, err, err_len) ||
+             hc_mix(f, b, &r, &r.ffn, f->mtp_hc_head_norm, m->mtp_hc_head_down, f->mtp_hc_head_down, m->mtp_hc_head_up,
                     f->mtp_hc_head_up, x, normed, err, err_len);
     else
         rc = magma_k_add(b, n, x, r.mix, r.res, err, err_len) ||
@@ -6130,7 +6057,7 @@ static int mtp_cells(magma_fwd *f, magma_batch *b, magma_arg h0, magma_arg h1, u
                      char *err, size_t err_len) {
     const magma_hparams *hp = &f->m->hp;
     const uint64_t nb = (uint64_t)hp->n_embd * sizeof(float), hrow = (uint64_t)magma_hidden_len(hp) * sizeof(float);
-    const uint32_t *ids = (const uint32_t *)((const uint8_t *)magma_buf_ptr(f->pcur) + f->p.ids) + first;
+    const uint32_t *ids = (const uint32_t *)host_at(f->pcur, f->p.ids) + first;
     const int joined = h1.buf == h0.buf && h1.offset == h0.offset + hrow;  // token 0's state the rows' first
     for (uint32_t t = 0, c; t < n; t += c) {
         c = n - t < MAGMA_MATVEC_MAX_TOK ? n - t : MAGMA_MATVEC_MAX_TOK;
@@ -6192,7 +6119,7 @@ int magma_fwd_mtp_sync(magma_fwd *f, char *err, size_t err_len) {
         magma_errf(err, err_len, "no trunk state before position %u for the MTP draft's cache", f->n_pos);
         return -1;
     }
-    uint8_t *rows = (uint8_t *)magma_buf_ptr(f->mtp_io) + f->mtp_rows;
+    uint8_t *rows = host_at(f->mtp_io, f->mtp_rows);
     if ((const uint8_t *)h != rows) memcpy(rows, h, (size_t)magma_hidden_len(&f->m->hp) * sizeof(float));
     f->mtp_src = MTP_H_ROWS;
     return 0;
@@ -6247,39 +6174,39 @@ static int mtp_prompt(magma_fwd *f, magma_batch *b, uint32_t n_tok, uint32_t pos
 }
 
 const float *magma_fwd_mtp_logits(const magma_fwd *f) {
-    return (const float *)((const uint8_t *)magma_buf_ptr(f->mtp_io) + f->mtp_logits);
+    return host_at(f->mtp_io, f->mtp_logits);
 }
 
 uint32_t magma_fwd_mtp_best(const magma_fwd *f) {
     int32_t best;
-    memcpy(&best, (const uint8_t *)magma_buf_ptr(f->mtp_io) + f->mtp_best, sizeof best);
+    memcpy(&best, host_at(f->mtp_io, f->mtp_best), sizeof best);
     return (uint32_t)best;
 }
 
 const float *magma_fwd_mtp_hidden(const magma_fwd *f) {
-    return (const float *)((const uint8_t *)magma_buf_ptr(f->mtp_io) + (f->q4 ? f->mtp_x : f->mtp_normed));
+    return host_at(f->mtp_io, f->q4 ? f->mtp_x : f->mtp_normed);
 }
 
 const float *magma_fwd_hidden(const magma_fwd *f) {
-    return (const float *)((const uint8_t *)magma_buf_ptr(f->io) + (f->q4 ? 0 : f->io_normed));
+    return host_at(f->io, f->q4 ? 0 : f->io_normed);
 }
 
 const float *magma_fwd_prompt_hidden(const magma_fwd *f, uint32_t t) {
     if (!f->mtp_w || t >= f->prompt_last) return NULL;
     // qwen4exp's sit in the prompt's regions, which a lent area takes back with the prompt's end.
-    if (f->q4) return f->p_held ? (const float *)((const uint8_t *)magma_buf_ptr(f->pcur) + step_h(f, t)) : NULL;
+    if (f->q4) return f->p_held ? host_at(f->pcur, step_h(f, t)) : NULL;
     const uint64_t row = (uint64_t)f->m->hp.n_embd * sizeof(float);
-    return (const float *)((const uint8_t *)magma_buf_ptr(f->mtp_io) + f->mtp_rows + (t + 1) * row);  // row 0: the state before
+    return host_at(f->mtp_io, f->mtp_rows + (t + 1) * row);  // row 0: the state before
 }
 
 const float *magma_fwd_step_hidden(const magma_fwd *f, uint32_t t) {
     if (f->mtp_src != MTP_H_STEP || t >= f->n_pos - f->step_pos) return NULL;
-    return (const float *)((const uint8_t *)magma_buf_ptr(f->pcur) + step_h(f, t));
+    return host_at(f->pcur, step_h(f, t));
 }
 
 const float *magma_fwd_read_node(const magma_fwd *f, magma_fwd_node node) {
     if ((unsigned)node >= MAGMA_FWD_N_NODES) return NULL;
-    return (const float *)((const uint8_t *)magma_buf_ptr(f->scratch) + f->node[node]);
+    return host_at(f->scratch, f->node[node]);
 }
 
 magma_fwd_route magma_fwd_routing(const magma_fwd *f, uint32_t il) {
