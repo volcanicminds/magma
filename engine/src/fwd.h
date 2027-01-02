@@ -438,7 +438,7 @@ const float *magma_fwd_mtp_hidden(const magma_fwd *f);
 // tokens encoded one by one with magma_fwd_token, readable with magma_fwd_step_logits and
 // magma_fwd_step_best (t from 0) once the batch has run, until the next forward. magma_fwd_step_keep
 // then keeps the first k: the position becomes pos + k and the token mixers' states those after
-// token k - 1, without copies; until it is called the step is wholly kept. A step needs
+// token k - 1; until it is called the step is wholly kept. A step needs
 // magma_fwd_set_step, which resets the forward and gives every DeltaNet layer tapes of n rows of
 // a step's inputs (Qwen4 at 8 tokens 0.53 MB a layer), the next launch folding
 // the kept ones into the window and state first, and refuses router inputs, n outside 2 to

@@ -299,9 +299,9 @@ struct magma_fwd {
     // Invariant: raw_rows is a multiple of the pool, so no pool wraps, and holds a micro-batch and
     // the incomplete pool before it, or it is n_kv_max and nothing wraps.
     uint32_t raw_rows;
-    // qwen4exp's steps: the n-gram history and the convolution's window before the last step (ple_pre,
-    // ple_bytes on the host) and the step's tokens, from which magma_fwd_step_keep rebuilds both for
-    // the kept tokens.
+    // qwen4exp's steps: before the last step of n tokens the n-gram history and the convolution's
+    // window's oldest n rows (ple_pre, room for ple_bytes on the host), and the step's tokens, from
+    // which magma_fwd_step_keep rebuilds both for the kept tokens.
     int32_t step_prev[MAGMA_PLE_MAX_NGRAM];
     uint32_t step_tok[MAGMA_FWD_MAX_STEP];
     uint8_t *ple_pre;
@@ -540,13 +540,16 @@ static magma_arg arg_at(magma_arg a, uint64_t offset) {
     return a;
 }
 
+// The convolution, gate and norm kernels read f32 vectors; the products decode their weights.
+static int f32_check(const magma_tensor *t, char *err, size_t err_len) {
+    if (t->type == MAGMA_T_F32) return 0;
+    magma_errf(err, err_len, "%.*s: type %u, the kernels read f32", (int)t->name.len, t->name.ptr, t->type);
+    return -1;
+}
+
 static int bind(const magma_fwd *f, const magma_weights *w, const magma_tensor *t, int f32_only, magma_arg *a, char *err,
                 size_t err_len) {
-    // The convolution, gate and norm kernels read f32 vectors; the products decode their weights.
-    if (f32_only && t->type != MAGMA_T_F32) {
-        magma_errf(err, err_len, "%.*s: type %u, the kernels read f32", (int)t->name.len, t->name.ptr, t->type);
-        return -1;
-    }
+    if (f32_only && f32_check(t, err, err_len)) return -1;
     if (magma_weights_arg(w, f->m, t, a) != 0) {
         magma_errf(err, err_len, "%.*s is not bound", (int)t->name.len, t->name.ptr);
         return -1;
@@ -901,20 +904,18 @@ static void *stream_service(void *arg) {
             if (n_miss > 0 && magma_experts_read(f->x, il, miss, (uint32_t)n_miss, err, sizeof err) != 0)
                 stream_fail(st, err);
             // Copied before the release: the next token's batch may overwrite them once this one ends.
-            int32_t keep[MAGMA_CACHE_MAX_STEP], guess[MAGMA_CACHE_MAX_STEP];
+            int32_t rows[MAGMA_CACHE_MAX_STEP];
             const int guessing = ahead > 0 && il + 1 < n_layer;
-            uint32_t n_guess = nu;
-            if (guessing) {
-                memcpy(keep, ids, n_uni * sizeof *keep);
-                const int32_t *g = (const int32_t *)(route + route_slot(f, il, 4).offset);
-                if (n_tok > 1) n_guess = guess_union(g, n_tok, nu, guess);
-                else memcpy(guess, g, nu * sizeof *guess);  // most likely first
-            }
+            if (guessing) memcpy(rows, route + route_slot(f, il, 4).offset, (size_t)n_tok * nu * sizeof *rows);
             // A release store: the slices and the slot table reach memory before the GPU reads them.
             magma_fence_release(st->fence, v + FENCE_STRIDE - 1);
             if (spin >= 0) from = now();
             if (guessing && !atomic_load(&st->failed)) {
-                if (magma_experts_prefetch(f->x, il + 1, guess, n_guess, ahead, il, keep, n_uni, err, sizeof err) < 0)
+                int32_t of_all[MAGMA_CACHE_MAX_STEP];
+                // One token's are most likely first already.
+                const uint32_t n_guess = n_tok > 1 ? guess_union(rows, n_tok, nu, of_all) : nu;
+                if (magma_experts_prefetch(f->x, il + 1, n_tok > 1 ? of_all : rows, n_guess, ahead, il, ids, n_uni, err,
+                                           sizeof err) < 0)
                     stream_fail(st, err);
                 else if (magma_fence_reached(st->fence) >= v + FENCE_STRIDE)
                     atomic_fetch_add_explicit(&st->overran, 1, memory_order_relaxed);
@@ -3390,7 +3391,6 @@ static int attention(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, co
             idx_run xt = index_run(f, il, p, 1, arg_at(in, t * in_row));
             att_mask(f, &xt, &amask, &sparse, &n_dense);
             rc = index_rest(f, b, &xt, err, err_len) ||
-                 (f->q4 && segment(f, b, MAGMA_SEG_INDEXER, 1, err, err_len)) ||
                  att_core(f, b, &xt, nk, arg_at(qfull, t * q_row), arg_at(k, t * kv_row), arg_at(v, t * kv_row),
                           amask, sparse, n_dense, r->tmp, arg_at(attn, t * a_row), err, err_len);
         }
@@ -3406,9 +3406,6 @@ int magma_fwd_attention(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos,
     return attention(f, b, il, pos, &r, in, out, err, err_len);
 }
 
-// Layer il's slots in the route buffer: k = 0 ids, 1 weights, 2 predicted ids, 3 their weights.
-// The gathered product of projection proj for the slots of ids: gate and up read x once, down
-// one row of x per slot.
 // Where layer il's routed experts are read: the expert cache's pools and slot table, or for the
 // MTP layer (il == n_layer) its own copies, every expert in the slot of its index.
 typedef struct {
@@ -3597,8 +3594,11 @@ static int moe(magma_fwd *f, magma_batch *b, uint32_t il, const fwd_rows *r, mag
     const magma_arg fit = {f->ahead_fit, il * f->ahead_fit_stride}, glogits = {f->scratch, f->glogits};
     const uint32_t pause = !mtp && f->st.on ? f->st.next + FENCE_STRIDE * il + 1 : 0;  // the fence's value, 0 for none
     const int exl3 = is_exl3(f, il);
-    const expert_src src = experts_of(f, il);
-    const magma_k_exl3 X = exl3 ? exl3_of(f, il, &src) : (magma_k_exl3){0};
+    magma_k_exl3 X = {0};
+    if (exl3) {
+        const expert_src src = experts_of(f, il);
+        X = exl3_of(f, il, &src);
+    }
     const magma_arg runs = {f->scratch, f->runs};
     // A split pause (stream): the first launches read the service's masked table, so they start at
     // its first release, while the misses are read; those wait for the second and run from its list.
@@ -4173,7 +4173,8 @@ int magma_fwd_steps(magma_fwd *f, magma_batch *b, const uint32_t *tokens, uint32
         memcpy(f->step_prev, f->prev, sizeof f->prev);
         memcpy(f->step_tok, tokens, n * sizeof *tokens);
         if (f->ple_pre)
-            memcpy(f->ple_pre, (const uint8_t *)magma_buf_ptr(f->states) + f->ple_state, ple_bytes(f));
+            memcpy(f->ple_pre, (const uint8_t *)magma_buf_ptr(f->states) + f->ple_state,
+                   (uint64_t)n * f->res_len * sizeof(float));
     }
     const fwd_rows r = rows_step(f, n);
     stream_arm(f, n, 0);
@@ -4233,8 +4234,6 @@ int magma_fwd_seqs_step(magma_fwd *f, magma_batch *b, const uint32_t *seqs, cons
     if (magma_fwd_stream_status(f, err, err_len) != 0) return -1;
     int32_t prev[MAGMA_FWD_MAX_SEQS][MAGMA_PLE_MAX_NGRAM];  // the histories before, for a failure
     for (uint32_t t = 0; t < n; t++) memcpy(prev[t], seq_prev(f, seqs[t]), sizeof prev[t]);
-    int32_t *ids = (int32_t *)((uint8_t *)magma_buf_ptr(f->pcur) + f->p.ids);
-    for (uint32_t t = 0; t < n; t++) ids[t] = (int32_t)tokens[t];
     const fwd_rows r = rows_step(f, n);
     stream_arm(f, n, 0);
     f->multi = &M;
@@ -4281,8 +4280,9 @@ int magma_fwd_step_keep(magma_fwd *f, uint32_t k, char *err, size_t err_len) {
     if (f->q4 && k < f->step_n) {
         // The n-gram history as the first k tokens leave it. The convolution's window, W rows of
         // res_len floats oldest first, went from pre to pre[n..W-1] then the step's rows x[0..n-1]
-        // (magma_fwd_set_step keeps n <= W); the kept tokens leave pre[k..W-1] then x[0..k-1], which
-        // sit at W - n onward. The step's batch has ended: states is the host's to write.
+        // (magma_fwd_set_step keeps n <= W); the kept tokens leave pre[k..W-1] then x[0..k-1], so the
+        // rows before x[k] move by n - k and pre[k..n-1] comes before them. The step's batch has ended:
+        // states is the host's to write.
         const magma_hparams *hp = &f->m->hp;
         const uint32_t n_prev = hp->ple_ngram - 1;
         memcpy(f->prev, f->step_prev, sizeof f->prev);
@@ -4291,10 +4291,10 @@ int magma_fwd_step_keep(magma_fwd *f, uint32_t k, char *err, size_t err_len) {
             f->prev[n_prev - 1] = (int32_t)f->step_tok[t];
         }
         if (f->ple_pre) {
-            const uint64_t row = (uint64_t)f->res_len * sizeof(float), w = ple_bytes(f) / row;
+            const uint64_t row = (uint64_t)f->res_len * sizeof(float), back = (f->step_n - k) * row;
             uint8_t *win = (uint8_t *)magma_buf_ptr(f->states) + f->ple_state;
-            memmove(win + (w - k) * row, win + (w - f->step_n) * row, k * row);
-            memcpy(win, f->ple_pre + k * row, (w - k) * row);
+            memmove(win + back, win, ple_bytes(f) - back);
+            memcpy(win, f->ple_pre + k * row, back);
         }
     }
     f->pend = k;  // the next launch folds the first k rows of the tapes
@@ -4339,13 +4339,6 @@ static int prompt_deltanet(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t n
                : 0;
 }
 
-// qwen4exp's indexer for the n_tok tokens at pos (magma_fwd_attention's, over the batch): their raw
-// keys into the f16 cache; the pools they complete, all at once, each at its first position; once
-// the last token sees more than n_top whole pools, *sparse set, every token's query heads, normed
-// and rotated, into iq, for index_select to score and list a chunk of them at a time.
-// The index lists of the n_tok tokens at pos (at most MAGMA_FWD_ATTN_ROWS), their query heads from
-// row `row` of iq: each token's heads score the pools it sees, and its list in qidx keeps the best
-// and the tail, a row seeing n_top or fewer pools every cell up to its own; at most n_sel cells.
 // qwen4exp's indexer keys of the n_tok tokens at pos onward on attention layer il, from in: the
 // stages IDX_PRODUCTS to IDX_POOLS, the raw keys into the f16 ring through ik, and each pool they
 // complete through imean (mean, RMSNorm, rotary at the pool's first position, f16), the launches on
@@ -4387,7 +4380,11 @@ static int index_keys(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, u
     return 0;
 }
 
-static int prompt_indexer(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uint32_t n_tok, uint32_t from, int mm,
+// qwen4exp's indexer for the n_tok tokens at pos (magma_fwd_attention's, over the batch): their raw
+// keys into the f16 cache; the pools they complete, all at once, each at its first position; once
+// the last token sees more than n_top whole pools, *sparse set, every token's query heads, normed
+// and rotated, into iq, for index_select to score and list a chunk of them at a time.
+static int prompt_indexer(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t pos, uint32_t n_tok, uint32_t from,
                           magma_arg in, int *sparse, char *err, size_t err_len) {
     const magma_hparams *hp = &f->m->hp;
     const magma_layer *L = &f->m->layers[il];
@@ -4396,17 +4393,20 @@ static int prompt_indexer(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t po
     const uint32_t n_rot = hp->rope_dims, p1 = (pos + n_tok) / pool;
     const float eps = (float)hp->rms_eps, base = (float)hp->rope_freq_base;
     const magma_arg iq = p_arg(f, f->p.iq);
-    if (index_keys(f, b, il, pos, n_tok, mm, in, p_arg(f, f->p.ik), p_arg(f, f->p.imean), err, err_len)) return -1;
+    if (index_keys(f, b, il, pos, n_tok, 1, in, p_arg(f, f->p.ik), p_arg(f, f->p.imean), err, err_len)) return -1;
     if (from == n_tok || p1 <= n_top || f->dense) return 0;
     *sparse = 1;
     const magma_arg in_q = arg_at(in, (uint64_t)from * hp->n_embd * sizeof(float));
-    return prod(f, b, mm, L->idx_q, A->idx_q, n_tok - from, in_q, iq, err, err_len) ||
+    return prod(f, b, 1, L->idx_q, A->idx_q, n_tok - from, in_q, iq, err, err_len) ||
                    magma_k_head_norm_rope(b, n, hp->idx_n_head, n_tok - from, n, n, n_rot, pos + from, base, eps, 0, iq,
                                         A->idx_q_norm, iq, err, err_len)
                ? -1
                : 0;
 }
 
+// The index lists of the n_tok tokens at pos (at most MAGMA_FWD_ATTN_ROWS), their query heads from
+// row `row` of iq: each token's heads score the pools it sees, and its list in qidx keeps the best
+// and the tail, a row seeing n_top or fewer pools every cell up to its own; at most n_sel cells.
 static int index_select(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t row, uint32_t pos, uint32_t n_tok,
                         char *err, size_t err_len) {
     const magma_hparams *hp = &f->m->hp;
@@ -4440,7 +4440,7 @@ static int prompt_attention(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t 
     const uint32_t hd = hp->head_dim, nh = hp->n_head, nkv = hp->n_head_kv, n_rot = hp->rope_dims;
     const float eps = (float)hp->rms_eps, base = (float)hp->rope_freq_base;
     int sparse = 0;
-    if (f->q4 && (prompt_indexer(f, b, il, pos, n_tok, from, 1, in, &sparse, err, err_len) ||
+    if (f->q4 && (prompt_indexer(f, b, il, pos, n_tok, from, in, &sparse, err, err_len) ||
                   segment(f, b, MAGMA_SEG_INDEXER, 1, err, err_len)))
         return -1;
     const float scale = 1.0f / sqrtf((float)hd);
@@ -4534,21 +4534,22 @@ static int prompt_fused(const magma_fwd *f, uint32_t il) {
            magma_k_matmul_id_h_has(L->exps[MAGMA_PROJ_DOWN]->type);
 }
 
-// The routed experts' gate, up and down products of the n_tok tokens routed by eids into y,
+// The grouping by expert of the n_tok tokens' routes eids, in mm_id: one serves every pass of
+// prompt_routed over the same tokens, until the next one.
+static int prompt_map(magma_fwd *f, magma_batch *b, uint32_t n_tok, magma_arg eids, char *err, size_t err_len) {
+    const magma_hparams *hp = &f->m->hp;
+    return magma_k_matmul_id_map(b, n_tok, hp->n_expert_used, hp->n_expert, eids, p_arg(f, f->p.mm_id), err, err_len);
+}
+
+// The routed experts' gate, up and down products of the n_tok tokens grouped by prompt_map into y,
 // [n_tok][nu][n_embd], each expert read through table, a slot table over n_slot slots of the pools;
 // the rows of an expert the table leaves at -1 stay unwritten, in eg and eu as in y. EXL3's experts
 // and, where prompt_fused, gate and up read in's f16 copy in xr (moe_in_f16), made once for the
-// passes over the same tokens. eids NULL: the grouping by expert is still the pass before's.
+// passes over the same tokens.
 static int prompt_routed(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t n_tok, magma_arg in, magma_arg xr,
-                         const magma_arg *eids, magma_arg table, uint32_t n_slot, magma_arg y, char *err,
-                         size_t err_len) {
+                         magma_arg table, uint32_t n_slot, magma_arg y, char *err, size_t err_len) {
     const magma_hparams *hp = &f->m->hp;
     const magma_arg eg = p_arg(f, f->p.eg), eu = p_arg(f, f->p.eu);
-    // One grouping of the entries by expert serves the three products; gate and up read in and the
-    // grouping and write regions of their own, so they form a concurrent group.
-    if (eids &&
-        magma_k_matmul_id_map(b, n_tok, hp->n_expert_used, hp->n_expert, *eids, p_arg(f, f->p.mm_id), err, err_len))
-        return -1;
     if (is_exl3(f, il)) {
         expert_src s = experts_of(f, il);
         s.table = table, s.n_slot = n_slot;
@@ -4572,6 +4573,7 @@ static int prompt_routed(magma_fwd *f, magma_batch *b, uint32_t il, uint32_t n_t
                                            p_arg(f, f->p.mm_id), y, err, err_len)
                    ? -1
                    : 0;
+    // Gate and up read in and the grouping and write regions of their own: a concurrent group.
     magma_batch_concurrent(b, 1);
     const int rc = prompt_experts(b, f, il, MAGMA_PROJ_GATE, n_tok, in, table, n_slot, eg, err, err_len) ||
                    prompt_experts(b, f, il, MAGMA_PROJ_UP, n_tok, in, table, n_slot, eu, err, err_len);
@@ -4689,14 +4691,14 @@ uint32_t magma_fwd_guess_take(const uint32_t *routes, uint32_t n, uint32_t n_set
     return k;
 }
 
-// Layer il's guess for the next micro-batch: the n_rest experts of f->rest, which it staged in
-// this one of n_tok tokens, the ones most of the batch's routes went to first, ties to the lower
-// id, and as many as a staging set holds with the slots the cache may lend it.
 static int guess_key_desc(const void *a, const void *b) {
     const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
     return x < y ? 1 : x > y ? -1 : 0;
 }
 
+// Layer il's guess for the next micro-batch: the n_rest experts of f->rest, which it staged in
+// this one of n_tok tokens, the ones most of the batch's routes went to first, ties to the lower
+// id, and as many as a staging set holds with the slots the cache may lend it.
 static void prompt_guess(magma_fwd *f, uint32_t il, uint32_t n_rest, uint32_t n_tok) {
     const uint32_t n_stage = magma_experts_stage_slots(f->x, il);
     int32_t *g = f->guess + (size_t)il * n_stage;
@@ -4840,7 +4842,7 @@ static int prompt_admit(magma_fwd *f, magma_batch **b, uint32_t il, const prompt
     f->pt.read += r;
     f->pt.admit += r;
     f->pt.admitted += (uint32_t)n_admit;
-    prompt_guess(f, il, n_rest, n_tok);
+    if (!f->take) prompt_guess(f, il, n_rest, n_tok);  // the last group has no next one
     E->n_miss = magma_experts_stage_join(f->x, il, guess_set, f->rest, n_rest);
     // With every slot lent to the staging the cached pass still serves the experts held at 3 bits.
     magma_arg three[MAGMA_B3_POOLS];
@@ -4891,7 +4893,7 @@ static int prompt_stage_rounds(magma_fwd *f, magma_batch *b, uint32_t il, const 
         if (prompt_flush(f, b, err, err_len) || prompt_stage(f, b, il, rest + done, k, 0, &set, err, err_len)) return -1;
         f->stage_busy = k > n_stage ? STAGE_BOTH : 1u << set;
         done += k;
-        if (prompt_routed(f, b, il, u->n_tok, in, p_arg(f, f->p.eu), &u->eids, magma_experts_stage_table(f->x, set),
+        if (prompt_routed(f, b, il, u->n_tok, in, p_arg(f, f->p.eu), magma_experts_stage_table(f->x, set),
                           magma_experts_pool_slots(f->x, il), u->ed, err, err_len))
             return -1;
     }
@@ -4970,12 +4972,13 @@ static int prompt_group_rounds(magma_fwd *f, magma_batch *b, uint32_t il, const 
         const magma_arg table = magma_experts_stage_table(f->x, set);
         const uint32_t n_slot = magma_experts_pool_slots(f->x, il);
         if (w) {
-            if (prompt_routed(f, b, il, w->n_tok, u[0].r.h, w->xr, NULL, table, n_slot, w->y, err, err_len)) return -1;
+            if (prompt_routed(f, b, il, w->n_tok, u[0].r.h, w->xr, table, n_slot, w->y, err, err_len)) return -1;
             continue;
         }
         for (uint32_t j = 0; j < n_units; j++)
             if (moe_in_f16(f, b, il, u[j].n_tok, u[j].r.h, eu, err, err_len) ||
-                prompt_routed(f, b, il, u[j].n_tok, u[j].r.h, eu, &u[j].eids, table, n_slot, u[j].ed, err, err_len))
+                prompt_map(f, b, u[j].n_tok, u[j].eids, err, err_len) ||
+                prompt_routed(f, b, il, u[j].n_tok, u[j].r.h, eu, table, n_slot, u[j].ed, err, err_len))
                 return -1;
     }
     return 0;
@@ -5043,15 +5046,15 @@ static int moe_shared(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_un
 // Micro-batch v's MoE block at layer il up to the experts still to read, whose experts E holds
 // (prompt_experts_of), in [n_tok][n_embd]: the cached experts' products, with the ones the layer's
 // guess holds in a staging set, through one slot table, into v's ed, then the shared expert's into
-// its sd.
+// its sd. Their grouping by expert is left for the staging rounds.
 static int moe_cached(magma_fwd *f, magma_batch *b, uint32_t il, const prompt_unit *v, magma_arg in,
                       const layer_experts *E, char *err, size_t err_len) {
     const magma_arg eu = p_arg(f, f->p.eu);
     // A class that lent all its slots to the staging sets caches no expert, so with no guessed one
     // in a set n_slot stays 0: the staging rounds write every row and the cached pass has none.
-    return moe_in_f16(f, b, il, v->n_tok, in, eu, err, err_len) ||
-                   (E->n_slot && prompt_routed(f, b, il, v->n_tok, in, eu, &v->eids, E->table, E->n_slot, v->ed, err,
-                                               err_len)) ||
+    return moe_in_f16(f, b, il, v->n_tok, in, eu, err, err_len) || prompt_map(f, b, v->n_tok, v->eids, err, err_len) ||
+                   (E->n_slot &&
+                    prompt_routed(f, b, il, v->n_tok, in, eu, E->table, E->n_slot, v->ed, err, err_len)) ||
                    moe_shared(f, b, il, v, in, err, err_len)
                ? -1
                : 0;
@@ -5065,9 +5068,8 @@ static int moe_group_cached(magma_fwd *f, magma_batch *b, uint32_t il, const pro
     const uint64_t row = (uint64_t)MAGMA_FWD_UBATCH * hp->n_embd * sizeof(_Float16);
     for (uint32_t k = 0; k < n_units; k++)
         if (moe_in_f16(f, b, il, u[k].n_tok, u[k].r.h, arg_at(w->xr, k * row), err, err_len)) return -1;
-    if (magma_k_matmul_id_map(b, w->n_tok, hp->n_expert_used, hp->n_expert, u[0].eids, p_arg(f, f->p.mm_id), err,
-                              err_len) ||
-        (E->n_slot && prompt_routed(f, b, il, w->n_tok, u[0].r.h, w->xr, NULL, E->table, E->n_slot, w->y, err, err_len)))
+    if (prompt_map(f, b, w->n_tok, u[0].eids, err, err_len) ||
+        (E->n_slot && prompt_routed(f, b, il, w->n_tok, u[0].r.h, w->xr, E->table, E->n_slot, w->y, err, err_len)))
         return -1;
     for (uint32_t k = 0; k < n_units; k++)
         if (moe_shared(f, b, il, &u[k], u[k].r.h, err, err_len)) return -1;
@@ -5374,13 +5376,13 @@ static int prompt_host_rows(magma_fwd *f, magma_batch *b, uint32_t il, const pro
     return 0;
 }
 
+static int mtp_prompt(magma_fwd *f, magma_batch *b, uint32_t n_tok, uint32_t pos, char *err, size_t err_len);
+
 // A group of n_units micro-batches at u, tokens theirs from the first, their embedding rows in the
 // units' x (prompt_run): every layer, and with head the last token's output norm, logits and greedy
 // pick into io. The fetch of the next group's n_next tokens at next begins in prompt_host_rows. The
 // ids and the masks are written now, so the batch must end before another is encoded. With staging
 // slots *b_io is ended and replaced at each MoE layer (prompt_sync), NULL after a failed one.
-static int mtp_prompt(magma_fwd *f, magma_batch *b, uint32_t n_tok, uint32_t pos, char *err, size_t err_len);
-
 static int encode_prompt(magma_fwd *f, magma_batch **b_io, const uint32_t *tokens, const prompt_unit *u,
                          uint32_t n_units, const uint32_t *next, uint32_t n_next, int head, char *err,
                          size_t err_len) {
@@ -5773,10 +5775,7 @@ uint32_t magma_fwd_best(const magma_fwd *f) {
 
 // The kernel argument of MTP tensor t in mtp_w; f32_only as bind's.
 static int bind_mtp(const magma_fwd *f, const magma_tensor *t, int f32_only, magma_arg *a, char *err, size_t err_len) {
-    if (f32_only && t->type != MAGMA_T_F32) {
-        magma_errf(err, err_len, "%.*s: type %u, the kernels read f32", (int)t->name.len, t->name.ptr, t->type);
-        return -1;
-    }
+    if (f32_only && f32_check(t, err, err_len)) return -1;
     for (uint32_t i = 0; i < f->m->n_mtp; i++) {
         if (f->m->mtp_tensors[i] != t) continue;
         *a = (magma_arg){f->mtp_w, f->mtp_off[i]};
