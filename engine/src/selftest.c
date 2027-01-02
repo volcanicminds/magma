@@ -4806,6 +4806,18 @@ static int test_check(void) {
     return report(ok, "the short check's own reference opens") | failed;
 }
 
+// magma benchmark's text is the one of every version since 0.1.6, the command's first, byte for byte: a changed text
+// changes the drafts accepted, and with them the speed a report shows.
+static int test_benchmark_text(void) {
+    char err[256] = "";
+    size_t len = 0;
+    char *text = magma_file_read(magma_benchmark_text(), 1 << 20, &len, err, sizeof err);
+    const int ok = text && len == 30397 && magma_fnv64(text, len) == 0x5bb48899af4bda07ull;
+    if (!text) printf("%s\n", err);
+    free(text);
+    return report(ok, "magma benchmark's text is unchanged");
+}
+
 // magma benchmark's reading of a round and its report: the figures of a run's output as printed, one with
 // a line missing refused; a path's folders never in the report, a name of the Mac or its user withheld
 // wherever it sits in the file's name, and Markdown's own characters left out.
@@ -7459,6 +7471,7 @@ int magma_selftest(void) {
     failed |= test_settings();
     failed |= test_server_carry();
     failed |= test_check();
+    failed |= test_benchmark_text();
     failed |= test_benchmark();
     failed |= test_release();
     failed |= test_budget();

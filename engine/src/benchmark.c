@@ -29,11 +29,11 @@
 
 extern char **environ;
 
-// A prompt of code, the length of the README's 8K figures, and its reply. The text is one of the
-// kernels, which every install has: never the read-ahead's own text, which its matrices were fitted on.
+// A prompt of code, the length of the README's 8K figures, and its reply. Its text, magma_benchmark_text, is a file
+// of its own that never changes, or the reports of two versions would not compare; and never the read-ahead's own
+// text, which its matrices were fitted on.
 #define PROMPT_TOKENS 7936
 #define REPLY_TOKENS 256
-#define TEXT_FILE "ggml.metal"
 
 static int fail(const char *err) {
     fflush(stdout);
@@ -331,9 +331,8 @@ static int step(char *argv[], magma_bytes *b, char *err, size_t err_len) {
 
 // The prompt's ids: the first PROMPT_TOKENS of the text's into path.
 static int write_prompt(const char *gguf, const char *path, magma_bytes *b, char *err, size_t err_len) {
-    char text[PATH_MAX];
-    snprintf(text, sizeof text, "%s/" TEXT_FILE, magma_kernel_dir());
-    char *argv[] = {NULL, (char *)magma_cmds[MAGMA_CMD_TOKENIZE].name, (char *)gguf, text, (char *)path, NULL};
+    const char *text = magma_benchmark_text();
+    char *argv[] = {NULL, (char *)magma_cmds[MAGMA_CMD_TOKENIZE].name, (char *)gguf, (char *)text, (char *)path, NULL};
     if (step(argv, b, err, err_len) != 0) return -1;
     size_t len, at = 0;
     char *ids = magma_file_read(path, 16 << 20, &len, err, err_len);

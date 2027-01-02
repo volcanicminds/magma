@@ -23,6 +23,10 @@ const char *magma_kernel_dir(void);
 // "../share/magma/text/ahead.txt" in an install. Never NULL.
 const char *magma_ahead_text(void);
 
+// The text whose start magma benchmark reads as its prompt, beside the kernels: "../text/benchmark.txt" in a build
+// tree, "../share/magma/text/benchmark.txt" in an install. Never NULL.
+const char *magma_benchmark_text(void);
+
 // The folder of the short check's references (check.h), beside the kernels: "../text/check" in a build tree,
 // "../share/magma/text/check" in an install. Never NULL.
 const char *magma_check_dir(void);

@@ -2,7 +2,7 @@
 
 Parts of the engine are taken or ported from llama.cpp and ggml (https://github.com/ggml-org/llama.cpp), checked out at commit d7b2896 unless a file names another. Each file below says which upstream files it comes from; the licence that covers them follows in full.
 
-- `engine/kernels/ggml.metal`, `engine/kernels/ggml_fa.metal`, `engine/kernels/ggml_fa_mat.metal`, `engine/kernels/ggml_mm.metal`: Metal kernels from `ggml/src/ggml-metal/kernels/`, function bodies unchanged.
+- `engine/kernels/ggml.metal`, `engine/kernels/ggml_fa.metal`, `engine/kernels/ggml_fa_mat.metal`, `engine/kernels/ggml_mm.metal`: Metal kernels from `ggml/src/ggml-metal/kernels/`, function bodies unchanged. `engine/text/benchmark.txt` is the start of an older copy of the first.
 - `engine/kernels/iq_tables.h`: the IQ grids and sign tables of `ggml/src/ggml-common.h`.
 - `engine/kernels/kargs.h`: kernel argument layouts and launch constants from `ggml/src/ggml-metal/ggml-metal-impl.h`.
 - `engine/src/quant.c`: dequantization ported from `ggml/src/ggml-quants.c` and `ggml/src/ggml-cpu/arch/arm/quants.c`.

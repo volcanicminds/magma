@@ -1,0 +1,782 @@
+// llama.cpp's Metal matrix-vector kernels for the weight types of Ornith and Qwen4 (the eight of
+// Ornith, then BF16, IQ3_S experts and IQ4_XS, then Q4_0 of their MTP layers,
+// Q4_K's gathered products for GSQ-RCO's MTP layer and Q2_K for QUASAR's experts), the gathered
+// expert product built on them, the
+// IQ3_S row decoder and the gated delta rule of the DeltaNet layers. Copied from llama.cpp at
+// commit d7b28968306207fd176e7ff10796ccb6be607865, function bodies unchanged:
+//   ggml/src/ggml-common.h                      block layouts (lines 222-226, 280-283, 355-449, 482-487)
+//   ggml/src/ggml-metal/kernels/common.h        FOR_UNROLL, N_SIMDWIDTH, the bfloat matrix types,
+//       kvalues_iq4nl_f (lines 21-23, 36-37, 40-42)
+//   ggml/src/ggml-metal/kernels/dequantize.h    dequantize_iq3_s (lines 725-748)
+//   ggml/src/ggml-metal/kernels/mul_mv.metal    helper_mv_reduce_and_write, the FC constants,
+//       kernel_mul_mv_t_t_4 (f32, bf16), q8_0, q4_K, q5_K, q6_K, iq2_xs, iq3_xxs, iq3_s, iq4_xs,
+//       mmv_fn and kernel_mul_mv_id (lines 218-265, 1478-1553, 2023-2139, 2143, 2484-2850,
+//       2978-3395, 3897-4005, 4220-4384); q4_0's block_q_n_dot_y, mul_vec_q_n_f32_impl and
+//       kernel_mul_mv_q4_0_f32 (lines 130-153, 267-352, 1430-1440, 4363); q2_K (lines 2214-2317,
+//       4370; its block, ggml-common.h lines 326-336)
+//   ggml/src/ggml-metal/kernels/gated_delta_net.metal   the FC constants and the kernel_gated_delta_net
+//       variant compiled upstream, for NSG 4 only (lines 3-8, 11-217, 221)
+// Changes: the blocks use half for ggml_half, and q2_K, q4_K and q5_K name d and dmin directly instead of
+// through a union with dm (same layout, sizes asserted below); the bfloat types and the bf16
+// instantiation are compiled unconditionally (upstream under GGML_METAL_HAS_BF16, which it sets on
+// Apple6 or Metal3 and later, so on the M1 Pro); only the instantiations this engine
+// uses are kept; the three typedefs mul_mv_t_t_4, mul_mv_disp_fn_t and kernel_mul_mv_id_t are
+// taken from kept instantiations (upstream takes them from f16 and plain f32 ones, not carried);
+// kernel_mul_mv_id takes the expert cache's slot table (src/experts.h) after ids, reads each expert
+// id's slot from it and writes zeros for an id or slot out of range (upstream: for an id of -1); its
+// body is mul_mv_id_impl, shared with this engine's kernel_mul_mv_id_pair (two products in one
+// launch); kernel_mul_mv_iq2_xs_f32_impl applies the signs 4 bytes at a time from a byte mask per
+// sign index, 1 KB of threadgroup memory in place of ksigns_iq2xs's copy (as
+// upstream's CUDA vec_dot_iq2_xs_q8_1 does); kernel_gated_delta_net_impl takes its lanes per state
+// row (upstream's constant 8) as a template parameter, instantiated with 8 and with 4 for a prompt's
+// batch; the IQ matrix-vector kernels can split a short row's blocks among lane
+// groups (FC_mul_mv_split, FC_mul_mv_nrep) and store their sums through
+// helper_mv_iq_reduce_and_write, a transposed butterfly where the row is split;
+// kernel_mul_mv_q5_K_f32_impl adds each weight's fifth bit to its code before the product, one sum
+// a code group where upstream keeps a second sum of the inputs whose bit is set;
+// kernel_mul_mv_q6_K_f32 is the 1-vector instance of kernel_mul_mv_q6_K_f32_nt, upstream's body
+// split into helpers that this engine's Q6_K kernels share, each run's 4 codes taken from one 32-bit
+// word and the sums written as fma chains;
+// the experts' low-bit types have their gathered kernels in iq_rows.metal, only Q4_0's and Q4_K's
+// are instantiated here.
+// Every other line of this file
+// occurs in the upstream sources.
+// Host side: the constants FC_mul_mv_* are set per pipeline and the grid is llama.cpp's
+// (src/kernels.c).
+//
+// MIT License
+//
+// Copyright (c) 2023-2026 The ggml authors
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+#include <metal_stdlib>
+using namespace metal;
+
+#define FOR_UNROLL(x) _Pragma("clang loop unroll(full)") for (x)
+
+#define N_SIMDWIDTH 32 // assuming SIMD group size is 32
+
+#define QK_K 256
+#define K_SCALE_SIZE 12
+#define QK8_0 32
+
+typedef struct {
+    half d;            // delta
+    int8_t qs[QK8_0];  // quants
+} block_q8_0;
+
+#define QK4_0 32
+typedef struct {
+    half d;                // delta
+    uint8_t qs[QK4_0 / 2]; // nibbles / quants
+} block_q4_0;
+
+typedef struct {
+    uint8_t scales[QK_K/16]; // scales and mins, quantized with 4 bits
+    uint8_t qs[QK_K/4];      // quants
+    half d;                  // super-block scale for quantized scales
+    half dmin;               // super-block scale for quantized mins
+} block_q2_K;
+
+typedef struct {
+    half d;                       // super-block scale for quantized scales
+    half dmin;                    // super-block scale for quantized mins
+    uint8_t scales[K_SCALE_SIZE]; // scales and mins, quantized with 6 bits
+    uint8_t qs[QK_K/2];           // 4--bit quants
+} block_q4_K;
+
+typedef struct {
+    half d;                       // super-block scale for quantized scales
+    half dmin;                    // super-block scale for quantized mins
+    uint8_t scales[K_SCALE_SIZE]; // scales and mins, quantized with 6 bits
+    uint8_t qh[QK_K/8];           // quants, high bit
+    uint8_t qs[QK_K/2];           // quants, low 4 bits
+} block_q5_K;
+
+typedef struct {
+    uint8_t ql[QK_K/2];      // quants, lower 4 bits
+    uint8_t qh[QK_K/4];      // quants, upper 2 bits
+    int8_t  scales[QK_K/16]; // scales, quantized with 8 bits
+    half d;                  // super-block scale
+} block_q6_K;
+
+typedef struct {
+    half d;
+    uint16_t qs[QK_K/8];
+    uint8_t  scales[QK_K/32];
+} block_iq2_xs;
+
+typedef struct {
+    half d;
+    uint8_t qs[3*QK_K/8];
+} block_iq3_xxs;
+
+#define IQ3S_N_SCALE QK_K/64
+typedef struct {
+    half d;
+    uint8_t qs[QK_K/4];
+    uint8_t qh[QK_K/32];
+    uint8_t signs[QK_K/8];
+    uint8_t scales[IQ3S_N_SCALE];
+} block_iq3_s;
+
+typedef struct {
+    half d;
+    uint16_t scales_h;
+    uint8_t  scales_l[QK_K/64];
+    uint8_t  qs[QK_K/2];
+} block_iq4_xs;
+
+typedef matrix<bfloat, 4, 4> bfloat4x4;
+typedef matrix<bfloat, 2, 4> bfloat2x4;
+
+constexpr constant static float kvalues_iq4nl_f[16] = {
+    -127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f, 1.f, 13.f, 25.f, 38.f, 53.f, 69.f, 89.f, 113.f
+};
+
+static_assert(sizeof(block_q8_0) == 34, "wrong q8_0 block size");
+static_assert(sizeof(block_q4_0) == 18, "wrong q4_0 block size");
+static_assert(sizeof(block_q2_K) == 84, "wrong q2_K block size");
+static_assert(sizeof(block_q4_K) == 144, "wrong q4_K block size");
+static_assert(sizeof(block_q5_K) == 176, "wrong q5_K block size");
+static_assert(sizeof(block_q6_K) == 210, "wrong q6_K block size");
+static_assert(sizeof(block_iq2_xs) == 74, "wrong iq2_xs block size");
+static_assert(sizeof(block_iq3_xxs) == 98, "wrong iq3_xxs block size");
+static_assert(sizeof(block_iq3_s) == 110, "wrong iq3_s block size");
+static_assert(sizeof(block_iq4_xs) == 136, "wrong iq4_xs block size");
+
+static inline float dot(float x, float y) {
+    return x*y;
+}
+
+template <typename type4x4>
+void dequantize_iq3_s(device const block_iq3_s * xb, short il, thread type4x4 & reg) {
+    // il is 0...15 for QK_K = 256 => index of block of 32 is il/2
+    const float d = xb->d;
+    const int ib32 = il/2;
+    il = il%2;
+    // il = 0 or 1. il = 0 processes the first 16 quants in a block of 32, il = 1 the second 16
+    device const uint8_t * qs = xb->qs + 8*ib32;
+    device const uint8_t * signs = xb->signs + 4*ib32 + 2*il;
+    const uint8_t qh = xb->qh[ib32] >> 4*il;
+    const float dl = d * (1 + 2*((xb->scales[ib32/2] >> 4*(ib32%2)) & 0xf));
+    constant uint8_t * grid1 = (constant uint8_t *)(iq3s_grid + (qs[4*il+0] | ((qh << 8) & 256)));
+    constant uint8_t * grid2 = (constant uint8_t *)(iq3s_grid + (qs[4*il+1] | ((qh << 7) & 256)));
+    for (int i = 0; i < 4; ++i) {
+        reg[0][i] = dl * grid1[i] * select(1, -1, signs[0] & kmask_iq2xs[i+0]);
+        reg[1][i] = dl * grid2[i] * select(1, -1, signs[0] & kmask_iq2xs[i+4]);
+    }
+    grid1 = (constant uint8_t *)(iq3s_grid + (qs[4*il+2] | ((qh << 6) & 256)));
+    grid2 = (constant uint8_t *)(iq3s_grid + (qs[4*il+3] | ((qh << 5) & 256)));
+    for (int i = 0; i < 4; ++i) {
+        reg[2][i] = dl * grid1[i] * select(1, -1, signs[1] & kmask_iq2xs[i+0]);
+        reg[3][i] = dl * grid2[i] * select(1, -1, signs[1] & kmask_iq2xs[i+4]);
+    }
+}
+
+template<short NR0>
+static inline void helper_mv_reduce_and_write(
+        device float * dst_f32,
+        float sumf[NR0],
+        const int r0,
+        const int ne01,
+        ushort tiisg,
+        ushort sgitg,
+        threadgroup char * shmem) {
+    constexpr short NW = N_SIMDWIDTH;
+
+    threadgroup float * shmem_f32[NR0];
+
+    for (short row = 0; row < NR0; ++row) {
+        shmem_f32[row] = (threadgroup float *) shmem + NW*row;
+
+        if (sgitg == 0) {
+            shmem_f32[row][tiisg] = 0.0f;
+        }
+
+        sumf[row] = simd_sum(sumf[row]);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            shmem_f32[row][sgitg] = sumf[row];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short row = 0; row < NR0 && r0 + row < ne01; ++row) {
+        float tot = simd_sum(shmem_f32[row][tiisg]);
+
+        if (tiisg == 0 && sgitg == 0) {
+            dst_f32[r0 + row] = tot;
+        }
+    }
+}
+
+constant short FC_mul_mv_nsg   [[function_constant(FC_MUL_MV + 0)]];
+constant short FC_mul_mv_nxpsg [[function_constant(FC_MUL_MV + 1)]];
+constant short FC_mul_mv_ne12  [[function_constant(FC_MUL_MV + 2)]];
+constant short FC_mul_mv_r2    [[function_constant(FC_MUL_MV + 3)]];
+constant short FC_mul_mv_r3    [[function_constant(FC_MUL_MV + 4)]];
+constant bool  FC_mul_mv_split [[function_constant(FC_MUL_MV + 5)]];
+// The IQ kernels' lane groups when the row is split: nrep groups of 32/nrep lanes, each group taking
+// nr0/nrep of the simdgroup's rows. A function constant rather than a value from the row length, so
+// a lane's row loop has a fixed count and its row sums stay in registers instead of an array indexed
+// at run time.
+constant short FC_mul_mv_nrep  [[function_constant(FC_MUL_MV + 6)]];
+
+// The IQ kernels' row sums, reduced and stored. Each lane holds nrl sums, those of its lane group's
+// rows, and the group's ntx lanes reduce them in one transposed butterfly: at each offset from ntx/2
+// down, a lane keeps half of its sums, adds its partner's for that half and sends it the other half,
+// so the sums a lane holds halve at each exchange until one is left, which the smaller offsets reduce
+// as a plain butterfly. That is nrl - 1 + log2(ntx/nrl) shuffles, where a simd_sum per row takes 5
+// for each of the simdgroup's rows. The sums added in pairs are those of a butterfly from offset
+// ntx/2 down to 1. ntx and nrl are powers of 2 with nrl at most ntx; a lane's row within its group is
+// the sum of the halves' sizes at the offsets where its bit is set, and the lanes whose bits under
+// ntx/nrl are 0 store it. first_row is the lane group's first row. A whole row (ntx 32) keeps a
+// simd_sum per row: measured, the butterfly's selects cost more there than its fewer shuffles save.
+template<short nr0>
+static inline void helper_mv_iq_reduce_and_write(
+        device float * dst_f32,
+        thread float * sumf,
+        const short nrl,
+        const short ntx,
+        const int first_row,
+        const int ne0,
+        const float scale,
+        ushort tiisg) {
+    if (ntx == 32) {
+        for (short row = 0; row < nr0 && first_row + row < ne0; ++row) {
+            const float sum_all = simd_sum(sumf[row]);
+            if (tiisg == 0) {
+                dst_f32[first_row + row] = sum_all * scale;
+            }
+        }
+        return;
+    }
+    short n   = nrl;
+    short row = 0;
+    for (short off = ntx/2; off >= 1; off /= 2) {
+        if (n > 1) {
+            const bool  hi = tiisg & off;
+            const short h  = n/2;
+            for (short k = 0; k < nr0/2; ++k) {
+                if (k < h) {
+                    const float keep = hi ? sumf[k + h] : sumf[k];
+                    const float send = hi ? sumf[k] : sumf[k + h];
+                    sumf[k] = keep + simd_shuffle_xor(send, off);
+                }
+            }
+            row += hi ? h : 0;
+            n = h;
+        } else {
+            sumf[0] += simd_shuffle_xor(sumf[0], off);
+        }
+    }
+    if ((tiisg & (ntx/nrl - 1)) == 0 && first_row + row < ne0) {
+        dst_f32[first_row + row] = sumf[0] * scale;
+    }
+}
+
+template<short NR0, typename args_t>
+void kernel_mul_mv_q8_0_f32_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NQ = 8;
+
+    const int nb = args.ne00/QK8_0;
+
+    const int r0 = tgpig.x*NR0;
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+
+    const uint i12 = im%FC_mul_mv_ne12;
+    const uint i13 = im/FC_mul_mv_ne12;
+
+  //const uint64_t offset0 = r0*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+    const uint64_t offset1 = r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
+
+  //device const block_q8_0 * x = (device const block_q8_0 *) (src0 + offset0);
+    device const float      * y = (device const float      *) (src1 + offset1);
+
+    // pointers to src0 rows
+    device const block_q8_0 * ax[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const uint64_t offset0 = (r0 + row)*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+
+        ax[row] = (device const block_q8_0 *) ((device char *) src0 + offset0);
+    }
+
+    float sumf[NR0] = { 0.f };
+
+    const short ix = tiisg/(NW/NQ);
+    const short il = tiisg%(NW/NQ);
+
+    const int ib0 = sgitg*NQ + ix;
+
+    float yl[NQ];
+
+    device const float * yb = y + ib0*QK8_0 + il*NQ;
+
+    // each thread in a SIMD group deals with NQ quants at a time
+    for (int ib = ib0; ib < nb; ib += NSG*NQ) {
+        for (short i = 0; i < NQ; ++i) {
+            yl[i] = yb[i];
+        }
+
+        for (short row = 0; row < NR0; row++) {
+            device const int8_t * qs = ax[row][ib].qs + il*NQ;
+
+            float sumq = 0.f;
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                sumq += qs[i] * yl[i];
+            }
+
+            sumf[row] += sumq*ax[row][ib].d;
+        }
+
+        yb += NSG*NQ*QK8_0;
+    }
+
+    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+
+    helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
+}
+
+[[host_name("kernel_mul_mv_q8_0_f32")]]
+kernel void kernel_mul_mv_q8_0_f32(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mv_q8_0_f32_impl<N_R0_Q8_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+}
+
+// Rows of at most 8 blocks (256 values), which the kernel above runs with one simdgroup per
+// threadgroup: here each simdgroup takes its own NR0 rows, r0, r0 + rs, ..., r0 + (NR0 - 1)*rs, of
+// vector r1 and computes them as that one simdgroup does, so a threadgroup can hold FC_mul_mv_nsg
+// simdgroups instead of one and needs no threadgroup memory or barrier. The sum of a row, in
+// every lane's tot, is the simd_sum the kernel above adds to zeros, the same value, whatever rows
+// share the simdgroup.
+template<short NR0>
+inline void kernel_mul_mv_q8_0_sg_rows(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        int r0,
+        int rs,
+        int r1,
+        int im,
+        ushort tiisg,
+        thread float * tot) {
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NQ = 8;
+
+    const int nb = args.ne00/QK8_0;
+
+    const uint i12 = im%FC_mul_mv_ne12;
+    const uint i13 = im/FC_mul_mv_ne12;
+
+    const uint64_t offset1 = r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
+
+    device const float * y = (device const float *) (src1 + offset1);
+
+    device const block_q8_0 * ax[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const uint64_t offset0 = (uint64_t)(r0 + row*rs)*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+
+        ax[row] = (device const block_q8_0 *) ((device char *) src0 + offset0);
+    }
+
+    float sumf[NR0] = { 0.f };
+
+    const short ix = tiisg/(NW/NQ);
+    const short il = tiisg%(NW/NQ);
+
+    float yl[NQ];
+
+    device const float * yb = y + ix*QK8_0 + il*NQ;
+
+    for (int ib = ix; ib < nb; ib += NQ) {
+        for (short i = 0; i < NQ; ++i) {
+            yl[i] = yb[i];
+        }
+
+        for (short row = 0; row < NR0; row++) {
+            device const int8_t * qs = ax[row][ib].qs + il*NQ;
+
+            float sumq = 0.f;
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                sumq += qs[i] * yl[i];
+            }
+
+            sumf[row] += sumq*ax[row][ib].d;
+        }
+
+        yb += NQ*QK8_0;
+    }
+
+    for (short row = 0; row < NR0; ++row) {
+        tot[row] = simd_sum(sumf[row]);
+    }
+}
+
+// The rows above NR0 at a time, consecutive; the host launches it only when the rows fill whole
+// threadgroups.
+template<short NR0>
+void kernel_mul_mv_q8_0_sg_f32_impl(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const int r0 = (tgpig.x*FC_mul_mv_nsg + sgitg)*NR0;
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+
+    float tot[NR0];
+    kernel_mul_mv_q8_0_sg_rows<NR0>(args, src0, src1, r0, 1, r1, im, tiisg, tot);
+
+    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+
+    if (tiisg == 0) {
+        for (short row = 0; row < NR0; ++row) {
+            dst_f32[r0 + row] = tot[row];
+        }
+    }
+}
+
+[[host_name("kernel_mul_mv_q8_0_sg_f32")]]
+kernel void kernel_mul_mv_q8_0_sg_f32(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mv_q8_0_sg_f32_impl<N_R0_Q8_0>(args, src0, src1, dst, tgpig, tiisg, sgitg);
+}
+
+// Four rows a simdgroup: MV_SHAPES' launch of Qwen4's 256-value hyper-connection products (kernels.c)
+[[host_name("kernel_mul_mv_q8_0_sg_r4_f32")]]
+kernel void kernel_mul_mv_q8_0_sg_r4_f32(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mv_q8_0_sg_f32_impl<4>(args, src0, src1, dst, tgpig, tiisg, sgitg);
+}
+
+// function for calculate inner product between half a q4_0 block and 16 floats (yl), sumy is SUM(yl[i])
+// il indicates where the q4 quants begin (0 or QK4_0/4)
+// we assume that the yl's have been multiplied with the appropriate scale factor
+// that corresponds to the missing bit shifts (1, 1/16, 1/256, 1/4096)
+inline float block_q_n_dot_y(device const block_q4_0 * qb_curr, float sumy, thread float * yl, int il) {
+    float d = qb_curr->d;
+
+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    device const uint16_t * qs = ((device const uint16_t *) qb_curr + 1 + il/2);
+
+    for (int i = 0; i < 8; i += 2) {
+        acc[0] += yl[i + 0] * (qs[i / 2] & 0x000F);
+        acc[1] += yl[i + 1] * (qs[i / 2] & 0x0F00);
+        acc[2] += yl[i + 8] * (qs[i / 2] & 0x00F0);
+        acc[3] += yl[i + 9] * (qs[i / 2] & 0xF000);
+    }
+
+    return d * (sumy * -8.f + acc[0] + acc[1] + acc[2] + acc[3]);
+}
+
+template<typename block_q_type, short NR0, typename args_t>
+void mul_vec_q_n_f32_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NQ = 16;
+
+    const int nb = args.ne00/QK4_0;
+
+    const int r0 = (tgpig.x*NSG + sgitg)*NR0;
+  //const int r0 =  tgpig.x*NR0;
+    const int r1 =  tgpig.y;
+    const int im =  tgpig.z;
+
+    const uint i12 = im%FC_mul_mv_ne12;
+    const uint i13 = im/FC_mul_mv_ne12;
+
+  //const uint64_t offset0 = r0*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+    const uint64_t offset1 = r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
+
+  //device const block_q_type * x = (device const block_q_type *) (src0 + offset0);
+    device const float        * y = (device const float        *) (src1 + offset1);
+
+    // pointers to src0 rows
+    device const block_q_type * ax[NR0];
+    FOR_UNROLL (int row = 0; row < NR0; ++row) {
+        const uint64_t offset0 = (r0 + row)*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+
+        ax[row] = (device const block_q_type *) ((device char *) src0 + offset0);
+    }
+
+    float sumf[NR0] = {0.f};
+
+    const short ix = (tiisg/(NW/NQ));
+    const short il = (tiisg%(NW/NQ))*8;
+
+    //const int ib0 = sgitg*NQ + ix;
+    const int ib0 = ix;
+
+    float yl[16]; // src1 vector cache
+
+    //device const float * yb = y + ix*QK4_0 + il;
+    device const float * yb = y + ib0*QK4_0 + il;
+
+    // each thread in a SIMD group deals with half a block.
+    //for (int ib = ib0; ib < nb; ib += NSG*NQ) {
+    for (int ib = ib0; ib < nb; ib += NQ) {
+        float sumy[2] = { 0.f, 0.f };
+
+        FOR_UNROLL (short i = 0; i < 8; i += 2) {
+            sumy[0]  += yb[i +  0] + yb[i +  1];
+            yl[i + 0] = yb[i +  0];
+            yl[i + 1] = yb[i +  1]/256.f;
+
+            sumy[1]  += yb[i + 16] + yb[i + 17];
+            yl[i + 8] = yb[i + 16]/16.f;
+            yl[i + 9] = yb[i + 17]/4096.f;
+        }
+
+        FOR_UNROLL (short row = 0; row < NR0; row++) {
+            sumf[row] += block_q_n_dot_y(ax[row] + ib, sumy[0] + sumy[1], yl, il);
+        }
+
+        yb += QK4_0 * 16;
+        //yb += NSG*NQ*QK4_0;
+    }
+
+    device float * dst_f32 = (device float *) dst + im*args.ne0*args.ne1 + r1*args.ne0;
+
+    //helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
+
+    for (int row = 0; row < NR0; ++row) {
+        const float tot = simd_sum(sumf[row]);
+
+        if (tiisg == 0 && r0 + row < args.ne01) {
+            dst_f32[r0 + row] = tot;
+        }
+    }
+}
+
+[[host_name("kernel_mul_mv_q4_0_f32")]]
+kernel void kernel_mul_mv_q4_0_f32(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    mul_vec_q_n_f32_impl<block_q4_0, N_R0_Q4_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+}
+
+// helper_mv_reduce_and_write for NT vectors with one barrier in all. Each row's sums take that
+// helper's operations: simd_sum in each simdgroup, then simd_sum over 32 lanes holding the nsg
+// simdgroup sums and zeros; here the zeros come from the lane test instead of a cleared slot, and
+// only simdgroup 0, the one that writes, takes the second sum. Vector t's NR0 rows sit in
+// threadgroup memory from t * NW * NR0 floats, its results at dst_f32 + t * ne0.
+template<short NR0, short NT>
+static inline void helper_mv_reduce_and_write_nt(
+        device float * dst_f32,
+        float sumf[NT][NR0],
+        const int r0,
+        const int ne01,
+        const int ne0,
+        const short nsg,
+        ushort tiisg,
+        ushort sgitg,
+        threadgroup char * shmem) {
+    constexpr short NW = N_SIMDWIDTH;
+
+    threadgroup float * shmem_f32 = (threadgroup float *) shmem;
+
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            const float s = simd_sum(sumf[t][row]);
+            if (tiisg == 0) {
+                shmem_f32[(t*NR0 + row)*NW + sgitg] = s;
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg != 0) {
+        return;
+    }
+
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        for (short row = 0; row < NR0 && r0 + row < ne01; ++row) {
+            const float tot = simd_sum(tiisg < nsg ? shmem_f32[(t*NR0 + row)*NW + tiisg] : 0.0f);
+
+            if (tiisg == 0) {
+                dst_f32[(uint64_t)t*ne0 + r0 + row] = tot;
+            }
+        }
+    }
+}
+
+// The two Q8_0 kernels above for NT vectors in one launch: each block's quants and
+// scale are read once and multiplied into every vector, and each vector's sums run through the
+// same operations in the same order as in the 1-vector kernel. A row's sums depend on the
+// simdgroup count and the lane layout but not on NR0, so NR0 can exceed the 1-vector kernel's to
+// spread each vector load over more rows; the compiler may still contract a variant its own way
+// (see the Q4_K and Q5_K ones), so each holds only while magma kernels finds it bit for bit. Rows
+// past the matrix read its last row and write nothing. Launched with grid y 1; vector t at t * nb11, its
+// result at t * ne0, and with SG 0 its reduction in threadgroup memory of its own, NW * NR0 floats
+// from t * NW * NR0.
+template<short NR0, short NT, bool SG>
+void kernel_mul_mv_q8_0_f32_nt_impl(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NQ = 8;
+
+    const int nb = args.ne00/QK8_0;
+
+    const int r0 = SG ? (tgpig.x*NSG + sgitg)*NR0 : tgpig.x*NR0;
+
+    device const block_q8_0 * ax[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        ax[row] = (device const block_q8_0 *) (src0 + (uint64_t)min(r0 + row, args.ne01 - 1)*args.nb01);
+    }
+
+    float sumf[NT][NR0];
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            sumf[t][row] = 0.f;
+        }
+    }
+
+    const short ix = tiisg/(NW/NQ);
+    const short il = tiisg%(NW/NQ);
+
+    const int ib0 = SG ? ix : sgitg*NQ + ix;
+    const int step = SG ? NQ : NSG*NQ;
+
+    device const float * yb = (device const float *) src1 + ib0*QK8_0 + il*NQ;
+    const uint64_t ystride = args.nb11/sizeof(float);
+
+    for (int ib = ib0; ib < nb; ib += step) {
+        float q[NR0][NQ];  // int8 to float is exact, as in the 1-vector kernel's qs[i] * yl[i]
+        float d[NR0];
+        FOR_UNROLL (short row = 0; row < NR0; row++) {
+            device const int8_t * qs = ax[row][ib].qs + il*NQ;
+            d[row] = ax[row][ib].d;
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                q[row][i] = qs[i];
+            }
+        }
+
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            float yl[NQ];
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                yl[i] = yb[t*ystride + i];
+            }
+
+            FOR_UNROLL (short row = 0; row < NR0; row++) {
+                float sumq = 0.f;
+                FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                    sumq += q[row][i] * yl[i];
+                }
+
+                sumf[t][row] += sumq*d[row];
+            }
+        }
+
+        yb += step*QK8_0;
+    }
+
+    if (SG) {
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            device float * dst_f32 = (device float *) dst + (uint64_t)t*args.ne0;
+            for (short row = 0; row < NR0; ++row) {
+                const float tot = simd_sum(sumf[t][row]);
+                if (tiisg == 0 && r0 + row < args.ne01) {
+                    dst_f32[r0 + row] = tot;
+                }
+            }
+        }
+    } else {
+        helper_mv_reduce_and_write_nt<NR0, NT>((device float *) dst, sumf, r0, args.ne01, args.ne0, NSG, tiisg, sgitg,
+                                               shmem);
+    }
+}
+
+template<short NR0, short NT, bool SG>
+kernel void kernel_mul_mv_q8_0_f32_nt(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mv_q8_0_f32_nt_impl<NR0, NT, SG>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+}
