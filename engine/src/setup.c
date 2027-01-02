@@ -577,6 +577,7 @@ static int drafter(setup *s) {
     }
     if (!published) k++;
     unsigned own = MAGMA_OWN_DRAFTER;
+    int converted = 0;
     if (k == 2) {
         rc = 0;
         goto done;
@@ -603,6 +604,7 @@ static int drafter(setup *s) {
                 fail(s);
                 goto done;
             }
+            converted = 1;
         } else {
             memcpy(path, given, sizeof path);
             own = 0;
@@ -610,6 +612,7 @@ static int drafter(setup *s) {
     }
     if (magma_dflash_fits(path, &model, s->err, sizeof s->err) != 0) {
         fail(s);
+        if (converted) unlink(path);  // else the next folder given would find it done
         goto done;
     }
     snprintf(e->drafter, sizeof e->drafter, "%s", path);
