@@ -8,18 +8,20 @@
 uint32_t magma_draft_ngram(const uint32_t *hist, uint32_t n_hist, uint32_t n_max, uint32_t n_min, uint32_t max_draft,
                          uint32_t *out) {
     if (n_min == 0) return 0;
-    for (uint32_t n = n_max; n >= n_min; n--) {
-        if (n_hist <= n) continue;  // an earlier occurrence ends at n at the earliest and before n_hist
-        const uint32_t *gram = hist + n_hist - n;
-        // The latest earlier end j first; a linear scan, about 60,000 comparisons a step at 30K.
-        for (uint32_t j = n_hist - 1; j >= n; j--) {
-            if (memcmp(hist + j - n, gram, n * sizeof *hist) != 0) continue;
-            const uint32_t len = n_hist - j < max_draft ? n_hist - j : max_draft;
-            memcpy(out, hist + j, len * sizeof *out);
-            return len;
-        }
+    // One scan from the latest earlier end j back: each place's common suffix with hist, as far as it
+    // matters, and the first place met with the longest one. A suffix is at most j tokens long.
+    uint32_t best = 0, at = 0;
+    for (uint32_t j = n_hist ? n_hist - 1 : 0; j > best && best < n_max; j--) {
+        uint32_t n = 0;
+        while (n < n_max && n < j && hist[j - 1 - n] == hist[n_hist - 1 - n]) n++;
+        if (n < n_min || n <= best) continue;
+        best = n;
+        at = j;
     }
-    return 0;
+    if (best == 0) return 0;
+    const uint32_t len = n_hist - at < max_draft ? n_hist - at : max_draft;
+    memcpy(out, hist + at, len * sizeof *out);
+    return len;
 }
 
 int magma_draft_text_set(magma_draft_text *t, uint32_t n_vocab, const uint32_t *head, uint32_t n, uint32_t token,
