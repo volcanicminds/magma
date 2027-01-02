@@ -63,6 +63,7 @@ int magma_utf8_put(uint32_t cpt, uint8_t *out) {
 }
 
 uint16_t magma_unicode_flags(uint32_t cpt) {
+    if (cpt < 128) return magma_ucd_ascii[cpt];
     if (cpt >= magma_ucd_ranges[magma_ucd_n_ranges - 1].start) return MAGMA_U_UNDEFINED;
     // The last range whose start is at or below cpt.
     uint32_t lo = 0, hi = magma_ucd_n_ranges - 1;
@@ -71,15 +72,7 @@ uint16_t magma_unicode_flags(uint32_t cpt) {
         if (magma_ucd_ranges[mid].start <= cpt) lo = mid;
         else hi = mid;
     }
-    uint16_t f = magma_ucd_ranges[lo].flags;
-    uint32_t a = 0, b = magma_ucd_n_space;
-    while (a < b) {
-        const uint32_t mid = a + (b - a) / 2;
-        if (magma_ucd_space[mid] < cpt) a = mid + 1;
-        else b = mid;
-    }
-    if (a < magma_ucd_n_space && magma_ucd_space[a] == cpt) f |= MAGMA_U_WHITESPACE;
-    return f;
+    return magma_ucd_ranges[lo].flags;
 }
 
 uint32_t magma_unicode_lower_ascii(uint32_t cpt) {

@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 MASK_CATEGORIES = 0x00FF  # llama.cpp's unicode_cpt_flags: UNDEFINED, NUMBER, ..., CONTROL
+WHITESPACE = 0x0100  # MAGMA_U_WHITESPACE
 MAX_CODEPOINTS = 0x110000
 
 
@@ -34,12 +35,14 @@ def main() -> int:
         raise SystemExit("ranges do not run from 0 to MAX_CODEPOINTS")
     if any(b[0] <= a[0] for a, b in zip(ranges, ranges[1:])):
         raise SystemExit("ranges not ascending")
-    # Adjacent ranges whose categories are equal once the case bits are dropped become one.
-    merged = [ranges[0]]
-    for r in ranges[1:]:
-        if r[1] != merged[-1][1] or r[0] == MAX_CODEPOINTS:
-            merged.append(r)
     space = sorted(int(x, 16) for x in re.findall(r"0x([0-9A-Fa-f]+)", block(src, "unicode_set_whitespace")))
+    flags = []
+    for (a, f), (b, _) in zip(ranges, ranges[1:]):
+        flags += [f] * (b - a)
+    for c in space:
+        flags[c] |= WHITESPACE
+    # Adjacent code points whose categories are equal once the case bits are dropped become one range.
+    merged = [(c, f) for c, f in enumerate(flags) if c == 0 or f != flags[c - 1]] + [ranges[-1]]
     lower = [(int(a, 16), int(b, 16)) for a, b in pair.findall(block(src, "unicode_map_lowercase"))]
     if any(b[0] <= a[0] for a, b in zip(lower, lower[1:])):
         raise SystemExit("lowercase map not ascending")
@@ -55,9 +58,9 @@ def main() -> int:
     ]
     out += [f"    {{0x{a:06X}, 0x{f:02X}}}," for a, f in merged]
     out += ["};", f"const uint32_t magma_ucd_n_ranges = {len(merged)};", ""]
-    out += [f"const uint32_t magma_ucd_space[{len(space)}] = {{"]
-    out += ["    " + ", ".join(f"0x{c:04X}" for c in space[i:i + 8]) + "," for i in range(0, len(space), 8)]
-    out += ["};", f"const uint32_t magma_ucd_n_space = {len(space)};", ""]
+    out += ["// the same flags of each ASCII code point", "const uint16_t magma_ucd_ascii[128] = {"]
+    out += ["    " + ", ".join(f"0x{f:03X}" for f in flags[i:i + 16]) + "," for i in range(0, 128, 16)]
+    out += ["};", ""]
     out += ["// code point, its lowercase: the entries of llama.cpp's lowercase map that end on an ASCII letter",
             f"const uint32_t magma_ucd_lower_ascii[{len(to_ascii)}][2] = {{"]
     out += [f"    {{0x{a:04X}, 0x{b:02X}}}," for a, b in to_ascii]

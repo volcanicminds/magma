@@ -31,6 +31,7 @@ struct magma_tokenizer {
     uint32_t merge_mask;
     uint32_t *special;  // ids split out before the rest, longest text first
     uint32_t n_special;
+    uint8_t special_first[256];  // 1 for a byte some special token's text starts with
     int add_bos, add_eos;
     int ignore_merges;  // a word that is a token in full is that token, without merges
     uint32_t bos, eos;
@@ -366,7 +367,11 @@ magma_tokenizer *magma_tok_load(const magma_gguf *g, char *err, size_t err_len) 
     for (uint32_t id = 0; id < t->n_vocab; id++)
         if (is_special_type(t->type[id])) keys[t->n_special++] = (uint64_t)(UINT32_MAX - t->text[id].len) << 32 | id;
     qsort(keys, t->n_special, sizeof *keys, ascending);
-    for (uint32_t i = 0; i < t->n_special; i++) t->special[i] = (uint32_t)keys[i];
+    for (uint32_t i = 0; i < t->n_special; i++) {
+        t->special[i] = (uint32_t)keys[i];
+        const span s = t->text[t->special[i]];
+        if (s.len) t->special_first[s.ptr[0]] = 1;
+    }
     free(keys);
     for (uint32_t i = 0; i < t->n_special; i++) {
         for (uint32_t j = i + 1; j < t->n_special && t->text[t->special[j]].len == t->text[t->special[i]].len; j++) {
@@ -748,22 +753,35 @@ int magma_tok_encode(const magma_tokenizer *t, const uint8_t *text, size_t len, 
     return magma_tok_encode_plain(t, text, len, NULL, add_special, ids, n, cap);
 }
 
+// Marks in there the special tokens whose text occurs in text at all.
+static void specials_there(const magma_tokenizer *t, const uint8_t *text, size_t len, uint8_t *there) {
+    for (size_t i = 0; i < len; i++) {
+        if (!t->special_first[text[i]]) continue;
+        for (uint32_t s = 0; s < t->n_special; s++) {
+            const span sp = t->text[t->special[s]];
+            if (!there[s] && sp.len && sp.len <= len - i && memcmp(text + i, sp.ptr, sp.len) == 0) there[s] = 1;
+        }
+    }
+}
+
 int magma_tok_encode_plain(const magma_tokenizer *t, const uint8_t *text, size_t len, const magma_plain_spans *plain,
                          int add_special, uint32_t **ids, size_t *n, size_t *cap) {
     work w = {.ids = ids, .n_ids = n, .cap_ids = cap};
     fragment *frag = NULL, *next = NULL;
     size_t n_frag = 0, frag_cap = 0, next_cap = 0;
     int rc = -1;
-    if (add_special && t->add_bos && push_id(&w, t->bos)) goto done;
+    uint8_t *there = calloc((size_t)t->n_special + 1, 1);
+    if (!there || (add_special && t->add_bos && push_id(&w, t->bos))) goto done;
     if (len > 0) {
         if (grow((void **)&frag, &frag_cap, 1, sizeof *frag)) goto done;
         frag[n_frag++] = (fragment){0, len, -1};
     }
+    specials_there(t, text, len, there);
     // tokenizer_st_partition: each special token in turn splits every raw fragment at all its
     // occurrences, leftmost first. No token of this vocabulary strips spaces around it.
     for (uint32_t s = 0; s < t->n_special; s++) {
         const span sp = t->text[t->special[s]];
-        if (sp.len == 0) continue;
+        if (!there[s]) continue;
         size_t n_next = 0;
         for (size_t i = 0; i < n_frag; i++) {
             if (frag[i].id >= 0) {
@@ -806,6 +824,7 @@ int magma_tok_encode_plain(const magma_tokenizer *t, const uint8_t *text, size_t
     if (add_special && t->add_eos && push_id(&w, t->eos)) goto done;
     rc = 0;
 done:
+    free(there);
     free(frag);
     free(next);
     free(w.cpts);

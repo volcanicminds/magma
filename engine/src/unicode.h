@@ -29,8 +29,7 @@ typedef struct {
 
 extern const magma_ucd_range magma_ucd_ranges[];
 extern const uint32_t magma_ucd_n_ranges;
-extern const uint32_t magma_ucd_space[];
-extern const uint32_t magma_ucd_n_space;
+extern const uint16_t magma_ucd_ascii[128];
 extern const uint32_t magma_ucd_lower_ascii[][2];
 extern const uint32_t magma_ucd_n_lower_ascii;
 
