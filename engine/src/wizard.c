@@ -40,8 +40,7 @@ static const uint32_t ctx_offer[] = {8192, 16384, 32768, 65536, 131072, 262144};
 static const magma_opt asked[] = {MAGMA_OPT_MEMORY,   MAGMA_OPT_KEEP_FREE,   MAGMA_OPT_CACHE,    MAGMA_OPT_KV_Q8,
                                   MAGMA_OPT_KV_F16,   MAGMA_OPT_EXPERTS,     MAGMA_OPT_CTX,      MAGMA_OPT_MTP,
                                   MAGMA_OPT_PORT,     MAGMA_OPT_DOCKER,      MAGMA_OPT_STATE_DIR,
-                                  MAGMA_OPT_STATE_CONVS, MAGMA_OPT_STATE_GB, MAGMA_OPT_STATE_IDLE,
-                                  MAGMA_OPT_PRINT_SETTINGS};
+                                  MAGMA_OPT_STATE_CONVS, MAGMA_OPT_STATE_GB, MAGMA_OPT_STATE_IDLE};
 
 // Option o's value in prev, else its default, as text ("" with neither).
 static void opt_text(const magma_args *prev, magma_opt o, char *buf, size_t len) {
@@ -181,17 +180,21 @@ static void free_argv(int argc, char **argv) {
     free(argv);
 }
 
-static int push(char **argv, int *argc, const char *s) {
-    if (*argc >= MAGMA_SERVER_ARGS) return -1;
-    argv[(*argc)++] = (char *)s;
-    return 0;
+void magma_server_carry(magma_args *a, const magma_args *prev, FILE *out) {
+    for (int o = MAGMA_OPT_NONE + 1; o < MAGMA_OPT_COUNT; o++) {
+        int is_asked = 0;
+        for (size_t k = 0; k < sizeof asked / sizeof asked[0]; k++) is_asked |= asked[k] == (magma_opt)o;
+        if (is_asked || !magma_args_has(prev, (magma_opt)o) || magma_opts[o].state == MAGMA_OPT_DIAGNOSTIC) continue;
+        if (magma_args_bars(a, (magma_opt)o)) fprintf(out, "%s is left out: an answer excludes it\n", magma_opts[o].name);
+        else a->v[o] = prev->v[o];
+    }
 }
 
 int magma_ask_server(magma_ask_io *io, const char *model_path, const char *profile_path, const magma_args *prev,
-                     int drafter, const char *argv0, magma_server *s_out) {
+                     int drafter, magma_server *s_out) {
     FILE *const out = io->out;
-    char err[512], **const argv = s_out->argv;
-    int rc = 1, model_open = 0, argc = 0;
+    char err[512];
+    int rc = 1, model_open = 0;
     magma_model m;
     memset(s_out, 0, sizeof *s_out);
     char *const model = s_out->model;
@@ -418,57 +421,32 @@ int magma_ask_server(magma_ask_io *io, const char *model_path, const char *profi
         }
     }
 
-    // The command line the answers make, checked by the parser as a typed one; the file's options
-    // the wizard does not ask go along unchanged, but the diagnostic ones.
-    char *after[MAGMA_SERVER_ARGS];
-    int n_after = 0, full = 0;
-    full |= push(argv, &argc, argv0);
-    if (mode > 0) {
-        full |= push(argv, &argc, magma_opts[budget_opts[mode]].name);
-        full |= push(argv, &argc, budget_val);
-    }
-    if (kv >= 0) full |= push(argv, &argc, magma_opts[kv ? MAGMA_OPT_KV_Q8 : MAGMA_OPT_KV_F16].name);
-    if (n_experts < own_experts) {
-        full |= push(argv, &argc, magma_opts[MAGMA_OPT_EXPERTS].name);
-        full |= push(argv, &argc, experts);
-    }
-    full |= push(after, &n_after, magma_opts[MAGMA_OPT_CTX].name);
-    full |= push(after, &n_after, ctx);
-    full |= push(after, &n_after, magma_opts[MAGMA_OPT_PORT].name);
-    full |= push(after, &n_after, port);
-    if (docker) full |= push(after, &n_after, magma_opts[MAGMA_OPT_DOCKER].name);
-    if (mtp) full |= push(after, &n_after, magma_opts[MAGMA_OPT_MTP].name);
-    if (*state_dir) {
-        static const magma_opt so[] = {MAGMA_OPT_STATE_DIR, MAGMA_OPT_STATE_CONVS, MAGMA_OPT_STATE_GB,
-                                       MAGMA_OPT_STATE_IDLE};
-        const char *const sv[] = {state_dir, convs, gb, idle};
-        for (int k = 0; k < 4; k++) {
-            full |= push(after, &n_after, magma_opts[so[k]].name);
-            full |= push(after, &n_after, sv[k]);
-        }
-    }
-    for (int o = MAGMA_OPT_NONE + 1; prev && o < MAGMA_OPT_COUNT; o++) {
-        int is_asked = 0;
-        for (size_t k = 0; k < sizeof asked / sizeof asked[0]; k++) is_asked |= asked[k] == (magma_opt)o;
-        const magma_opt_def *d = &magma_opts[o];
-        if (is_asked || !magma_args_has(prev, (magma_opt)o) || d->state == MAGMA_OPT_DIAGNOSTIC) continue;
-        if (o == MAGMA_OPT_MTP_HEAD || o == MAGMA_OPT_MTP_FLOOR) {
-            if (!mtp) continue;  // they need --mtp
-        }
-        char **v = d->before ? argv : after;
-        int *n = d->before ? &argc : &n_after;
-        full |= push(v, n, d->name);
-        if (d->type != MAGMA_T_FLAG) full |= push(v, n, prev->v[o].text);
-    }
-    full |= push(argv, &argc, magma_cmds[MAGMA_CMD_SERVE].name);
-    full |= push(argv, &argc, model);
-    for (int k = 0; k < n_after; k++) full |= push(argv, &argc, after[k]);
-    if (full) {
-        fprintf(out, "too many options\n");
+    // The arguments the answers make, checked as a typed command line's.
+    magma_args *const a = &s_out->a;
+    a->cmd = MAGMA_CMD_SERVE;
+    if (!(a->pos = calloc(1, sizeof *a->pos))) {
+        fprintf(out, "out of memory\n");
         goto done;
     }
-    if (magma_args_parse(argc, argv, &s_out->a) != 0) {
-        fprintf(out, "the answers make no valid command (above): a bug of these questions\n");
+    a->pos[a->n_pos++] = model;
+    int bad = 0;
+    if (mode > 0) bad |= magma_args_put(a, budget_opts[mode], budget_val);
+    if (kv >= 0) bad |= magma_args_put(a, kv ? MAGMA_OPT_KV_Q8 : MAGMA_OPT_KV_F16, NULL);
+    if (n_experts < own_experts) bad |= magma_args_put(a, MAGMA_OPT_EXPERTS, experts);
+    bad |= magma_args_put(a, MAGMA_OPT_CTX, ctx);
+    bad |= magma_args_put(a, MAGMA_OPT_PORT, port);
+    if (docker) bad |= magma_args_put(a, MAGMA_OPT_DOCKER, NULL);
+    if (mtp) bad |= magma_args_put(a, MAGMA_OPT_MTP, NULL);
+    if (*state_dir) {
+        bad |= magma_args_put(a, MAGMA_OPT_STATE_DIR, state_dir);
+        bad |= magma_args_put(a, MAGMA_OPT_STATE_CONVS, convs);
+        bad |= magma_args_put(a, MAGMA_OPT_STATE_GB, gb);
+        bad |= magma_args_put(a, MAGMA_OPT_STATE_IDLE, idle);
+    }
+    if (prev) magma_server_carry(a, prev, out);
+    if (bad || magma_args_check(a) != 0) {
+        fprintf(out, "the answers make no valid command: a bug of these questions\n");
+        magma_args_free(a);
         goto done;
     }
     rc = 0;
@@ -534,6 +512,8 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
         fprintf(out, "  %zu) %s (%.1f GB)\n", k + 1, models.v[k], stat(models.v[k], &st) == 0 ? st.st_size / 1e9 : 0);
     }
     if (!models.n) fprintf(out, "  none: answer a model file's path\n");
+    // A model whose n-gram table is a file of its own opens only with it, as the old settings name it.
+    magma_model_set_ple(prev ? magma_args_text(prev, MAGMA_OPT_PLE) : NULL);
     if (skipped) fprintf(out, "  (%d other GGUF files magma does not take; a path answered here says why)\n", skipped);
     char model[PATH_MAX];
     const char *model_def = prev ? prev->pos[0] : models.n ? "1" : NULL;
@@ -554,7 +534,7 @@ int magma_wizard(const char *path, const char *argv0, const char *profile_path, 
             break;
         }
     }
-    rc = magma_ask_server(&io, model, profile_path, prev, 0, argv0, &s);
+    rc = magma_ask_server(&io, model, profile_path, prev, 0, &s);
     if (rc) goto done;
     answered = 1;
     rc = 1;

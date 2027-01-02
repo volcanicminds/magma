@@ -78,7 +78,7 @@ enum { N_DRAFTER = sizeof DRAFTER / sizeof *DRAFTER };
 typedef struct {
     magma_ask_io io;
     FILE *out;
-    const char *map, *profile, *argv0;
+    const char *map, *profile;
     char name[MAGMA_MODEL_NAME];
     magma_models m;
     char err[1024];
@@ -729,7 +729,7 @@ static int server(setup *s) {
     fprintf(s->out, "\n");
     if (!rc) {
         const int has = *e->drafter || beside(e->gguf, ".dflash");
-        rc = magma_ask_server(&s->io, e->gguf, s->profile, &prev, has, s->argv0, &answers);
+        rc = magma_ask_server(&s->io, e->gguf, s->profile, &prev, has, &answers);
     }
     if (!rc) {
         rc = magma_entry_from_args(e, &answers.a, s->err, sizeof s->err) ? fail(s) : save(s);
@@ -760,8 +760,7 @@ static void speed(setup *s) {
         fprintf(s->out, "%s is ready all the same; magma benchmark %s measures it again.\n", s->name, s->name);
 }
 
-int magma_setup(const char *map, const char *profile_path, const char *given, int yes, const char *argv0, FILE *in,
-                FILE *out) {
+int magma_setup(const char *map, const char *profile_path, const char *given, int yes, FILE *in, FILE *out) {
     static setup s;
     memset(&s, 0, sizeof s);
     s.io = magma_ask_open(in, out);
@@ -769,7 +768,6 @@ int magma_setup(const char *map, const char *profile_path, const char *given, in
     s.out = out;
     s.map = map;
     s.profile = profile_path;
-    s.argv0 = argv0;
     if (magma_home_make(NULL, s.err, sizeof s.err) != 0 || magma_models_load(&s.m, map, s.err, sizeof s.err) != 0)
         return fail(&s);
     say_newer(&s);

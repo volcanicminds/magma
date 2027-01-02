@@ -6557,7 +6557,7 @@ static int run_command(const magma_args *a, const char *argv0) {
             return 1;
         }
         const int yes = magma_args_has(a, MAGMA_OPT_YES);
-        return a->cmd == MAGMA_CMD_SETUP ? magma_setup(map, profile_path, n ? P[0] : NULL, yes, argv0, stdin, stdout)
+        return a->cmd == MAGMA_CMD_SETUP ? magma_setup(map, profile_path, n ? P[0] : NULL, yes, stdin, stdout)
                : a->cmd == MAGMA_CMD_UNINSTALL ? magma_uninstall(map, yes, stdin, stdout)
                : a->cmd == MAGMA_CMD_LS        ? magma_models_ls(map, stdout)
                : a->cmd == MAGMA_CMD_ADD       ? magma_models_add_cmd(map, a, stdout)

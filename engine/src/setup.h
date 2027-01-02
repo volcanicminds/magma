@@ -14,8 +14,7 @@
 // every default without asking. The user's own files are never changed: what is made for a model goes to
 // magma's folder. The long steps run as children of this binary (magma profile, ahead, tokenize,
 // replay, recommend, benchmark) and of curl. 0; 1 on a failure, with the reason; 2 when the answers end.
-int magma_setup(const char *map, const char *profile_path, const char *given, int yes, const char *argv0, FILE *in,
-                FILE *out);
+int magma_setup(const char *map, const char *profile_path, const char *given, int yes, FILE *in, FILE *out);
 
 // Whether url, the address of a release's page, ends in /vX.Y.Z with a version newer than ours, an X.Y.Z
 // that -dev makes older than its release: 1 and X.Y.Z in out, else 0. An address of any other form is 0,

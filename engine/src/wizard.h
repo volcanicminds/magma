@@ -32,13 +32,10 @@ void magma_paths_free(magma_paths *p);
 // GGUF files to *skipped; a folder that cannot be read is skipped. 0, or -1 out of memory.
 int magma_find_models(const char *dirs, magma_paths *out, int *skipped);
 
-// Room for the command line the answers make: the asked options and those carried from prev.
-#define MAGMA_SERVER_ARGS 256
-// The answers to a server's questions, and the command line they make, which points to them and to
-// prev's texts.
+// The answers to a server's questions, and the arguments they make, which point to them and to prev's
+// texts.
 typedef struct {
     char model[PATH_MAX], budget[64], experts[16], ctx[16], port[16], state_dir[PATH_MAX], convs[16], gb[32], idle[16];
-    char *argv[MAGMA_SERVER_ARGS];
     magma_args a;
 } magma_server;
 
@@ -47,6 +44,10 @@ typedef struct {
 // options carried but the diagnostic ones; with drafter set the model has a drafter's file, so its MTP
 // layer is not offered. 0, with s->a to free; 1 on a failure, printed; 2 when the answers end.
 int magma_ask_server(magma_ask_io *io, const char *model, const char *profile_path, const magma_args *prev, int drafter,
-                     const char *argv0, magma_server *s);
+                     magma_server *s);
+
+// prev's options the questions do not ask into a, the answers' arguments: not the diagnostic ones, nor one
+// an answer excludes, which is named on out.
+void magma_server_carry(magma_args *a, const magma_args *prev, FILE *out);
 
 #endif

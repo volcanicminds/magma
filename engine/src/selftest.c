@@ -61,6 +61,7 @@
 #include "paths.h"
 #include "tokenizer.h"
 #include "version.h"
+#include "wizard.h"
 
 static int report(int ok, const char *what) {
     printf("%s %s\n", ok ? "ok" : "FAIL", what);
@@ -4790,6 +4791,56 @@ static int test_settings(void) {
     return failed;
 }
 
+// Whether two options set in a exclude each other.
+static int args_clash(const magma_args *a) {
+    for (size_t g = 0; g < magma_opt_n_conflicts; g++) {
+        int set = 0;
+        for (int x = 0; x < 4 && magma_opt_conflicts[g].opt[x]; x++) set += a->v[magma_opt_conflicts[g].opt[x]].set;
+        if (set > 1) return 1;
+    }
+    return 0;
+}
+
+static void args_set(magma_args *a, magma_opt o) {
+    if (o == MAGMA_OPT_NONE) return;
+    a->v[o] = (magma_optval){.set = 1, .num = 1, .text = "1"};
+    args_set(a, magma_opt_needed(o));
+}
+
+// The wizard's questions over the options of an older command line: every option of serve kept beside every
+// answer, but where the answer excludes it, and the arguments always valid.
+static int test_server_carry(void) {
+    static const magma_opt answers[] = {MAGMA_OPT_CTX, MAGMA_OPT_MEMORY, MAGMA_OPT_KEEP_FREE, MAGMA_OPT_CACHE,
+                                        MAGMA_OPT_KV_Q8, MAGMA_OPT_KV_F16, MAGMA_OPT_EXPERTS, MAGMA_OPT_MTP,
+                                        MAGMA_OPT_DOCKER, MAGMA_OPT_STATE_IDLE};
+    const char *pos[] = {"/m/a.gguf"};
+    FILE *quiet = fopen("/dev/null", "w");
+    int ok = quiet != NULL, kept = 0, left_out = 0, follow = 0;
+    for (size_t k = 0; ok && k < sizeof answers / sizeof answers[0]; k++)
+        for (int o = MAGMA_OPT_NONE + 1; o < MAGMA_OPT_COUNT; o++) {
+            if (!magma_cmd_takes(MAGMA_CMD_SERVE, (magma_opt)o) || magma_opts[o].state != MAGMA_OPT_CURRENT) continue;
+            magma_args prev = {.cmd = MAGMA_CMD_SERVE, .n_pos = 1, .pos = (void *)pos}, a = prev;
+            args_set(&prev, (magma_opt)o);
+            args_set(&a, answers[k]);
+            magma_args both = a;  // planted: the option kept whatever the answer
+            args_set(&both, (magma_opt)o);
+            const int had = a.v[o].set;
+            magma_server_carry(&a, &prev, quiet);
+            ok = ok && magma_args_check(&a) == 0;
+            if (had || !a.v[o].set) {
+                left_out += !had && args_clash(&both);
+                follow += o == MAGMA_OPT_NO_FOLLOW;
+            } else {
+                kept++;
+                ok = ok && !args_clash(&both);
+            }
+        }
+    if (quiet) fclose(quiet);
+    if (!ok || left_out < 5 || follow != 3) printf("  kept %d, left out %d, --no-follow %d times\n", kept, left_out, follow);
+    return report(ok && kept > 20 && left_out >= 5 && follow == 3,
+                  "wizard: an older option is kept beside the answers, and left out where one excludes it");
+}
+
 static int test_models(void) {
     const char *tmp = getenv("TMPDIR");
     char dir[1024], path[1100], err[1024] = "";
@@ -7049,6 +7100,7 @@ int magma_selftest(void) {
     failed |= test_models();
     failed |= test_json_escape();
     failed |= test_settings();
+    failed |= test_server_carry();
     failed |= test_check();
     failed |= test_benchmark();
     failed |= test_release();
